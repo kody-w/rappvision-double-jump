@@ -1,0 +1,3879 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title></title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #c8b28e;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    position: fixed;
+    inset: 0;
+  }
+</style>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+
+// ============================================================================
+// 1. DETERMINISTIC PRNG & MATH UTILITIES
+// ============================================================================
+function createRNG(seed) {
+  let s = seed >>> 0;
+  return function() {
+    s |= 0;
+    s = (s + 0x6D2B79F5) | 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+const lerp = (a, b, t) => a + (b - a) * t;
+const smoothstep = (e0, e1, x) => {
+  const t = clamp((x - e0) / (e1 - e0), 0, 1);
+  return t * t * (3 - 2 * t);
+};
+const easeOutCubic = t => 1 - Math.pow(1 - clamp(t, 0, 1), 3);
+const easeInCubic = t => { const c = clamp(t, 0, 1); return c * c * c; };
+const easeInOutQuad = t => {
+  const c = clamp(t, 0, 1);
+  return c < 0.5 ? 2 * c * c : 1 - Math.pow(-2 * c + 2, 2) / 2;
+};
+
+// Fast value noise for terrain and textures
+function hash2(ix, iz) {
+  let n = Math.imul(ix, 374761393) + Math.imul(iz, 668265263);
+  n = (n ^ (n >>> 13)) >>> 0;
+  n = Math.imul(n, 1274126177) >>> 0;
+  return ((n ^ (n >>> 16)) >>> 0) / 4294967296;
+}
+function valueNoise2(x, z) {
+  const ix = Math.floor(x), iz = Math.floor(z);
+  const fx = x - ix, fz = z - iz;
+  const ux = fx * fx * (3 - 2 * fx);
+  const uz = fz * fz * (3 - 2 * fz);
+  const a = hash2(ix, iz);
+  const b = hash2(ix + 1, iz);
+  const c = hash2(ix, iz + 1);
+  const d = hash2(ix + 1, iz + 1);
+  return lerp(lerp(a, b, ux), lerp(c, d, ux), uz);
+}
+function fbm2(x, z, octaves = 4) {
+  let sum = 0, amp = 0.5, freq = 1.0, norm = 0;
+  for (let i = 0; i < octaves; i++) {
+    sum += amp * valueNoise2(x * freq, z * freq);
+    norm += amp;
+    amp *= 0.5;
+    freq *= 2.03;
+  }
+  return sum / norm;
+}
+
+// ============================================================================
+// 2. RENDERER, SCENE, CAMERA & RESPONSIVE PORTRAIT-FIRST FRAMING
+// ============================================================================
+const renderer = new THREE.WebGLRenderer({
+  antialias: true,
+  powerPreference: 'high-performance',
+  alpha: false,
+  stencil: false
+});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.08;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0xd9c29e, 0.0052);
+
+const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.4, 340);
+
+// Hero framing anchors: catapult fills lower foreground, castle rises on green hill center-to-top
+const BASE_CAM_POS = new THREE.Vector3(2.0, 9.6, 35.8);
+const BASE_CAM_TARGET = new THREE.Vector3(-0.5, 13.8, -9.5);
+
+function updateCameraProjection() {
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  const aspect = w / Math.max(h, 1);
+  renderer.setSize(w, h);
+  camera.aspect = aspect;
+
+  // Tailored for tall phone screens (9:16 & 9:19.5) so catapult + green hill + castle fill the viewport,
+  // while keeping generous vertical FOV on wide laptops so both catapult wheels and Great Tower banner fit.
+  if (aspect < 0.72) {
+    const targetHFovRad = THREE.MathUtils.degToRad(33.8);
+    const vFovRad = 2 * Math.atan(Math.tan(targetHFovRad * 0.5) / Math.max(aspect, 0.42));
+    camera.fov = clamp(THREE.MathUtils.radToDeg(vFovRad), 49, 64);
+  } else {
+    camera.fov = clamp(lerp(54, 52, clamp((aspect - 0.72) / 1.0, 0, 1)), 50, 56);
+  }
+  camera.updateProjectionMatrix();
+}
+updateCameraProjection();
+window.addEventListener('resize', updateCameraProjection);
+
+// ============================================================================
+// 3. PROCEDURAL SKY DOME, ATMOSPHERIC LIGHTING & PMREM ENVIRONMENT
+// ============================================================================
+const SUN_DIR = new THREE.Vector3(-0.68, 0.52, 0.51).normalize();
+
+const skyUniforms = {
+  uSunDir: { value: SUN_DIR.clone() },
+  uTime: { value: 0 }
+};
+
+const skyGeo = new THREE.SphereGeometry(240, 36, 24);
+const skyMat = new THREE.ShaderMaterial({
+  side: THREE.BackSide,
+  depthWrite: false,
+  fog: false,
+  uniforms: skyUniforms,
+  vertexShader: `
+    varying vec3 vWorldDir;
+    void main() {
+      vec4 wp = modelMatrix * vec4(position, 1.0);
+      vWorldDir = normalize(position);
+      gl_Position = projectionMatrix * viewMatrix * wp;
+    }
+  `,
+  fragmentShader: `
+    uniform vec3 uSunDir;
+    uniform float uTime;
+    varying vec3 vWorldDir;
+
+    float h21(vec2 p) {
+      p = fract(p * vec2(123.34, 456.21));
+      p += dot(p, p + 45.32);
+      return fract(p.x * p.y);
+    }
+    float vnoise(vec2 p) {
+      vec2 i = floor(p);
+      vec2 f = fract(p);
+      f = f * f * (3.0 - 2.0 * f);
+      float a = h21(i);
+      float b = h21(i + vec2(1.0, 0.0));
+      float c = h21(i + vec2(0.0, 1.0));
+      float d = h21(i + vec2(1.0, 1.0));
+      return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+    }
+    float cfbm(vec2 p) {
+      float v = 0.0, a = 0.5;
+      mat2 m = mat2(0.8, 0.6, -0.6, 0.8);
+      for (int i = 0; i < 4; i++) {
+        v += a * vnoise(p);
+        p = m * p * 2.04;
+        a *= 0.5;
+      }
+      return v;
+    }
+
+    void main() {
+      vec3 d = normalize(vWorldDir);
+      float h = clamp(d.y, 0.0, 1.0);
+
+      // Rich golden-hour medieval sky palette
+      vec3 zenithCol  = vec3(0.16, 0.34, 0.60);
+      vec3 midSkyCol  = vec3(0.46, 0.63, 0.78);
+      vec3 horizonCol = vec3(0.91, 0.78, 0.58);
+      vec3 groundCol  = vec3(0.55, 0.47, 0.36);
+
+      vec3 col = mix(horizonCol, midSkyCol, smoothstep(0.0, 0.32, h));
+      col = mix(col, zenithCol, smoothstep(0.24, 0.85, h));
+      if (d.y < 0.0) {
+        col = mix(horizonCol, groundCol, smoothstep(0.0, -0.25, d.y));
+      }
+
+      // Warm atmospheric Mie scattering glow around sun
+      float sunCos = max(dot(d, uSunDir), 0.0);
+      col += vec3(1.0, 0.68, 0.36) * pow(sunCos, 6.0) * 0.38;
+      col += vec3(1.0, 0.86, 0.62) * pow(sunCos, 48.0) * 0.55;
+      col += vec3(1.0, 0.96, 0.88) * smoothstep(0.9985, 0.9996, sunCos) * 1.8;
+
+      // Drifting sunlit cumulus cloud wisps in upper sky
+      if (d.y > 0.03) {
+        vec2 uv = d.xz / (d.y + 0.22) * 1.55 + vec2(uTime * 0.008, -uTime * 0.004);
+        float c1 = cfbm(uv);
+        float c2 = cfbm(uv * 2.1 + vec2(4.2, -1.7));
+        float cloud = smoothstep(0.48, 0.78, c1 * 0.72 + c2 * 0.34);
+        cloud *= smoothstep(0.03, 0.22, d.y) * smoothstep(0.92, 0.42, d.y);
+
+        // Directional sunlit edges vs cooler cloud bellies
+        float lit = clamp(0.45 + 0.55 * sunCos + (c1 - c2) * 0.9, 0.0, 1.0);
+        vec3 cloudShade = vec3(0.56, 0.58, 0.64);
+        vec3 cloudLit   = vec3(1.00, 0.92, 0.78);
+        vec3 cloudCol   = mix(cloudShade, cloudLit, lit);
+        col = mix(col, cloudCol, cloud * 0.72);
+      }
+
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `
+});
+const skyMesh = new THREE.Mesh(skyGeo, skyMat);
+scene.add(skyMesh);
+
+// Quick procedural IBL environment map for authentic metallic & stone reflections
+(function buildEnvMap() {
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const envScene = new THREE.Scene();
+  const envSky = new THREE.Mesh(new THREE.SphereGeometry(20, 16, 12), skyMat);
+  envScene.add(envSky);
+  const envRT = pmrem.fromScene(envScene, 0.04);
+  scene.environment = envRT.texture;
+  pmrem.dispose();
+})();
+
+// Primary Golden Sunlight with crisp-soft shadows covering catapult + green hill + Great Tower
+const sunLight = new THREE.DirectionalLight(0xffe0ad, 3.15);
+sunLight.target.position.set(0, 8, 2);
+scene.add(sunLight.target);
+sunLight.position.copy(SUN_DIR).multiplyScalar(78).add(sunLight.target.position);
+sunLight.castShadow = true;
+sunLight.shadow.mapSize.width = 2048;
+sunLight.shadow.mapSize.height = 2048;
+sunLight.shadow.camera.near = 18;
+sunLight.shadow.camera.far = 158;
+sunLight.shadow.camera.left = -33;
+sunLight.shadow.camera.right = 33;
+sunLight.shadow.camera.top = 36;
+sunLight.shadow.camera.bottom = -32;
+sunLight.shadow.bias = -0.00045;
+sunLight.shadow.normalBias = 0.045;
+scene.add(sunLight);
+
+// Rich sky-to-meadow bounce hemisphere fill
+const hemiLight = new THREE.HemisphereLight(0x8db6e6, 0x4b5c34, 0.92);
+scene.add(hemiLight);
+
+// Subtle cool-warm opposite rim light for stone bevel separation
+const rimLight = new THREE.DirectionalLight(0x9cb8d8, 0.52);
+rimLight.position.set(36, 18, -32);
+scene.add(rimLight);
+
+// Dynamic Fire PointLight (for Flaming Boulder #3 & burning Great Tower collapse)
+const fireLight = new THREE.PointLight(0xff6b18, 0, 44, 1.45);
+fireLight.position.set(0, 10, 0);
+scene.add(fireLight);
+
+// Secondary ground-bounce firelight for burning ruins
+const ruinGlowLight = new THREE.PointLight(0xff5212, 0, 32, 1.6);
+ruinGlowLight.position.set(-0.6, 18, -10.5);
+scene.add(ruinGlowLight);
+
+// ============================================================================
+// 4. PROCEDURAL PBR TEXTURES (ASHLAR STONE, BROKEN ROCK, OAK, IRON, ROPE, SLATE, GRASS)
+// ============================================================================
+function makeCanvas(w, h) {
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  return c;
+}
+
+function createAshlarTextures() {
+  const W = 512, H = 512;
+  const colC = makeCanvas(W, H), colCtx = colC.getContext('2d');
+  const bmpC = makeCanvas(W, H), bmpCtx = bmpC.getContext('2d');
+  const rghC = makeCanvas(W, H), rghCtx = rghC.getContext('2d');
+  const rng = createRNG(101);
+
+  // Dark weathered mortar base
+  colCtx.fillStyle = '#4c473e';
+  colCtx.fillRect(0, 0, W, H);
+  bmpCtx.fillStyle = '#181818';
+  bmpCtx.fillRect(0, 0, W, H);
+  rghCtx.fillStyle = '#f2f2f2';
+  rghCtx.fillRect(0, 0, W, H);
+
+  const rows = 10;
+  const rowH = H / rows;
+  for (let r = 0; r < rows; r++) {
+    const y = r * rowH;
+    const cols = 4 + ((r % 2) ? 1 : 0);
+    let x = (r % 2) ? -((W / cols) * 0.45) : 0;
+    while (x < W) {
+      const bw = (W / cols) * (0.82 + rng() * 0.36);
+      const pad = 3.2;
+      const bx = x + pad * 0.5;
+      const by = y + pad * 0.5;
+      const rw = bw - pad;
+      const rh = rowH - pad;
+
+      // Medieval limestone/sandstone color variation
+      const baseL = 136 + (rng() - 0.5) * 44;
+      const warm = (rng() - 0.35) * 18;
+      const R = clamp(Math.round(baseL + warm + 10), 75, 208);
+      const G = clamp(Math.round(baseL + warm * 0.65 + 4), 72, 198);
+      const B = clamp(Math.round(baseL - warm * 0.3 - 8), 64, 178);
+
+      colCtx.fillStyle = `rgb(${R},${G},${B})`;
+      colCtx.fillRect(bx, by, rw, rh);
+
+      // Subtle bevel highlight & shadow on each ashlar block
+      colCtx.fillStyle = 'rgba(255,248,230,0.14)';
+      colCtx.fillRect(bx, by, rw, 3);
+      colCtx.fillStyle = 'rgba(28,24,18,0.20)';
+      colCtx.fillRect(bx, by + rh - 3.5, rw, 3.5);
+
+      // Chisel & grain speckles inside block
+      for (let s = 0; s < 16; s++) {
+        const sx = bx + rng() * rw;
+        const sy = by + rng() * rh;
+        const sw = 2 + rng() * 14;
+        const sh = 1 + rng() * 5;
+        colCtx.fillStyle = rng() > 0.5 ? 'rgba(255,250,235,0.06)' : 'rgba(40,36,28,0.09)';
+        colCtx.fillRect(sx, sy, sw, sh);
+      }
+
+      // Occasional olive moss/lichen blotch
+      if (rng() < 0.24) {
+        const mx = bx + rng() * rw;
+        const my = by + rh * (0.55 + rng() * 0.4);
+        const mr = 6 + rng() * 14;
+        const mg = colCtx.createRadialGradient(mx, my, 1, mx, my, mr);
+        mg.addColorStop(0, 'rgba(72,88,48,0.34)');
+        mg.addColorStop(1, 'rgba(72,88,48,0)');
+        colCtx.fillStyle = mg;
+        colCtx.fillRect(mx - mr, my - mr, mr * 2, mr * 2);
+      }
+
+      // Bump height for raised stone face
+      const bh = clamp(Math.round(165 + (rng() - 0.5) * 60), 115, 235);
+      bmpCtx.fillStyle = `rgb(${bh},${bh},${bh})`;
+      bmpCtx.fillRect(bx + 1, by + 1, rw - 2, rh - 2);
+
+      // Roughness per block
+      const rg = clamp(Math.round(188 + (rng() - 0.5) * 40), 145, 232);
+      rghCtx.fillStyle = `rgb(${rg},${rg},${rg})`;
+      rghCtx.fillRect(bx, by, rw, rh);
+
+      x += bw;
+    }
+  }
+
+  // Vertical rain weathering & soot streaks
+  for (let i = 0; i < 42; i++) {
+    const sx = rng() * W;
+    const sw = 3 + rng() * 16;
+    const grad = colCtx.createLinearGradient(sx, 0, sx, H);
+    grad.addColorStop(0, 'rgba(38,34,28,0.14)');
+    grad.addColorStop(0.5, 'rgba(38,34,28,0.03)');
+    grad.addColorStop(1, 'rgba(46,56,34,0.18)');
+    colCtx.fillStyle = grad;
+    colCtx.fillRect(sx, 0, sw, H);
+  }
+
+  // Fine mineral grain on bump
+  for (let i = 0; i < 2400; i++) {
+    const gx = rng() * W, gy = rng() * H;
+    const v = rng() > 0.5 ? 255 : 50;
+    bmpCtx.fillStyle = `rgba(${v},${v},${v},0.14)`;
+    bmpCtx.fillRect(gx, gy, 2, 2);
+  }
+
+  const wrap = (c, isColor) => {
+    const tex = new THREE.CanvasTexture(c);
+    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+    tex.anisotropy = 4;
+    if (isColor) tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  };
+  return {
+    map: wrap(colC, true),
+    bumpMap: wrap(bmpC, false),
+    roughnessMap: wrap(rghC, false)
+  };
+}
+
+function createFracturedStoneTextures() {
+  const W = 256, H = 256;
+  const colC = makeCanvas(W, H), colCtx = colC.getContext('2d');
+  const bmpC = makeCanvas(W, H), bmpCtx = bmpC.getContext('2d');
+  const rng = createRNG(202);
+
+  colCtx.fillStyle = '#9e9584';
+  colCtx.fillRect(0, 0, W, H);
+  bmpCtx.fillStyle = '#808080';
+  bmpCtx.fillRect(0, 0, W, H);
+
+  for (let i = 0; i < 900; i++) {
+    const x = rng() * W, y = rng() * H;
+    const r = 3 + rng() * 18;
+    const shade = Math.round(115 + rng() * 90);
+    colCtx.fillStyle = `rgba(${shade + 8},${shade + 2},${shade - 10},0.25)`;
+    colCtx.beginPath();
+    colCtx.moveTo(x, y);
+    colCtx.lineTo(x + (rng() - 0.5) * r * 2, y + (rng() - 0.5) * r * 2);
+    colCtx.lineTo(x + (rng() - 0.5) * r * 2, y + (rng() - 0.5) * r * 2);
+    colCtx.closePath();
+    colCtx.fill();
+
+    const bv = Math.round(rng() * 255);
+    bmpCtx.fillStyle = `rgba(${bv},${bv},${bv},0.22)`;
+    bmpCtx.fillRect(x - r * 0.4, y - r * 0.4, r * 0.8, r * 0.8);
+  }
+  const map = new THREE.CanvasTexture(colC);
+  map.wrapS = map.wrapT = THREE.RepeatWrapping;
+  map.colorSpace = THREE.SRGBColorSpace;
+  const bumpMap = new THREE.CanvasTexture(bmpC);
+  bumpMap.wrapS = bumpMap.wrapT = THREE.RepeatWrapping;
+  return { map, bumpMap };
+}
+
+function createOakTimberTextures() {
+  const W = 512, H = 256;
+  const colC = makeCanvas(W, H), colCtx = colC.getContext('2d');
+  const bmpC = makeCanvas(W, H), bmpCtx = bmpC.getContext('2d');
+  const rng = createRNG(303);
+
+  colCtx.fillStyle = '#5c3f26';
+  colCtx.fillRect(0, 0, W, H);
+  bmpCtx.fillStyle = '#808080';
+  bmpCtx.fillRect(0, 0, W, H);
+
+  // Rich wood grain fibers
+  for (let y = 0; y < H; y++) {
+    const wave = Math.sin(y * 0.17) * 8 + (rng() - 0.5) * 14;
+    const R = clamp(Math.round(92 + wave), 52, 132);
+    const G = clamp(Math.round(64 + wave * 0.72), 36, 98);
+    const B = clamp(Math.round(39 + wave * 0.48), 22, 66);
+    colCtx.fillStyle = `rgb(${R},${G},${B})`;
+    colCtx.fillRect(0, y, W, 1);
+
+    const b = clamp(Math.round(128 + wave * 3.5), 40, 220);
+    bmpCtx.fillStyle = `rgb(${b},${b},${b})`;
+    bmpCtx.fillRect(0, y, W, 1);
+  }
+
+  // Longitudinal splits, grain streaks & knots
+  for (let i = 0; i < 65; i++) {
+    const x = rng() * W, y = rng() * H;
+    const len = 40 + rng() * 190;
+    colCtx.fillStyle = rng() > 0.35 ? 'rgba(26,16,8,0.28)' : 'rgba(155,118,76,0.16)';
+    colCtx.fillRect(x, y, len, 1 + rng() * 2.5);
+    bmpCtx.fillStyle = 'rgba(20,20,20,0.45)';
+    bmpCtx.fillRect(x, y, len, 1.5);
+  }
+  for (let k = 0; k < 6; k++) {
+    const kx = rng() * W, ky = rng() * H, kr = 6 + rng() * 11;
+    const g = colCtx.createRadialGradient(kx, ky, 1, kx, ky, kr);
+    g.addColorStop(0, 'rgba(28,17,9,0.78)');
+    g.addColorStop(0.6, 'rgba(58,38,20,0.4)');
+    g.addColorStop(1, 'rgba(58,38,20,0)');
+    colCtx.fillStyle = g;
+    colCtx.beginPath();
+    colCtx.ellipse(kx, ky, kr * 1.9, kr, 0, 0, Math.PI * 2);
+    colCtx.fill();
+  }
+
+  const map = new THREE.CanvasTexture(colC);
+  map.wrapS = map.wrapT = THREE.RepeatWrapping;
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.anisotropy = 4;
+  const bumpMap = new THREE.CanvasTexture(bmpC);
+  bumpMap.wrapS = bumpMap.wrapT = THREE.RepeatWrapping;
+  return { map, bumpMap };
+}
+
+function createRopeTextures() {
+  const W = 256, H = 256;
+  const colC = makeCanvas(W, H), colCtx = colC.getContext('2d');
+  const bmpC = makeCanvas(W, H), bmpCtx = bmpC.getContext('2d');
+
+  colCtx.fillStyle = '#8b7350';
+  colCtx.fillRect(0, 0, W, H);
+  bmpCtx.fillStyle = '#505050';
+  bmpCtx.fillRect(0, 0, W, H);
+
+  for (let i = -H; i < W + H; i += 14) {
+    colCtx.strokeStyle = '#b99f72';
+    colCtx.lineWidth = 7;
+    colCtx.beginPath();
+    colCtx.moveTo(i, 0);
+    colCtx.lineTo(i + H * 0.65, H);
+    colCtx.stroke();
+
+    colCtx.strokeStyle = '#4e3d25';
+    colCtx.lineWidth = 3;
+    colCtx.beginPath();
+    colCtx.moveTo(i + 6, 0);
+    colCtx.lineTo(i + H * 0.65 + 6, H);
+    colCtx.stroke();
+
+    bmpCtx.strokeStyle = '#e5e5e5';
+    bmpCtx.lineWidth = 6;
+    bmpCtx.beginPath();
+    bmpCtx.moveTo(i, 0);
+    bmpCtx.lineTo(i + H * 0.65, H);
+    bmpCtx.stroke();
+  }
+  const map = new THREE.CanvasTexture(colC);
+  map.wrapS = map.wrapT = THREE.RepeatWrapping;
+  map.colorSpace = THREE.SRGBColorSpace;
+  const bumpMap = new THREE.CanvasTexture(bmpC);
+  bumpMap.wrapS = bumpMap.wrapT = THREE.RepeatWrapping;
+  return { map, bumpMap };
+}
+
+function createSlateRoofTextures() {
+  const W = 256, H = 256;
+  const colC = makeCanvas(W, H), colCtx = colC.getContext('2d');
+  const bmpC = makeCanvas(W, H), bmpCtx = bmpC.getContext('2d');
+  const rng = createRNG(404);
+
+  colCtx.fillStyle = '#262d36';
+  colCtx.fillRect(0, 0, W, H);
+  bmpCtx.fillStyle = '#303030';
+  bmpCtx.fillRect(0, 0, W, H);
+
+  const rows = 12, cols = 8;
+  const rh = H / rows, cw = W / cols;
+  for (let r = 0; r < rows; r++) {
+    for (let c = -1; c <= cols; c++) {
+      const x = c * cw + ((r % 2) ? cw * 0.5 : 0);
+      const y = r * rh;
+      const v = 42 + Math.round(rng() * 34);
+      colCtx.fillStyle = `rgb(${v},${v + 8},${v + 18})`;
+      colCtx.fillRect(x + 1, y + 1, cw - 2, rh - 1.5);
+      colCtx.fillStyle = 'rgba(18,22,28,0.45)';
+      colCtx.fillRect(x + 1, y + rh - 2.5, cw - 2, 2.5);
+
+      const bv = 135 + Math.round(rng() * 80);
+      bmpCtx.fillStyle = `rgb(${bv},${bv},${bv})`;
+      bmpCtx.fillRect(x + 1.5, y + 1.5, cw - 3, rh - 3);
+    }
+  }
+  const map = new THREE.CanvasTexture(colC);
+  map.wrapS = map.wrapT = THREE.RepeatWrapping;
+  map.colorSpace = THREE.SRGBColorSpace;
+  const bumpMap = new THREE.CanvasTexture(bmpC);
+  bumpMap.wrapS = bumpMap.wrapT = THREE.RepeatWrapping;
+  return { map, bumpMap };
+}
+
+function createGrassTerrainTextures() {
+  const W = 512, H = 512;
+  const colC = makeCanvas(W, H), colCtx = colC.getContext('2d');
+  const bmpC = makeCanvas(W, H), bmpCtx = bmpC.getContext('2d');
+  const rng = createRNG(505);
+
+  colCtx.fillStyle = '#4f6d31';
+  colCtx.fillRect(0, 0, W, H);
+  bmpCtx.fillStyle = '#808080';
+  bmpCtx.fillRect(0, 0, W, H);
+
+  for (let i = 0; i < 4500; i++) {
+    const x = rng() * W, y = rng() * H;
+    const len = 3 + rng() * 9;
+    const g = 88 + Math.round(rng() * 58);
+    const r = Math.round(g * (0.62 + rng() * 0.25));
+    const b = Math.round(g * (0.34 + rng() * 0.14));
+    colCtx.fillStyle = `rgba(${r},${g},${b},0.48)`;
+    colCtx.fillRect(x, y, 2.2, len);
+
+    const bv = 80 + Math.round(rng() * 145);
+    bmpCtx.fillStyle = `rgba(${bv},${bv},${bv},0.28)`;
+    bmpCtx.fillRect(x, y, 2.5, len);
+  }
+  // Wildflower & dry grass flecks
+  for (let i = 0; i < 550; i++) {
+    const x = rng() * W, y = rng() * H;
+    colCtx.fillStyle = rng() > 0.25 ? 'rgba(138,136,74,0.38)' : 'rgba(92,76,48,0.32)';
+    colCtx.fillRect(x, y, 3, 3);
+  }
+  const map = new THREE.CanvasTexture(colC);
+  map.wrapS = map.wrapT = THREE.RepeatWrapping;
+  map.repeat.set(14, 14);
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.anisotropy = 4;
+  const bumpMap = new THREE.CanvasTexture(bmpC);
+  bumpMap.wrapS = bumpMap.wrapT = THREE.RepeatWrapping;
+  bumpMap.repeat.set(14, 14);
+  return { map, bumpMap };
+}
+
+function createIronTexture() {
+  const W = 256, H = 256;
+  const colC = makeCanvas(W, H), colCtx = colC.getContext('2d');
+  const rng = createRNG(606);
+  colCtx.fillStyle = '#303236';
+  colCtx.fillRect(0, 0, W, H);
+  for (let i = 0; i < 650; i++) {
+    const x = rng() * W, y = rng() * H, r = 2 + rng() * 9;
+    colCtx.fillStyle = rng() < 0.18
+      ? 'rgba(116,66,34,0.22)'
+      : `rgba(${34 + Math.round(rng() * 48)},${36 + Math.round(rng() * 48)},${42 + Math.round(rng() * 52)},0.28)`;
+    colCtx.beginPath();
+    colCtx.arc(x, y, r, 0, Math.PI * 2);
+    colCtx.fill();
+  }
+  const map = new THREE.CanvasTexture(colC);
+  map.wrapS = map.wrapT = THREE.RepeatWrapping;
+  map.colorSpace = THREE.SRGBColorSpace;
+  return map;
+}
+
+// Rich organic billowy cloud puff texture (multi-lobed FBM alpha + fake inner shading)
+function createCloudPuffTexture() {
+  const S = 256;
+  const c = makeCanvas(S, S);
+  const ctx = c.getContext('2d');
+  const img = ctx.createImageData(S, S);
+  const data = img.data;
+  for (let y = 0; y < S; y++) {
+    for (let x = 0; x < S; x++) {
+      const nx = (x / S) * 2 - 1;
+      const ny = (y / S) * 2 - 1;
+      const dist = Math.sqrt(nx * nx + ny * ny);
+      const n1 = fbm2(nx * 2.6 + 11.3, ny * 2.6 + 7.1, 4);
+      const n2 = fbm2(nx * 5.2 + 3.1, ny * 5.2 + 19.4, 3);
+      const radial = 1.0 - smoothstep(0.18, 0.96, dist + (n1 - 0.5) * 0.42);
+      const alpha = clamp(radial * (0.65 + n2 * 0.55), 0, 1);
+
+      // Encode soft 3D lobe lighting into RGB: bright upper-left crest, deeper lower-right belly
+      const lightGrad = clamp(0.56 - nx * 0.28 - ny * 0.34 + (n2 - 0.5) * 0.32, 0.18, 1.0);
+      const idx = (y * S + x) * 4;
+      const v = Math.round(lightGrad * 255);
+      data[idx] = v;
+      data[idx + 1] = Math.round(clamp(lightGrad * 0.985, 0, 1) * 255);
+      data[idx + 2] = Math.round(clamp(lightGrad * 0.955, 0, 1) * 255);
+      data[idx + 3] = Math.round(alpha * 255);
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+const ashlarTex = createAshlarTextures();
+const brokenTex = createFracturedStoneTextures();
+const oakTex = createOakTimberTextures();
+const ropeTex = createRopeTextures();
+const slateTex = createSlateRoofTextures();
+const grassTex = createGrassTerrainTextures();
+const ironMap = createIronTexture();
+const cloudPuffTex = createCloudPuffTexture();
+
+// Shared PBR Materials
+const matCastleStone = new THREE.MeshStandardMaterial({
+  map: ashlarTex.map,
+  bumpMap: ashlarTex.bumpMap,
+  bumpScale: 0.18,
+  roughnessMap: ashlarTex.roughnessMap,
+  roughness: 0.90,
+  metalness: 0.04
+});
+
+const matCastleDarkStone = new THREE.MeshStandardMaterial({
+  map: ashlarTex.map,
+  bumpMap: ashlarTex.bumpMap,
+  bumpScale: 0.22,
+  color: 0xbbb2a4,
+  roughness: 0.93,
+  metalness: 0.04
+});
+
+const matBrokenStone = new THREE.MeshStandardMaterial({
+  map: brokenTex.map,
+  bumpMap: brokenTex.bumpMap,
+  bumpScale: 0.24,
+  color: 0xd4cab8,
+  roughness: 0.96,
+  metalness: 0.02
+});
+
+const matOak = new THREE.MeshStandardMaterial({
+  map: oakTex.map,
+  bumpMap: oakTex.bumpMap,
+  bumpScale: 0.14,
+  roughness: 0.84,
+  metalness: 0.05
+});
+
+const matDarkOak = new THREE.MeshStandardMaterial({
+  map: oakTex.map,
+  bumpMap: oakTex.bumpMap,
+  bumpScale: 0.16,
+  color: 0x8e7256,
+  roughness: 0.88,
+  metalness: 0.05
+});
+
+const matIron = new THREE.MeshStandardMaterial({
+  map: ironMap,
+  roughness: 0.48,
+  metalness: 0.78
+});
+
+const matRope = new THREE.MeshStandardMaterial({
+  map: ropeTex.map,
+  bumpMap: ropeTex.bumpMap,
+  bumpScale: 0.18,
+  roughness: 0.95,
+  metalness: 0.02
+});
+
+const matSlate = new THREE.MeshStandardMaterial({
+  map: slateTex.map,
+  bumpMap: slateTex.bumpMap,
+  bumpScale: 0.15,
+  roughness: 0.72,
+  metalness: 0.14
+});
+
+const matDarkInterior = new THREE.MeshStandardMaterial({
+  color: 0x1a1714,
+  roughness: 1.0,
+  metalness: 0.0
+});
+
+const matBanner = new THREE.MeshStandardMaterial({
+  color: 0x8c1e1a,
+  roughness: 0.82,
+  metalness: 0.04,
+  side: THREE.DoubleSide
+});
+
+const matEmberCrack = new THREE.MeshBasicMaterial({
+  color: 0xff6a14,
+  transparent: true,
+  opacity: 0.0,
+  depthWrite: false
+});
+
+// ============================================================================
+// 5. GREEN HILL TERRAIN HEIGHTFIELD, INSTANCED FLORA & FRAMING LANDSCAPE
+// ============================================================================
+const CASTLE_CENTER_X = -0.3;
+const CASTLE_CENTER_Z = -12.0;
+const HILL_PLATEAU_Y = 8.4;
+
+function getTerrainHeight(x, z) {
+  // Primary hero green hill supporting the stone castle
+  const hx = (x - CASTLE_CENTER_X) / 17.5;
+  const hz = (z - CASTLE_CENTER_Z) / 14.5;
+  const hd2 = hx * hx + hz * hz;
+  // Flat-topped hill profile: plateau out to radius ~0.62, steep lush slope down to valley
+  const hillMask = 1.0 - smoothstep(0.46, 1.48, Math.sqrt(hd2));
+  let h = hillMask * HILL_PLATEAU_Y;
+
+  // Secondary shoulder ridges flanking the castle hill to frame the tall shot
+  const leftRidge = Math.exp(-(((x + 25) * (x + 25)) / 220 + ((z + 16) * (z + 16)) / 360)) * 7.8;
+  const rightRidge = Math.exp(-(((x - 26) * (x - 26)) / 240 + ((z + 18) * (z + 18)) / 360)) * 8.4;
+  h = Math.max(h, leftRidge, rightRidge);
+
+  // Foreground catapult knoll near viewer (z ~ 16..34) separated by a grassy dip (z ~ 6..12)
+  const fgRise = smoothstep(8.0, 20.5, z) * 3.15;
+  const fgKnoll = Math.exp(-(((x + 0.35) * (x + 0.35)) / 140 + ((z - 19.0) * (z - 19.0)) / 120)) * 0.9;
+  h += fgRise + fgKnoll;
+
+  // Distant rolling hills beyond the castle so horizon feels sweeping and real
+  if (z < -24) {
+    const farT = smoothstep(-24, -75, z);
+    const rolling = (Math.sin(x * 0.045 + 0.8) * 0.5 + 0.5) * 10.5
+                  + (Math.cos(x * 0.025 - z * 0.03) * 0.5 + 0.5) * 8.0;
+    h += farT * rolling;
+  }
+
+  // Organic hillside undulations (attenuated on castle hilltop & catapult pad so foundations sit flush)
+  const onCastlePad = 1.0 - smoothstep(0.55, 0.85, Math.sqrt(hd2));
+  const onCatapultPad = Math.exp(-(((x + 0.35) * (x + 0.35)) / 36 + ((z - 18.2) * (z - 18.2)) / 36));
+  const flatWeight = clamp(1.0 - Math.max(onCastlePad, onCatapultPad * 0.92), 0.04, 1.0);
+
+  const micro = (fbm2(x * 0.065 + 4.1, z * 0.065 - 2.3, 4) - 0.5) * 2.1
+              + (valueNoise2(x * 0.22, z * 0.22) - 0.5) * 0.45;
+  h += micro * flatWeight;
+
+  // Smoothly blend castle crown plateau back to exact HILL_PLATEAU_Y under the castle footprint
+  if (onCastlePad > 0.001) {
+    h = lerp(h, HILL_PLATEAU_Y, onCastlePad * 0.96);
+  }
+  return h;
+}
+
+const _tmpNormal = new THREE.Vector3();
+function getTerrainNormal(x, z, out = _tmpNormal) {
+  const eps = 0.35;
+  const hL = getTerrainHeight(x - eps, z);
+  const hR = getTerrainHeight(x + eps, z);
+  const hD = getTerrainHeight(x, z - eps);
+  const hU = getTerrainHeight(x, z + eps);
+  return out.set(hL - hR, 2 * eps, hD - hU).normalize();
+}
+
+// Build high-resolution sculpted terrain mesh with painterly slope/dirt/grass vertex colors
+(function buildTerrain() {
+  const sizeX = 180, sizeZ = 190;
+  const segX = 140, segZ = 150;
+  const geo = new THREE.PlaneGeometry(sizeX, sizeZ, segX, segZ);
+  geo.rotateX(-Math.PI / 2);
+  geo.translate(0, 0, -24);
+
+  const pos = geo.attributes.position;
+  const count = pos.count;
+  const colors = new Float32Array(count * 3);
+  const nrm = new THREE.Vector3();
+
+  for (let i = 0; i < count; i++) {
+    const x = pos.getX(i);
+    const z = pos.getZ(i);
+    const y = getTerrainHeight(x, z);
+    pos.setY(i, y);
+
+    getTerrainNormal(x, z, nrm);
+    const slope = 1.0 - nrm.y; // 0 = flat, higher = steeper crag
+
+    // Rich sunlit emerald/olive medieval meadow base
+    const patch = fbm2(x * 0.08 + 12.0, z * 0.08 + 5.0, 3);
+    let r = lerp(0.36, 0.56, patch);
+    let g = lerp(0.49, 0.68, patch);
+    let b = lerp(0.20, 0.30, patch);
+
+    // Deeper lush green in the valley dip & shadowed slope bases
+    const valleyShade = smoothstep(4.5, 0.8, y) * 0.25;
+    r *= (1 - valleyShade);
+    g *= (1 - valleyShade * 0.5);
+
+    // Sun-kissed golden grass crest on the castle hilltop
+    const hilltop = smoothstep(6.2, 8.3, y) * smoothstep(-28, -2, z);
+    r = lerp(r, r + 0.10, hilltop * 0.5);
+    g = lerp(g, g + 0.08, hilltop * 0.5);
+
+    // Exposed limestone crags on steep hillside slopes
+    const rockMask = smoothstep(0.11, 0.26, slope);
+    r = lerp(r, 0.52, rockMask * 0.78);
+    g = lerp(g, 0.50, rockMask * 0.78);
+    b = lerp(b, 0.44, rockMask * 0.78);
+
+    // Trampled muddy ochre siege emplacement around the foreground catapult
+    const distCat = Math.hypot((x + 0.35) * 0.85, (z - 18.2) * 0.9);
+    const mudMask = 1.0 - smoothstep(2.8, 7.6, distCat);
+    r = lerp(r, 0.48, mudMask * 0.82);
+    g = lerp(g, 0.39, mudMask * 0.82);
+    b = lerp(b, 0.25, mudMask * 0.82);
+
+    // Subtle dirt siege track winding from valley up left flank toward gatehouse
+    const trackCenterX = -4.2 + Math.sin(z * 0.12) * 2.2;
+    const trackDist = Math.abs(x - trackCenterX);
+    const trackMask = (1.0 - smoothstep(0.9, 2.5, trackDist)) * smoothstep(14, 5, z) * smoothstep(-7, -2, z);
+    r = lerp(r, 0.54, trackMask * 0.52);
+    g = lerp(g, 0.46, trackMask * 0.52);
+    b = lerp(b, 0.32, trackMask * 0.52);
+
+    colors[i * 3]     = r;
+    colors[i * 3 + 1] = g;
+    colors[i * 3 + 2] = b;
+  }
+
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  geo.computeVertexNormals();
+
+  const terrainMat = new THREE.MeshStandardMaterial({
+    map: grassTex.map,
+    bumpMap: grassTex.bumpMap,
+    bumpScale: 0.18,
+    vertexColors: true,
+    roughness: 0.94,
+    metalness: 0.02
+  });
+
+  const terrainMesh = new THREE.Mesh(geo, terrainMat);
+  terrainMesh.receiveShadow = true;
+  scene.add(terrainMesh);
+})();
+
+// Wind-swaying Instanced Grass Tufts
+const grassWindUniform = { value: 0 };
+(function buildInstancedGrass() {
+  // Multi-blade crossed grass tuft geometry
+  const bladeCount = 5;
+  const positions = [];
+  const normals = [];
+  const colors = [];
+  const rng = createRNG(707);
+
+  for (let b = 0; b < bladeCount; b++) {
+    const ang = (b / bladeCount) * Math.PI + (rng() - 0.5) * 0.35;
+    const h = 0.52 + rng() * 0.48;
+    const w = 0.11 + rng() * 0.06;
+    const lean = (rng() - 0.5) * 0.28;
+    const ox = (rng() - 0.5) * 0.24;
+    const oz = (rng() - 0.5) * 0.24;
+    const dx = Math.cos(ang) * w;
+    const dz = Math.sin(ang) * w;
+
+    // 2 triangles per tapered curved blade
+    const x0 = ox - dx, z0 = oz - dz;
+    const x1 = ox + dx, z1 = oz + dz;
+    const xm = ox + lean * 0.5, zm = oz + lean * 0.5;
+    const xt = ox + lean * 1.35, zt = oz + lean * 1.35;
+
+    positions.push(
+      x0, 0, z0,  x1, 0, z1,  xm + dx * 0.5, h * 0.55, zm + dz * 0.5,
+      x0, 0, z0,  xm + dx * 0.5, h * 0.55, zm + dz * 0.5,  xm - dx * 0.5, h * 0.55, zm - dz * 0.5,
+      xm - dx * 0.5, h * 0.55, zm - dz * 0.5,  xm + dx * 0.5, h * 0.55, zm + dz * 0.5,  xt, h, zt
+    );
+    for (let k = 0; k < 9; k++) normals.push(0, 1, 0);
+    // Dark olive root -> sunlit warm green tip
+    const baseC = [0.18, 0.28, 0.10];
+    const midC  = [0.34, 0.48, 0.16];
+    const tipC  = [0.56, 0.66, 0.25];
+    colors.push(
+      ...baseC, ...baseC, ...midC,
+      ...baseC, ...midC, ...midC,
+      ...midC, ...midC, ...tipC
+    );
+  }
+
+  const grassGeo = new THREE.BufferGeometry();
+  grassGeo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  grassGeo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  grassGeo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+
+  const grassMat = new THREE.MeshStandardMaterial({
+    vertexColors: true,
+    roughness: 0.88,
+    metalness: 0.0,
+    side: THREE.DoubleSide
+  });
+  grassMat.onBeforeCompile = (shader) => {
+    shader.uniforms.uWindTime = grassWindUniform;
+    shader.vertexShader = 'uniform float uWindTime;\n' + shader.vertexShader;
+    shader.vertexShader = shader.vertexShader.replace(
+      '#include <begin_vertex>',
+      `#include <begin_vertex>
+       float hFac = clamp(position.y, 0.0, 1.0);
+       float phase = instanceMatrix[3][0] * 0.35 + instanceMatrix[3][2] * 0.25;
+       float sway = sin(uWindTime * 2.1 + phase) * 0.16 + sin(uWindTime * 3.7 + phase * 1.7) * 0.06;
+       transformed.x += sway * hFac * hFac;
+       transformed.z += sway * 0.4 * hFac * hFac;`
+    );
+  };
+
+  const placements = [];
+  for (let i = 0; i < 620; i++) {
+    const x = (rng() - 0.5) * 44;
+    const z = -22 + rng() * 50;
+    // Skip right on top of castle footprint or dead-center under catapult skids
+    const inCastle = Math.abs(x - CASTLE_CENTER_X) < 10.2 && z > -20 && z < -4.5;
+    const underCat = Math.abs(x + 0.35) < 2.8 && Math.abs(z - 18.2) < 3.9;
+    if (inCastle || underCat) continue;
+    placements.push({ x, z, y: getTerrainHeight(x, z), s: 0.75 + rng() * 1.05, rot: rng() * Math.PI * 2 });
+  }
+
+  const inst = new THREE.InstancedMesh(grassGeo, grassMat, placements.length);
+  inst.receiveShadow = true;
+  const dummy = new THREE.Object3D();
+  for (let i = 0; i < placements.length; i++) {
+    const p = placements[i];
+    dummy.position.set(p.x, p.y - 0.05, p.z);
+    dummy.rotation.set(0, p.rot, 0);
+    dummy.scale.set(p.s, p.s * (0.85 + rng() * 0.4), p.s);
+    dummy.updateMatrix();
+    inst.setMatrixAt(i, dummy.matrix);
+  }
+  inst.instanceMatrix.needsUpdate = true;
+  scene.add(inst);
+})();
+
+// Hillside Rocky Outcrops & Framing Medieval Pine/Oak Trees
+(function buildRocksAndTrees() {
+  const rng = createRNG(808);
+  const dummy = new THREE.Object3D();
+
+  // 1. Weathered Mossy Limestone Boulders embedded along the green hill slope
+  const rockGeo = new THREE.DodecahedronGeometry(1.0, 1);
+  const rp = rockGeo.attributes.position;
+  for (let i = 0; i < rp.count; i++) {
+    const vx = rp.getX(i), vy = rp.getY(i), vz = rp.getZ(i);
+    const n = 0.78 + valueNoise2(vx * 2.4 + 3.1, vz * 2.4 + vy * 1.9) * 0.42;
+    rp.setXYZ(i, vx * n, vy * n * 0.72, vz * n);
+  }
+  rockGeo.computeVertexNormals();
+
+  const rockMat = new THREE.MeshStandardMaterial({
+    map: brokenTex.map,
+    bumpMap: brokenTex.bumpMap,
+    bumpScale: 0.25,
+    color: 0x8e8b7d,
+    roughness: 0.95,
+    metalness: 0.03
+  });
+
+  const rockSpots = [
+    // Prominent rocky crags anchoring the castle hill flanks & front slope
+    [-11.2, -3.5, 2.2], [-8.8, 0.8, 1.5], [-13.5, -9.5, 2.6],
+    [10.8, -3.2, 2.1], [12.4, -8.5, 2.4], [9.4, 2.4, 1.4],
+    [-4.8, 3.2, 1.15], [3.6, 2.6, 1.05], [-1.5, 1.2, 0.95],
+    [5.8, 14.5, 1.2], [-7.4, 16.5, 1.5], [-9.2, 21.5, 1.4],
+    [7.4, 22.8, 1.35], [-15.0, 6.0, 2.2], [15.5, 5.2, 2.3]
+  ];
+  for (let i = 0; i < 24; i++) {
+    const angle = rng() * Math.PI * 2;
+    const rad = 11 + rng() * 11;
+    const rx = CASTLE_CENTER_X + Math.cos(angle) * rad;
+    const rz = CASTLE_CENTER_Z + Math.sin(angle) * rad * 0.85;
+    rockSpots.push([rx, rz, 0.7 + rng() * 1.35]);
+  }
+
+  const rocksInst = new THREE.InstancedMesh(rockGeo, rockMat, rockSpots.length);
+  rocksInst.castShadow = true;
+  rocksInst.receiveShadow = true;
+  for (let i = 0; i < rockSpots.length; i++) {
+    const [rx, rz, sc] = rockSpots[i];
+    const ry = getTerrainHeight(rx, rz);
+    dummy.position.set(rx, ry - sc * 0.25, rz);
+    dummy.rotation.set((rng() - 0.5) * 0.5, rng() * Math.PI * 2, (rng() - 0.5) * 0.5);
+    dummy.scale.set(sc * (0.9 + rng() * 0.45), sc * (0.65 + rng() * 0.35), sc * (0.85 + rng() * 0.4));
+    dummy.updateMatrix();
+    rocksInst.setMatrixAt(i, dummy.matrix);
+  }
+  rocksInst.instanceMatrix.needsUpdate = true;
+  scene.add(rocksInst);
+
+  // 2. Framing Dark Conifer/Cypress Trees flanking the lower hill edges (kept clear of castle sightline)
+  const treeCoords = [
+    [-13.8, -1.5, 1.15], [-16.2, -5.8, 1.35], [-18.0, -11.5, 1.5], [-12.5, 4.8, 1.0],
+    [-15.8, 9.2, 1.25], [-11.5, 13.5, 0.95], [-19.5, 1.0, 1.4], [-14.2, -16.5, 1.3],
+    [13.6, -2.5, 1.18], [16.0, -6.8, 1.38], [17.8, -13.0, 1.45], [14.5, 4.2, 1.15],
+    [16.8, 9.8, 1.25], [12.8, 14.8, 1.0], [19.2, -1.2, 1.35], [14.8, -17.5, 1.3],
+    [-8.5, -24.5, 1.4], [0.5, -26.5, 1.5], [8.5, -24.5, 1.35], [-19.0, -22.0, 1.55],
+    [20.5, -21.5, 1.5], [-22.5, 12.0, 1.3], [22.0, 13.0, 1.3]
+  ];
+
+  const trunkGeo = new THREE.CylinderGeometry(0.16, 0.32, 2.6, 7);
+  trunkGeo.translate(0, 1.3, 0);
+  const trunkMat = new THREE.MeshStandardMaterial({ color: 0x3b2a1c, roughness: 0.95 });
+
+  // Multi-tiered stylized realistic spruce crown merged into 1 geometry
+  const tier1 = new THREE.ConeGeometry(1.7, 3.0, 8); tier1.translate(0, 3.0, 0);
+  const tier2 = new THREE.ConeGeometry(1.35, 2.7, 8); tier2.translate(0, 4.7, 0);
+  const tier3 = new THREE.ConeGeometry(0.92, 2.3, 8); tier3.translate(0, 6.2, 0);
+
+  // Merge non-indexed geometries cleanly
+  function mergeGeos(geos) {
+    let totalVerts = 0;
+    const nonIdx = geos.map(g => g.index ? g.toNonIndexed() : g);
+    for (const g of nonIdx) totalVerts += g.attributes.position.count;
+    const posArr = new Float32Array(totalVerts * 3);
+    const nrmArr = new Float32Array(totalVerts * 3);
+    let offset = 0;
+    for (const g of nonIdx) {
+      g.computeVertexNormals();
+      posArr.set(g.attributes.position.array, offset);
+      nrmArr.set(g.attributes.normal.array, offset);
+      offset += g.attributes.position.array.length;
+    }
+    const merged = new THREE.BufferGeometry();
+    merged.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
+    merged.setAttribute('normal', new THREE.BufferAttribute(nrmArr, 3));
+    return merged;
+  }
+
+  const foliageGeo = mergeGeos([tier1, tier2, tier3]);
+  const foliageMat = new THREE.MeshStandardMaterial({
+    color: 0x2a4522,
+    roughness: 0.92,
+    metalness: 0.02
+  });
+
+  const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, treeCoords.length);
+  const crowns = new THREE.InstancedMesh(foliageGeo, foliageMat, treeCoords.length);
+  trunks.castShadow = true; trunks.receiveShadow = true;
+  crowns.castShadow = true; crowns.receiveShadow = true;
+
+  const col = new THREE.Color();
+  for (let i = 0; i < treeCoords.length; i++) {
+    const [tx, tz, sc] = treeCoords[i];
+    const ty = getTerrainHeight(tx, tz);
+    dummy.position.set(tx, ty - 0.2, tz);
+    dummy.rotation.set((rng() - 0.5) * 0.06, rng() * Math.PI * 2, (rng() - 0.5) * 0.06);
+    dummy.scale.set(sc * (0.9 + rng() * 0.25), sc * (0.9 + rng() * 0.3), sc * (0.9 + rng() * 0.25));
+    dummy.updateMatrix();
+    trunks.setMatrixAt(i, dummy.matrix);
+    crowns.setMatrixAt(i, dummy.matrix);
+    col.setHSL(0.28 + (rng() - 0.5) * 0.05, 0.36 + rng() * 0.12, 0.17 + rng() * 0.08);
+    crowns.setColorAt(i, col);
+  }
+  trunks.instanceMatrix.needsUpdate = true;
+  crowns.instanceMatrix.needsUpdate = true;
+  crowns.instanceColor.needsUpdate = true;
+  scene.add(trunks, crowns);
+})();
+
+// ============================================================================
+// 6. THE ENORMOUS FOREGROUND CATAPULT (HERO SIEGE ENGINE NEAR VIEWER)
+// ============================================================================
+const CATAPULT_X = -0.35;
+const CATAPULT_Z = 18.2;
+const CATAPULT_Y = getTerrainHeight(CATAPULT_X, CATAPULT_Z);
+
+function createCatapultRig() {
+  const root = new THREE.Group();
+  root.position.set(CATAPULT_X, CATAPULT_Y, CATAPULT_Z);
+  const aimYaw = Math.atan2(CASTLE_CENTER_X - CATAPULT_X, CASTLE_CENTER_Z - CATAPULT_Z);
+  // Local -Z faces direction (-sin(rotY), 0, -cos(rotY)). Setting rotY = aimYaw + PI aims straight at castle!
+  root.rotation.y = aimYaw + Math.PI;
+  scene.add(root);
+
+  // Chassis group (moves during recoil slam & tension shudder)
+  const chassis = new THREE.Group();
+  root.add(chassis);
+
+  function addBeam(parent, w, h, d, x, y, z, rx = 0, ry = 0, rz = 0, mat = matOak) {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+    m.position.set(x, y, z);
+    m.rotation.set(rx, ry, rz);
+    m.castShadow = true;
+    m.receiveShadow = true;
+    parent.add(m);
+    return m;
+  }
+
+  // --- Massive Oak Base Frame (local -Z = front toward castle, +Z = rear toward viewer) ---
+  // Twin giant longitudinal skids
+  addBeam(chassis, 0.56, 0.62, 7.6, -1.95, 0.85, 0.0);
+  addBeam(chassis, 0.56, 0.62, 7.6,  1.95, 0.85, 0.0);
+  // Heavy iron nose caps & bolts on skid ends
+  for (const sx of [-1.95, 1.95]) {
+    for (const sz of [-3.65, 3.65]) {
+      addBeam(chassis, 0.62, 0.68, 0.36, sx, 0.85, sz, 0, 0, 0, matIron);
+    }
+  }
+  // 4 heavy cross-sleepers tying the chassis together
+  addBeam(chassis, 4.7, 0.52, 0.60, 0, 0.82, -3.15, 0, 0, 0, matDarkOak);
+  addBeam(chassis, 4.6, 0.52, 0.58, 0, 0.82, -1.25, 0, 0, 0, matDarkOak);
+  addBeam(chassis, 4.6, 0.48, 0.54, 0, 0.82,  1.35, 0, 0, 0, matDarkOak);
+  addBeam(chassis, 4.7, 0.52, 0.60, 0, 0.82,  3.25, 0, 0, 0, matDarkOak);
+  // Center timber plank deck
+  addBeam(chassis, 3.3, 0.16, 4.4, 0, 1.08, 0.9, 0, 0, 0, matDarkOak);
+
+  // --- 4 Heavy Iron-Rimmed Wooden Spoked Siege Wheels ---
+  const wheelRimGeo = new THREE.TorusGeometry(0.84, 0.14, 10, 22);
+  wheelRimGeo.rotateY(Math.PI / 2);
+  const wheelTireGeo = new THREE.TorusGeometry(0.95, 0.055, 8, 22);
+  wheelTireGeo.rotateY(Math.PI / 2);
+  const wheelHubGeo = new THREE.CylinderGeometry(0.24, 0.24, 0.44, 10);
+  wheelHubGeo.rotateZ(Math.PI / 2);
+  const spokeGeo = new THREE.BoxGeometry(0.12, 1.62, 0.14);
+
+  const wheels = [];
+  for (const wz of [-2.4, 2.35]) {
+    // Solid iron-bound wooden axle
+    const axle = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.14, 5.2, 10), matIron);
+    axle.rotation.z = Math.PI / 2;
+    axle.position.set(0, 0.86, wz);
+    axle.castShadow = true;
+    chassis.add(axle);
+
+    for (const wx of [-2.42, 2.42]) {
+      const wg = new THREE.Group();
+      wg.position.set(wx, 0.86, wz);
+      const rim = new THREE.Mesh(wheelRimGeo, matDarkOak);
+      const tire = new THREE.Mesh(wheelTireGeo, matIron);
+      const hub = new THREE.Mesh(wheelHubGeo, matIron);
+      rim.castShadow = tire.castShadow = hub.castShadow = true;
+      rim.receiveShadow = true;
+      wg.add(rim, tire, hub);
+      for (let s = 0; s < 4; s++) {
+        const sp = new THREE.Mesh(spokeGeo, matOak);
+        sp.rotation.x = (s * Math.PI) / 4;
+        sp.castShadow = true;
+        wg.add(sp);
+      }
+      chassis.add(wg);
+      wheels.push(wg);
+    }
+  }
+
+  // --- Towering Twin A-Frame Uprights & Massive Padded Stop Crossbar ---
+  for (const sx of [-1.95, 1.95]) {
+    // Main vertical stanchion (in front of torsion pivot so arm slams squarely into crossbar)
+    addBeam(chassis, 0.50, 4.9, 0.56, sx, 3.35, -2.15);
+    // Front inclined A-brace
+    addBeam(chassis, 0.40, 4.5, 0.42, sx, 3.05, -2.92, -0.34, 0, 0);
+    // Rear heavy diagonal thrust brace
+    addBeam(chassis, 0.44, 5.7, 0.44, sx, 2.95, -0.25, 0.70, 0, 0);
+    // Iron gusset brackets at structural joints
+    addBeam(chassis, 0.58, 0.48, 0.72, sx, 5.45, -2.15, 0, 0, 0, matIron);
+    addBeam(chassis, 0.58, 0.42, 0.68, sx, 1.35, -2.15, 0, 0, 0, matIron);
+  }
+
+  // Giant horizontal padded stop crossbar (where arm slams on release!)
+  addBeam(chassis, 4.85, 0.62, 0.66, 0, 5.45, -2.15);
+  // Thick wrapped rope/leather recoil buffer cushion on the rear face of the crossbar
+  const cushion = new THREE.Mesh(new THREE.CylinderGeometry(0.46, 0.46, 1.75, 14), matRope);
+  cushion.rotation.z = Math.PI / 2;
+  cushion.position.set(0, 5.42, -1.78);
+  cushion.castShadow = true;
+  cushion.receiveShadow = true;
+  chassis.add(cushion);
+
+  // Diagonal X-bracing bars beneath the top crossbar for unmistakable silhouette
+  addBeam(chassis, 0.24, 1.8, 0.24, -1.25, 4.75, -2.15, 0, 0, -0.78, matDarkOak);
+  addBeam(chassis, 0.24, 1.8, 0.24,  1.25, 4.75, -2.15, 0, 0,  0.78, matDarkOak);
+
+  // --- Giant Twisted Torsion Rope Skein (Behind crossbar so arm whips up & slams into cushion) ---
+  const PIVOT_Y = 1.68;
+  const PIVOT_Z = -0.85;
+  const torsionSkein = new THREE.Mesh(new THREE.CylinderGeometry(0.50, 0.50, 3.9, 16), matRope);
+  torsionSkein.rotation.z = Math.PI / 2;
+  torsionSkein.position.set(0, PIVOT_Y, PIVOT_Z);
+  torsionSkein.castShadow = true;
+  torsionSkein.receiveShadow = true;
+  chassis.add(torsionSkein);
+
+  // Heavy outer iron ratchet-tension caps on left/right ends of the torsion skein
+  for (const sx of [-2.28, 2.28]) {
+    const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.62, 0.62, 0.26, 12), matIron);
+    cap.rotation.z = Math.PI / 2;
+    cap.position.set(sx, PIVOT_Y, PIVOT_Z);
+    cap.castShadow = true;
+    chassis.add(cap);
+    // Tension lever pin protruding through cap
+    addBeam(chassis, 0.16, 1.55, 0.16, sx + (sx > 0 ? 0.16 : -0.16), PIVOT_Y, PIVOT_Z, 0.4, 0, 0, matIron);
+  }
+
+  // --- Colossal Oak Throwing Arm + Forged Iron Bands + Heavy Sling Cup ---
+  const armPivot = new THREE.Group();
+  armPivot.position.set(0, PIVOT_Y, PIVOT_Z);
+  chassis.add(armPivot);
+
+  const ARM_LEN = 6.9;
+  // Tapered giant oak throwing spar
+  const armBeam = new THREE.Mesh(new THREE.CylinderGeometry(0.20, 0.34, ARM_LEN, 10), matOak);
+  armBeam.position.set(0, ARM_LEN * 0.5 - 0.3, 0);
+  armBeam.castShadow = true;
+  armBeam.receiveShadow = true;
+  armPivot.add(armBeam);
+
+  // Forged iron strengthening hoops along the throwing arm
+  for (const hPos of [1.1, 2.4, 3.8, 5.1, 6.05]) {
+    const r = lerp(0.35, 0.21, hPos / ARM_LEN);
+    const band = new THREE.Mesh(new THREE.CylinderGeometry(r + 0.03, r + 0.03, 0.16, 12), matIron);
+    band.position.set(0, hPos, 0);
+    band.castShadow = true;
+    armPivot.add(band);
+  }
+
+  // Heavy Timber & Iron Boulder Cup / Cradle on the forward (-Z) face of the arm tip
+  // (faces upward when cocked back at +1.15 rad, cradling the boulder and hurling it forward!)
+  const cupGroup = new THREE.Group();
+  cupGroup.position.set(0, ARM_LEN - 0.35, -0.32);
+  armPivot.add(cupGroup);
+
+  const cupBowl = new THREE.Mesh(
+    new THREE.SphereGeometry(0.95, 14, 10, 0, Math.PI * 2, Math.PI * 0.44, Math.PI * 0.56),
+    matDarkOak
+  );
+  cupBowl.rotation.x = -Math.PI * 0.5;
+  cupBowl.castShadow = true;
+  cupBowl.receiveShadow = true;
+  cupGroup.add(cupBowl);
+
+  // Iron straps clasping the boulder cup
+  const cupRim = new THREE.Mesh(new THREE.TorusGeometry(0.93, 0.075, 8, 16), matIron);
+  cupRim.position.set(0, 0, -0.16);
+  cupRim.castShadow = true;
+  cupGroup.add(cupRim);
+
+  // Exact boulder center anchor inside the cup
+  const cupAnchor = new THREE.Object3D();
+  cupAnchor.position.set(0, 0.08, -0.52);
+  cupGroup.add(cupAnchor);
+
+  // --- Rear Windlass Winch Drum, Iron Ratchet Cogwheel & Pull Rope ---
+  const WINCH_Y = 1.62;
+  const WINCH_Z = 2.95;
+  const winchGroup = new THREE.Group();
+  winchGroup.position.set(0, WINCH_Y, WINCH_Z);
+  chassis.add(winchGroup);
+
+  // Side stanchions for rear winch
+  addBeam(chassis, 0.32, 1.35, 0.36, -1.95, 1.48, WINCH_Z, 0, 0, 0, matDarkOak);
+  addBeam(chassis, 0.32, 1.35, 0.36,  1.95, 1.48, WINCH_Z, 0, 0, 0, matDarkOak);
+
+  const winchDrum = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.32, 3.65, 14), matRope);
+  winchDrum.rotation.z = Math.PI / 2;
+  winchDrum.castShadow = true;
+  winchGroup.add(winchDrum);
+
+  // Prominent iron ratchet cogwheel + timber handspikes on right (camera-facing!) side
+  const gearDisc = new THREE.Mesh(new THREE.CylinderGeometry(0.76, 0.76, 0.16, 16), matIron);
+  gearDisc.rotation.z = Math.PI / 2;
+  gearDisc.position.set(2.26, 0, 0);
+  gearDisc.castShadow = true;
+  winchGroup.add(gearDisc);
+
+  for (let t = 0; t < 12; t++) {
+    const ang = (t / 12) * Math.PI * 2;
+    const tooth = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.22, 0.14), matIron);
+    tooth.position.set(2.26, Math.sin(ang) * 0.80, Math.cos(ang) * 0.80);
+    tooth.rotation.x = -ang;
+    winchGroup.add(tooth);
+  }
+  for (let sp = 0; sp < 4; sp++) {
+    const ang = (sp / 4) * Math.PI * 2;
+    const spike = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.08, 1.35, 6), matOak);
+    spike.position.set(2.48, Math.sin(ang) * 0.65, Math.cos(ang) * 0.65);
+    spike.rotation.x = Math.PI / 2 - ang;
+    spike.castShadow = true;
+    winchGroup.add(spike);
+  }
+
+  // Dynamic Pull-Rope linking winch drum to arm tip (visible during cocking, goes slack on release)
+  const pullRope = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.055, 1.0, 8), matRope);
+  pullRope.castShadow = true;
+  chassis.add(pullRope);
+
+  // Ground anchor stakes hammered into the earth behind the rear beam (static on root)
+  for (const sx of [-1.45, 1.45]) {
+    addBeam(root, 0.22, 1.6, 0.22, sx, 0.55, 3.85, -0.35, 0, 0, matDarkOak);
+  }
+
+  // --- Foreground Pile of Massive Reserve Granite Boulders beside the Catapult ---
+  const resGeo = new THREE.IcosahedronGeometry(0.76, 2);
+  const resPos = resGeo.attributes.position;
+  for (let i = 0; i < resPos.count; i++) {
+    const vx = resPos.getX(i), vy = resPos.getY(i), vz = resPos.getZ(i);
+    const n = 0.86 + valueNoise2(vx * 3.1 + 1.5, vz * 3.1 + vy * 2.2) * 0.28;
+    resPos.setXYZ(i, vx * n, vy * n, vz * n);
+  }
+  resGeo.computeVertexNormals();
+  const reserveSpots = [
+    [-4.3, 0.65, 2.1, 1.02], [-5.4, 0.62, 1.2, 0.96], [-4.8, 1.55, 1.55, 0.90],
+    [3.8, 0.65, 1.9, 1.05], [4.9, 0.62, 1.1, 0.92]
+  ];
+  for (const [bx, by, bz, bs] of reserveSpots) {
+    const rb = new THREE.Mesh(resGeo, matBrokenStone);
+    rb.position.set(bx, by, bz);
+    rb.scale.setScalar(bs);
+    rb.rotation.set(bx, bz, by);
+    rb.castShadow = true;
+    rb.receiveShadow = true;
+    root.add(rb);
+  }
+
+  const _pA = new THREE.Vector3();
+  const _pB = new THREE.Vector3();
+  const _mid = new THREE.Vector3();
+  const _dir = new THREE.Vector3();
+  const _up = new THREE.Vector3(0, 1, 0);
+
+  function update(armAngle, recoilZ, chassisPitch, shakeAmt, winchAngle, ropeAttached) {
+    // Arm angle: +1.18 = cocked back toward viewer (+Z), -0.14 = slammed forward into padded crossbar (-Z)
+    armPivot.rotation.x = armAngle;
+
+    // Recoil chassis lunge + subtle timber shudder under high torsion
+    chassis.position.set(
+      (Math.sin(shakeAmt * 53) * 0.03) * shakeAmt,
+      Math.max(0, Math.sin(chassisPitch * 3.0) * 0.14),
+      recoilZ
+    );
+    chassis.rotation.x = chassisPitch;
+    chassis.rotation.z = Math.cos(shakeAmt * 41) * 0.012 * shakeAmt;
+
+    // Wheels roll slightly with chassis recoil
+    for (let i = 0; i < wheels.length; i++) {
+      wheels[i].rotation.x = recoilZ * 1.05;
+    }
+
+    // Torsion rope visibly twists as arm winds back
+    torsionSkein.rotation.x = armAngle * 2.4;
+    winchGroup.rotation.x = winchAngle;
+
+    // Stretch pull-rope from winch drum to arm collar
+    if (ropeAttached) {
+      pullRope.visible = true;
+      _pA.set(0, WINCH_Y + 0.15, WINCH_Z);
+      // Arm attachment point at distance 5.65 along arm in chassis-local space
+      const armR = 5.65;
+      _pB.set(
+        0,
+        PIVOT_Y + Math.cos(armAngle) * armR,
+        PIVOT_Z + Math.sin(armAngle) * armR
+      );
+      _mid.addVectors(_pA, _pB).multiplyScalar(0.5);
+      _dir.subVectors(_pB, _pA);
+      const len = _dir.length();
+      pullRope.position.copy(_mid);
+      pullRope.scale.set(1, len, 1);
+      pullRope.quaternion.setFromUnitVectors(_up, _dir.normalize());
+    } else {
+      pullRope.visible = false;
+    }
+  }
+
+  function getCupWorldPos(out) {
+    root.updateMatrixWorld(true);
+    return cupAnchor.getWorldPosition(out);
+  }
+
+  return { root, chassis, armPivot, update, getCupWorldPos };
+}
+
+const catapultRig = createCatapultRig();
+
+// ============================================================================
+// 7. MODULAR DESTRUCTIBLE STONE CASTLE & MONUMENTAL GREAT TOWER
+// ============================================================================
+const castleRoot = new THREE.Group();
+castleRoot.position.set(CASTLE_CENTER_X, HILL_PLATEAU_Y, CASTLE_CENTER_Z);
+scene.add(castleRoot);
+
+// Animated wind-fluttering banners registry
+const animatedBanners = [];
+function createBanner(parent, x, y, z, poleH = 3.2, len = 2.4, h = 0.72) {
+  const g = new THREE.Group();
+  g.position.set(x, y, z);
+  const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.07, poleH, 6), matDarkOak);
+  pole.position.y = poleH * 0.5;
+  pole.castShadow = true;
+  g.add(pole);
+
+  const finial = new THREE.Mesh(new THREE.ConeGeometry(0.11, 0.34, 6), matIron);
+  finial.position.y = poleH + 0.14;
+  g.add(finial);
+
+  const clothGeo = new THREE.PlaneGeometry(len, h, 8, 2);
+  clothGeo.translate(len * 0.5, 0, 0);
+  const pos = clothGeo.attributes.position;
+  // Taper into a medieval pennant tail
+  for (let i = 0; i < pos.count; i++) {
+    const px = pos.getX(i);
+    const py = pos.getY(i);
+    const t = px / len;
+    pos.setY(i, py * (1.0 - t * 0.62));
+  }
+  const basePositions = new Float32Array(pos.array);
+  const cloth = new THREE.Mesh(clothGeo, matBanner);
+  cloth.position.set(0.04, poleH - h * 0.52, 0);
+  cloth.castShadow = true;
+  g.add(cloth);
+  parent.add(g);
+
+  animatedBanners.push({ mesh: cloth, geo: clothGeo, base: basePositions, len, phase: x * 0.7 + z * 0.4 });
+  return g;
+}
+
+function updateBanners(time) {
+  for (let b = 0; b < animatedBanners.length; b++) {
+    const bn = animatedBanners[b];
+    const pos = bn.geo.attributes.position;
+    const base = bn.base;
+    const len = bn.len;
+    for (let i = 0; i < pos.count; i++) {
+      const bx = base[i * 3];
+      const by = base[i * 3 + 1];
+      const t = clamp(bx / len, 0, 1);
+      const wave = Math.sin(time * 5.2 - t * 5.5 + bn.phase) * 0.24 * t
+                 + Math.sin(time * 8.7 - t * 9.0 + bn.phase) * 0.09 * t;
+      pos.setXYZ(i, bx, by + wave * 0.25, wave);
+    }
+    pos.needsUpdate = true;
+    bn.geo.computeVertexNormals();
+  }
+}
+
+// Helper for static masonry pieces inside castleRoot with uniform world-scale stone UVs
+function addStoneBox(parent, w, h, d, x, y, z, mat = matCastleStone, cast = true) {
+  const geo = new THREE.BoxGeometry(w, h, d);
+  // Scale UVs by real world face dimensions so stone courses stay crisp and uniform everywhere
+  const uv = geo.attributes.uv;
+  const tile = 6.2;
+  const faceDims = [
+    [d, h], [d, h], // +X, -X
+    [w, d], [w, d], // +Y, -Y
+    [w, h], [w, h]  // +Z, -Z
+  ];
+  for (let f = 0; f < 6; f++) {
+    const [fw, fh] = faceDims[f];
+    const base = f * 4;
+    for (let v = 0; v < 4; v++) {
+      uv.setXY(base + v, uv.getX(base + v) * (fw / tile), uv.getY(base + v) * (fh / tile));
+    }
+  }
+  uv.needsUpdate = true;
+  const m = new THREE.Mesh(geo, mat);
+  m.position.set(x, y, z);
+  m.castShadow = cast;
+  m.receiveShadow = true;
+  parent.add(m);
+  return m;
+}
+
+function addMerlonRow(parent, x0, x1, y, z, count, w = 0.72, h = 0.92, d = 0.62, alongZ = false) {
+  for (let i = 0; i < count; i++) {
+    const t = count > 1 ? i / (count - 1) : 0.5;
+    const px = alongZ ? x0 : lerp(x0, x1, t);
+    const pz = alongZ ? lerp(x0, x1, t) : z;
+    if (alongZ) {
+      addStoneBox(parent, d, h, w, px, y + h * 0.5, pz, matCastleStone);
+    } else {
+      addStoneBox(parent, w, h, d, px, y + h * 0.5, pz, matCastleStone);
+    }
+  }
+}
+
+// --- 7A. Foundation Retaining Plinth, Bailey Courtyard & Static Curtain Walls ---
+(function buildStaticCastleBase() {
+  // Deep battered stone retaining wall so the castle anchors solidly into the green hill crest
+  addStoneBox(castleRoot, 18.6, 4.4, 14.2, -0.6, -2.15, 0.5, matCastleDarkStone, true);
+  // Sloped outer stone plinth apron along the front face
+  const apron = new THREE.Mesh(new THREE.BoxGeometry(19.2, 2.8, 1.4), matCastleDarkStone);
+  apron.position.set(-0.6, -1.0, 7.6);
+  apron.rotation.x = 0.24;
+  apron.castShadow = true;
+  apron.receiveShadow = true;
+  castleRoot.add(apron);
+
+  // Inner courtyard dark cobble ground
+  addStoneBox(castleRoot, 16.4, 0.3, 12.2, -0.6, -0.05, 0.4, matCastleDarkStone, false);
+
+  // FRONT CURTAIN WALL — Left Static Section (x = -8.6 .. -3.8, z = +6.4) + Arched Gatehouse
+  addStoneBox(castleRoot, 4.8, 6.8, 2.0, -6.2, 3.4, 6.4, matCastleStone);
+  // Gatehouse projecting barbican frame & recessed dark arched portal
+  addStoneBox(castleRoot, 2.8, 7.8, 0.7, -5.8, 3.9, 7.45, matCastleDarkStone);
+  const archDark = new THREE.Mesh(new THREE.BoxGeometry(1.65, 3.2, 0.65), matDarkInterior);
+  archDark.position.set(-5.8, 1.65, 7.56);
+  castleRoot.add(archDark);
+  const archTop = new THREE.Mesh(new THREE.CylinderGeometry(0.82, 0.82, 0.65, 12, 1, false, 0, Math.PI), matDarkInterior);
+  archTop.rotation.z = Math.PI / 2;
+  archTop.rotation.y = Math.PI / 2;
+  archTop.position.set(-5.8, 3.22, 7.56);
+  castleRoot.add(archTop);
+  // Iron portcullis bars inside gatehouse
+  for (let gx = -0.6; gx <= 0.61; gx += 0.3) {
+    addStoneBox(castleRoot, 0.08, 3.3, 0.08, -5.8 + gx, 2.1, 7.75, matIron, false);
+  }
+  for (let gy = 1.2; gy <= 3.0; gy += 0.6) {
+    addStoneBox(castleRoot, 1.5, 0.08, 0.08, -5.8, gy, 7.75, matIron, false);
+  }
+  // Gatehouse merlons
+  addMerlonRow(castleRoot, -7.8, -4.1, 6.8, 7.1, 4, 0.78, 0.95, 0.62);
+
+  // FRONT CURTAIN WALL — Right Static Section (x = +1.4 .. +5.6, z = +6.4)
+  addStoneBox(castleRoot, 4.2, 6.8, 2.0, 3.5, 3.4, 6.4, matCastleStone);
+  // Heavy vertical buttress & arrow slit on right curtain wall
+  addStoneBox(castleRoot, 0.95, 6.2, 0.75, 3.6, 3.1, 7.55, matCastleDarkStone);
+  addStoneBox(castleRoot, 0.22, 1.45, 0.3, 2.3, 4.2, 7.36, matDarkInterior, false);
+  addMerlonRow(castleRoot, 1.85, 5.05, 6.8, 7.1, 4, 0.74, 0.95, 0.62);
+
+  // Side & Rear Curtain Walls + Rear Flanking Turrets (creates authentic depth seen through Breach #1!)
+  addStoneBox(castleRoot, 1.8, 6.5, 11.8, -8.5, 3.25, 0.5, matCastleDarkStone);
+  addStoneBox(castleRoot, 1.8, 6.5, 11.8,  6.7, 3.25, 0.5, matCastleDarkStone);
+  addStoneBox(castleRoot, 16.2, 6.8, 1.8, -0.9, 3.4, -5.5, matCastleDarkStone);
+  addMerlonRow(castleRoot, -7.4, 5.6, 6.8, -5.8, 9, 0.8, 0.9, 0.6);
+
+  // Inner bailey stone stair & dark timber barracks roof behind left wall (visible through breach)
+  addStoneBox(castleRoot, 3.6, 3.6, 3.2, -5.5, 1.8, 2.2, matCastleDarkStone);
+  const hallRoof = new THREE.Mesh(new THREE.ConeGeometry(2.8, 2.4, 4), matSlate);
+  hallRoof.position.set(-5.5, 4.7, 2.2);
+  hallRoof.rotation.y = Math.PI / 4;
+  hallRoof.castShadow = true;
+  castleRoot.add(hallRoof);
+
+  // Rear left & right corner turrets
+  for (const [rx, rz] of [[-8.2, -5.5], [6.6, -5.5]]) {
+    const drum = new THREE.Mesh(new THREE.CylinderGeometry(2.0, 2.25, 11.2, 14), matCastleDarkStone);
+    drum.position.set(rx, 5.6, rz);
+    drum.castShadow = true;
+    drum.receiveShadow = true;
+    castleRoot.add(drum);
+    const cap = new THREE.Mesh(new THREE.ConeGeometry(2.35, 3.8, 14), matSlate);
+    cap.position.set(rx, 13.0, rz);
+    cap.castShadow = true;
+    castleRoot.add(cap);
+  }
+
+  // LEFT FRONT CORNER TOWER (Intact architectural anchor balancing the silhouette)
+  const leftTower = new THREE.Group();
+  leftTower.position.set(-8.6, 0, 6.0);
+  castleRoot.add(leftTower);
+
+  const ltBase = new THREE.Mesh(new THREE.CylinderGeometry(2.25, 2.75, 4.2, 16), matCastleDarkStone);
+  ltBase.position.y = 1.6;
+  ltBase.castShadow = true;
+  ltBase.receiveShadow = true;
+  leftTower.add(ltBase);
+
+  const ltDrum = new THREE.Mesh(new THREE.CylinderGeometry(2.2, 2.25, 7.6, 16), matCastleStone);
+  ltDrum.position.y = 7.2;
+  ltDrum.castShadow = true;
+  ltDrum.receiveShadow = true;
+  leftTower.add(ltDrum);
+
+  const ltCollar = new THREE.Mesh(new THREE.CylinderGeometry(2.52, 2.22, 0.72, 16), matCastleDarkStone);
+  ltCollar.position.y = 11.15;
+  ltCollar.castShadow = true;
+  leftTower.add(ltCollar);
+
+  // Left tower crenellations
+  for (let i = 0; i < 10; i++) {
+    const a = (i / 10) * Math.PI * 2;
+    const mer = new THREE.Mesh(new THREE.BoxGeometry(0.75, 0.92, 0.55), matCastleStone);
+    mer.position.set(Math.sin(a) * 2.22, 11.95, Math.cos(a) * 2.22);
+    mer.rotation.y = a;
+    mer.castShadow = true;
+    leftTower.add(mer);
+  }
+
+  // Left tower steep conical slate roof & fluttering banner
+  const ltRoof = new THREE.Mesh(new THREE.ConeGeometry(2.38, 4.4, 16), matSlate);
+  ltRoof.position.y = 14.3;
+  ltRoof.castShadow = true;
+  leftTower.add(ltRoof);
+
+  // Arrow slits on left tower front
+  for (const sy of [5.8, 8.8]) {
+    addStoneBox(leftTower, 0.22, 1.35, 0.25, 0.2, sy, 2.18, matDarkInterior, false);
+  }
+  createBanner(leftTower, 0, 16.3, 0, 2.8, 2.3, 0.68);
+})();
+
+// --- 7B. TARGET #1: DESTRUCTIBLE FRONT CURTAIN WALL BREACH BLOCKS (x = -3.8 .. +1.4, z = +6.4) ---
+// Built from real running-bond ashlar blocks in ONE InstancedMesh -> genuine physical hole punched through!
+const wallBlocks = [];
+const wallBlockGeo = new THREE.BoxGeometry(1, 1, 1);
+{
+  // Match real-world masonry scale of static walls so destructible blocks blend seamlessly before impact
+  const buv = wallBlockGeo.attributes.uv;
+  for (let i = 0; i < buv.count; i++) {
+    buv.setXY(i, buv.getX(i) * 0.22 + 0.11, buv.getY(i) * 0.18 + 0.08);
+  }
+  buv.needsUpdate = true;
+}
+let wallBreachInst;
+(function buildDestructibleWallBreach() {
+  const rng = createRNG(901);
+  const startX = -3.8;
+  const endX = 1.4;
+  const width = endX - startX; // 5.2 units wide
+  const courses = 6;
+  const courseH = 6.8 / courses; // ~1.133 per course
+  const wallZ = 6.4;
+
+  // 2 depth layers (front outer ashlar + rear inner masonry) so hole shows real wall thickness
+  for (let row = 0; row < courses; row++) {
+    const y = (row + 0.5) * courseH;
+    const cols = row % 2 === 0 ? 5 : 6;
+    const bw = width / cols;
+    for (let col = 0; col < cols; col++) {
+      const cx = startX + (col + 0.5) * bw;
+      for (let layer = 0; layer < 2; layer++) {
+        const cz = wallZ + (layer === 0 ? 0.50 : -0.48);
+        const sx = bw * 0.985;
+        const sy = courseH * 0.985;
+        const sz = 0.96;
+        // Convert castle-local pos to world space for unified physics
+        const wx = CASTLE_CENTER_X + cx;
+        const wy = HILL_PLATEAU_Y + y;
+        const wz = CASTLE_CENTER_Z + cz;
+        wallBlocks.push({
+          homePos: new THREE.Vector3(wx, wy, wz),
+          pos: new THREE.Vector3(wx, wy, wz),
+          vel: new THREE.Vector3(),
+          quat: new THREE.Quaternion(),
+          angVel: new THREE.Vector3(),
+          scale: new THREE.Vector3(sx, sy, sz),
+          localX: cx,
+          localY: y,
+          layer,
+          active: false,
+          delay: 0,
+          settled: false,
+          jitter: (rng() - 0.5) * 0.5
+        });
+      }
+    }
+  }
+
+  // Top crenellation merlons along the destructible wall crest
+  for (let m = 0; m < 5; m++) {
+    const cx = lerp(-3.35, 0.95, m / 4);
+    const wx = CASTLE_CENTER_X + cx;
+    const wy = HILL_PLATEAU_Y + 6.8 + 0.48;
+    const wz = CASTLE_CENTER_Z + 7.05;
+    wallBlocks.push({
+      homePos: new THREE.Vector3(wx, wy, wz),
+      pos: new THREE.Vector3(wx, wy, wz),
+      vel: new THREE.Vector3(),
+      quat: new THREE.Quaternion(),
+      angVel: new THREE.Vector3(),
+      scale: new THREE.Vector3(0.76, 0.96, 0.62),
+      localX: cx,
+      localY: 7.28,
+      layer: 0,
+      active: false,
+      delay: 0,
+      settled: false,
+      jitter: (rng() - 0.5) * 0.4
+    });
+  }
+
+  wallBreachInst = new THREE.InstancedMesh(wallBlockGeo, matCastleStone, wallBlocks.length);
+  wallBreachInst.castShadow = true;
+  wallBreachInst.receiveShadow = true;
+  scene.add(wallBreachInst);
+})();
+
+// --- 7C. TARGET #2: DESTRUCTIBLE RIGHT FRONT CORNER TOWER (x = +6.8, z = +5.9) ---
+const CORNER_TOWER_LX = 6.8;
+const CORNER_TOWER_LZ = 5.9;
+const CORNER_TOWER_WX = CASTLE_CENTER_X + CORNER_TOWER_LX;
+const CORNER_TOWER_WZ = CASTLE_CENTER_Z + CORNER_TOWER_LZ;
+
+const cornerTowerBlocks = [];
+let cornerTowerInst;
+const cornerRoofPieces = [];
+const cornerTowerBeams = [];
+
+(function buildDestructibleCornerTower() {
+  const rng = createRNG(902);
+  const baseGroup = new THREE.Group();
+  baseGroup.position.set(CORNER_TOWER_LX, 0, CORNER_TOWER_LZ);
+  castleRoot.add(baseGroup);
+
+  // Static Lower Battered Base Stump (stays standing as smoking broken ruin after Shot #2!)
+  const stumpBase = new THREE.Mesh(new THREE.CylinderGeometry(2.55, 3.05, 5.8, 16), matCastleDarkStone);
+  stumpBase.position.y = 1.9;
+  stumpBase.castShadow = true;
+  stumpBase.receiveShadow = true;
+  baseGroup.add(stumpBase);
+
+  // Dark hollow interior shaft of the stump (visible once upper tower shears off!)
+  const hollowCore = new THREE.Mesh(new THREE.CylinderGeometry(1.78, 1.85, 2.2, 14), matDarkInterior);
+  hollowCore.position.y = 4.65;
+  baseGroup.add(hollowCore);
+
+  // Jagged broken masonry teeth crowning the ruined stump (tucked inside intact blocks until impact)
+  for (let i = 0; i < 12; i++) {
+    const a = (i / 12) * Math.PI * 2;
+    const h = 0.7 + ((i * 7) % 5) * 0.28;
+    const tooth = new THREE.Mesh(new THREE.BoxGeometry(0.95, h, 0.72), matBrokenStone);
+    tooth.position.set(Math.sin(a) * 2.1, 4.75 + h * 0.4, Math.cos(a) * 2.1);
+    tooth.rotation.set((rng() - 0.5) * 0.2, a, (rng() - 0.5) * 0.2);
+    tooth.castShadow = true;
+    tooth.receiveShadow = true;
+    baseGroup.add(tooth);
+  }
+
+  // Protruding splintered oak floor joists inside the broken stump rim
+  for (let j = -1; j <= 1; j++) {
+    const joist = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.24, 3.9), matDarkOak);
+    joist.position.set(j * 0.85, 4.82, 0.1);
+    joist.rotation.y = 0.35;
+    joist.castShadow = true;
+    baseGroup.add(joist);
+  }
+
+  // Destructible Upper Stone Cylinder Courses (y = 4.8 .. 12.0) built from real masonry segments!
+  const courses = 6;
+  const startY = 4.85;
+  const courseH = 1.18;
+  const segsPerCourse = 12;
+  const radius = 2.18;
+
+  for (let row = 0; row < courses; row++) {
+    const ly = startY + (row + 0.5) * courseH;
+    const isCorbel = row === courses - 1;
+    const r = isCorbel ? radius + 0.20 : radius;
+    const arcW = (2 * Math.PI * r) / segsPerCourse * 1.03;
+    const angleOffset = (row % 2) * (Math.PI / segsPerCourse);
+
+    for (let s = 0; s < segsPerCourse; s++) {
+      const a = (s / segsPerCourse) * Math.PI * 2 + angleOffset;
+      const wx = CORNER_TOWER_WX + Math.sin(a) * r;
+      const wy = HILL_PLATEAU_Y + ly;
+      const wz = CORNER_TOWER_WZ + Math.cos(a) * r;
+      const q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), a);
+      cornerTowerBlocks.push({
+        homePos: new THREE.Vector3(wx, wy, wz),
+        homeQuat: q.clone(),
+        pos: new THREE.Vector3(wx, wy, wz),
+        vel: new THREE.Vector3(),
+        quat: q.clone(),
+        angVel: new THREE.Vector3(),
+        scale: new THREE.Vector3(arcW, courseH * 0.98, isCorbel ? 0.92 : 0.78),
+        localY: ly,
+        angle: a,
+        active: false,
+        delay: 0,
+        settled: false
+      });
+    }
+  }
+
+  // 10 Crenellation Merlons crowning the Right Corner Tower (y = 12.35)
+  for (let m = 0; m < 10; m++) {
+    const a = (m / 10) * Math.PI * 2;
+    const r = 2.38;
+    const wx = CORNER_TOWER_WX + Math.sin(a) * r;
+    const wy = HILL_PLATEAU_Y + 12.35;
+    const wz = CORNER_TOWER_WZ + Math.cos(a) * r;
+    const q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), a);
+    cornerTowerBlocks.push({
+      homePos: new THREE.Vector3(wx, wy, wz),
+      homeQuat: q.clone(),
+      pos: new THREE.Vector3(wx, wy, wz),
+      vel: new THREE.Vector3(),
+      quat: q.clone(),
+      angVel: new THREE.Vector3(),
+      scale: new THREE.Vector3(0.84, 0.98, 0.56),
+      localY: 12.35,
+      angle: a,
+      active: false,
+      delay: 0,
+      settled: false
+    });
+  }
+
+  cornerTowerInst = new THREE.InstancedMesh(wallBlockGeo, matCastleStone, cornerTowerBlocks.length);
+  cornerTowerInst.castShadow = true;
+  cornerTowerInst.receiveShadow = true;
+  scene.add(cornerTowerInst);
+
+  // Destructible Conical Slate Roof split into 8 real triangular roof wedges + finial spire!
+  const roofBaseY = HILL_PLATEAU_Y + 12.2;
+  const roofH = 5.0;
+  const roofR = 2.68;
+  const wedges = 8;
+  const wedgeArc = (Math.PI * 2) / wedges;
+
+  for (let i = 0; i < wedges; i++) {
+    const a0 = i * wedgeArc;
+    const aMid = a0 + wedgeArc * 0.5;
+    // Build a thick triangular wedge slab centered around its own centroid so tumbling looks weighty
+    const g = new THREE.Group();
+    const coneSlice = new THREE.Mesh(
+      new THREE.ConeGeometry(roofR, roofH, 3, 1, false, a0, wedgeArc * 1.03),
+      matSlate
+    );
+    coneSlice.castShadow = true;
+    coneSlice.receiveShadow = true;
+    // Offset cone so group pivot sits near the wedge's center of mass
+    const comR = roofR * 0.42;
+    const comX = Math.sin(aMid) * comR;
+    const comZ = Math.cos(aMid) * comR;
+    const comY = roofH * 0.34;
+    coneSlice.position.set(-comX, roofH * 0.5 - comY, -comZ);
+    g.add(coneSlice);
+
+    // Underside timber rafter beam
+    const rafter = new THREE.Mesh(new THREE.BoxGeometry(0.18, roofH * 0.9, 0.18), matOak);
+    rafter.position.set(0, 0, 0);
+    rafter.rotation.y = aMid;
+    rafter.rotation.x = 0.42;
+    g.add(rafter);
+
+    const homePos = new THREE.Vector3(CORNER_TOWER_WX + comX, roofBaseY + comY, CORNER_TOWER_WZ + comZ);
+    g.position.copy(homePos);
+    scene.add(g);
+
+    cornerRoofPieces.push({
+      mesh: g,
+      homePos,
+      homeQuat: new THREE.Quaternion(),
+      pos: homePos.clone(),
+      vel: new THREE.Vector3(),
+      quat: new THREE.Quaternion(),
+      angVel: new THREE.Vector3(),
+      angle: aMid,
+      active: false,
+      settled: false,
+      isSpire: false
+    });
+  }
+
+  // Tall finial + waving crimson banner atop the corner tower roof (flies off on Impact #2!)
+  const spireGroup = new THREE.Group();
+  const spireHome = new THREE.Vector3(CORNER_TOWER_WX, roofBaseY + roofH - 0.25, CORNER_TOWER_WZ);
+  spireGroup.position.copy(spireHome);
+  createBanner(spireGroup, 0, 0, 0, 3.0, 2.35, 0.7);
+  scene.add(spireGroup);
+  cornerRoofPieces.push({
+    mesh: spireGroup,
+    homePos: spireHome,
+    homeQuat: new THREE.Quaternion(),
+    pos: spireHome.clone(),
+    vel: new THREE.Vector3(),
+    quat: new THREE.Quaternion(),
+    angVel: new THREE.Vector3(),
+    angle: 0.4,
+    active: false,
+    settled: false,
+    isSpire: true
+  });
+
+  // Interior timber beams inside upper tower that snap out on impact
+  for (let i = 0; i < 6; i++) {
+    const bm = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.26, 3.6), matOak);
+    const homePos = new THREE.Vector3(
+      CORNER_TOWER_WX + (rng() - 0.5) * 1.4,
+      HILL_PLATEAU_Y + 6.5 + i * 0.9,
+      CORNER_TOWER_WZ + (rng() - 0.5) * 1.4
+    );
+    const hq = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, i * 0.85, 0));
+    bm.position.copy(homePos);
+    bm.quaternion.copy(hq);
+    bm.castShadow = true;
+    scene.add(bm);
+    cornerTowerBeams.push({
+      mesh: bm, homePos, homeQuat: hq,
+      pos: homePos.clone(), vel: new THREE.Vector3(),
+      quat: hq.clone(), angVel: new THREE.Vector3(),
+      active: false, settled: false
+    });
+  }
+})();
+
+// --- 7D. TARGET #3: THE MONUMENTAL GREAT TOWER (KEEP) WITH CRACKING, LEANING & 5-CHUNK COLLAPSE ---
+const KEEP_LX = -0.7;
+const KEEP_LZ = -1.2;
+const KEEP_WX = CASTLE_CENTER_X + KEEP_LX;
+const KEEP_WZ = CASTLE_CENTER_Z + KEEP_LZ;
+const KEEP_HINGE_WY = HILL_PLATEAU_Y + 7.2;
+const KEEP_HINGE_WZ = KEEP_WZ + 3.1; // Front crush pivot line facing viewer!
+
+const greatTowerPivot = new THREE.Group();
+greatTowerPivot.position.set(KEEP_WX, KEEP_HINGE_WY, KEEP_HINGE_WZ);
+scene.add(greatTowerPivot);
+
+const keepMegaChunks = [];
+const keepCrackMeshes = [];
+const keepSpallBlocks = [];
+let keepSpallInst;
+
+(function buildGreatTower() {
+  const rng = createRNG(903);
+
+  // 1. Static Massive Lower Keep Pedestal (remains as jagged shattered ruin after collapse)
+  const keepBase = new THREE.Group();
+  keepBase.position.set(KEEP_LX, 0, KEEP_LZ);
+  castleRoot.add(keepBase);
+
+  // Battered solid lower stone bastion (y = -1.2 .. 7.4)
+  addStoneBox(keepBase, 8.2, 8.4, 7.4, 0, 3.0, 0, matCastleDarkStone);
+  // Heavy corner buttresses anchoring the keep
+  for (const bx of [-4.0, 4.0]) {
+    for (const bz of [-3.5, 3.5]) {
+      addStoneBox(keepBase, 1.35, 7.8, 1.35, bx, 3.3, bz, matCastleDarkStone);
+    }
+  }
+  // Jagged broken limestone crown hidden inside the intact keep base (exposed once upper keep tips forward!)
+  for (let i = 0; i < 16; i++) {
+    const px = lerp(-3.6, 3.6, (i % 4) / 3) + (rng() - 0.5) * 0.6;
+    const pz = lerp(-3.0, 3.0, Math.floor(i / 4) / 3) + (rng() - 0.5) * 0.6;
+    const bh = 0.8 + rng() * 1.9;
+    const slab = new THREE.Mesh(new THREE.BoxGeometry(1.75, bh, 1.55), matBrokenStone);
+    slab.position.set(px, 6.9 + bh * 0.4, pz);
+    slab.rotation.set((rng() - 0.5) * 0.25, (rng() - 0.5) * 0.3, (rng() - 0.5) * 0.25);
+    slab.castShadow = true;
+    slab.receiveShadow = true;
+    keepBase.add(slab);
+  }
+
+  // Helper: register a mega-chunk that moves rigidly with greatTowerPivot during lean,
+  // then detaches into world-space tumbling physics when the tower breaks apart mid-fall!
+  function registerMegaChunk(chunkGroup, localX, localY, localZ, breakBias) {
+    chunkGroup.position.set(localX, localY, localZ);
+    greatTowerPivot.add(chunkGroup);
+    keepMegaChunks.push({
+      group: chunkGroup,
+      homeLocalPos: new THREE.Vector3(localX, localY, localZ),
+      homeLocalQuat: new THREE.Quaternion(),
+      detached: false,
+      pos: new THREE.Vector3(),
+      vel: new THREE.Vector3(),
+      quat: new THREE.Quaternion(),
+      angVel: new THREE.Vector3(),
+      breakBias,
+      settled: false
+    });
+  }
+
+  // Local coordinates inside greatTowerPivot:
+  // Pivot is at (KEEP_WX, HILL_PLATEAU_Y + 7.2, KEEP_WZ + 3.1).
+  // So Keep centerline is at local (x = 0, z = -3.1), and local y = 0 corresponds to castle y = 7.2!
+
+  // --- MEGA-CHUNK 0: Mid-Lower Keep Shaft (local y = 0 .. 5.2, castle y = 7.2 .. 12.4) ---
+  const chunk0 = new THREE.Group();
+  addStoneBox(chunk0, 7.6, 5.4, 6.8, 0, 0, 0, matCastleStone);
+  for (const bx of [-3.65, 3.65]) {
+    for (const bz of [-3.2, 3.2]) {
+      addStoneBox(chunk0, 1.05, 5.4, 1.05, bx, 0, bz, matCastleDarkStone);
+    }
+  }
+  // Tall recessed Gothic lancet windows on front face
+  for (const wx of [-1.8, 0, 1.8]) {
+    addStoneBox(chunk0, 0.52, 2.35, 0.35, wx, 0.4, 3.36, matDarkInterior, false);
+    addStoneBox(chunk0, 0.72, 0.24, 0.48, wx, -0.82, 3.42, matCastleDarkStone, false);
+  }
+  registerMegaChunk(chunk0, 0, 2.7, -3.1, new THREE.Vector3(-0.8, 0.5, 2.6));
+
+  // --- MEGA-CHUNK 1: Upper Keep Great Hall & Machicolation Gallery (local y = 5.2 .. 10.6) ---
+  const chunk1 = new THREE.Group();
+  addStoneBox(chunk1, 7.4, 5.4, 6.6, 0, 0, 0, matCastleStone);
+  // Projecting heavy stone corbel machicolation crown along top edge
+  addStoneBox(chunk1, 8.2, 0.92, 7.4, 0, 2.45, 0, matCastleDarkStone);
+  // Individual stone corbel brackets under the overhang (great shadow detail!)
+  for (let cx = -3.4; cx <= 3.41; cx += 0.97) {
+    addStoneBox(chunk1, 0.34, 0.78, 0.56, cx, 1.85, 3.45, matCastleDarkStone);
+  }
+  // Twin grand arched windows on upper front face
+  for (const wx of [-1.55, 1.55]) {
+    addStoneBox(chunk1, 0.92, 2.45, 0.35, wx, -0.1, 3.26, matDarkInterior, false);
+    const arch = new THREE.Mesh(new THREE.CylinderGeometry(0.46, 0.46, 0.35, 10), matDarkInterior);
+    arch.rotation.x = Math.PI / 2;
+    arch.position.set(wx, 1.12, 3.26);
+    chunk1.add(arch);
+  }
+  registerMegaChunk(chunk1, 0, 8.1, -3.1, new THREE.Vector3(0.4, 1.2, 4.2));
+
+  // --- MEGA-CHUNK 2: Front-Left Corner Octagonal Bartizan Turret ---
+  const chunk2 = new THREE.Group();
+  const turL = new THREE.Mesh(new THREE.CylinderGeometry(1.48, 1.38, 6.8, 8), matCastleStone);
+  turL.castShadow = true; turL.receiveShadow = true;
+  chunk2.add(turL);
+  const capL = new THREE.Mesh(new THREE.ConeGeometry(1.75, 3.6, 8), matSlate);
+  capL.position.y = 5.1;
+  capL.castShadow = true;
+  chunk2.add(capL);
+  createBanner(chunk2, 0, 6.8, 0, 2.5, 2.0, 0.58);
+  registerMegaChunk(chunk2, -3.8, 10.6, 0.25, new THREE.Vector3(-4.6, 2.4, 5.2));
+
+  // --- MEGA-CHUNK 3: Front-Right Corner Octagonal Bartizan Turret ---
+  const chunk3 = new THREE.Group();
+  const turR = new THREE.Mesh(new THREE.CylinderGeometry(1.48, 1.38, 6.8, 8), matCastleStone);
+  turR.castShadow = true; turR.receiveShadow = true;
+  chunk3.add(turR);
+  const capR = new THREE.Mesh(new THREE.ConeGeometry(1.75, 3.6, 8), matSlate);
+  capR.position.y = 5.1;
+  capR.castShadow = true;
+  chunk3.add(capR);
+  registerMegaChunk(chunk3, 3.8, 10.6, 0.25, new THREE.Vector3(4.8, 2.2, 5.0));
+
+  // --- MEGA-CHUNK 4: Keep Crown Parapet, Steep Pitched Slate Roof, Rear Turrets & Main Banner ---
+  const chunk4 = new THREE.Group();
+  // Crenellated front/side crown parapet
+  addStoneBox(chunk4, 8.2, 1.45, 0.72, 0, 0.72,  3.35, matCastleStone);
+  addStoneBox(chunk4, 8.2, 1.45, 0.72, 0, 0.72, -3.35, matCastleDarkStone);
+  addStoneBox(chunk4, 0.72, 1.45, 6.2, -3.75, 0.72, 0, matCastleStone);
+  addStoneBox(chunk4, 0.72, 1.45, 6.2,  3.75, 0.72, 0, matCastleStone);
+  addMerlonRow(chunk4, -3.4, 3.4, 1.45, 3.4, 6, 0.78, 1.05, 0.68);
+  // Central steep hipped slate keep roof
+  const mainRoof = new THREE.Mesh(new THREE.ConeGeometry(5.1, 4.9, 4), matSlate);
+  mainRoof.position.y = 3.2;
+  mainRoof.rotation.y = Math.PI / 4;
+  mainRoof.castShadow = true;
+  mainRoof.receiveShadow = true;
+  chunk4.add(mainRoof);
+  // Two rear corner turrets
+  for (const rx of [-3.7, 3.7]) {
+    const rt = new THREE.Mesh(new THREE.CylinderGeometry(1.3, 1.25, 4.2, 8), matCastleDarkStone);
+    rt.position.set(rx, 1.0, -3.25);
+    rt.castShadow = true;
+    chunk4.add(rt);
+    const rc = new THREE.Mesh(new THREE.ConeGeometry(1.55, 3.1, 8), matSlate);
+    rc.position.set(rx, 4.5, -3.25);
+    rc.castShadow = true;
+    chunk4.add(rc);
+  }
+  // Tall crowning royal banner at the summit of the Great Tower!
+  createBanner(chunk4, 0, 5.4, 0, 3.8, 3.1, 0.88);
+  registerMegaChunk(chunk4, 0, 11.0, -3.1, new THREE.Vector3(0.6, 2.8, 6.4));
+
+  // 2. Dramatic Jagged Fracture Cracks (dark charred core + glowing fiery ember edge!) on Chunk 0 & Chunk 1
+  const crackDarkMat = new THREE.MeshBasicMaterial({ color: 0x160a05, transparent: true, opacity: 0.0 });
+  const crackSegments = [
+    // Main diagonal lightning-bolt fissure tearing across the front face of the Great Tower
+    [chunk0, -3.2, -1.8, 3.46, 2.6, 0.28,  0.42],
+    [chunk0, -1.1, -0.7, 3.46, 2.4, 0.34, -0.25],
+    [chunk0,  0.8,  0.6, 3.46, 2.8, 0.36,  0.52],
+    [chunk0,  2.7,  1.9, 3.46, 2.3, 0.28,  0.22],
+    // Secondary branching fissure tearing upward into Chunk 1
+    [chunk0, -0.2,  1.5, 3.46, 2.5, 0.26,  1.15],
+    [chunk1,  0.3, -1.2, 3.36, 3.1, 0.32,  1.28],
+    [chunk1,  1.2,  0.6, 3.36, 2.4, 0.24,  0.72],
+    [chunk1, -1.4, -0.8, 3.36, 2.3, 0.24, -0.88],
+    // Side-wall fracture cracks visible on right sunlit flank
+    [chunk0,  3.86, 0.4, 1.1, 3.6, 0.30,  0.48, Math.PI / 2],
+    [chunk0,  3.86, -1.0, -1.0, 3.2, 0.26, -0.35, Math.PI / 2],
+    [chunk1,  3.76, -1.1, 0.9, 3.0, 0.28,  0.62, Math.PI / 2]
+  ];
+  for (const seg of crackSegments) {
+    const [parent, x, y, z, len, w, rz, ry = 0] = seg;
+    const grp = new THREE.Group();
+    grp.position.set(x, y, z);
+    grp.rotation.set(0, ry, rz);
+
+    const glow = new THREE.Mesh(new THREE.PlaneGeometry(len * 1.08, w * 1.8), matEmberCrack);
+    glow.position.z = 0.01;
+    const dark = new THREE.Mesh(new THREE.PlaneGeometry(len, w * 0.72), crackDarkMat);
+    dark.position.z = 0.025;
+    grp.add(glow, dark);
+    parent.add(grp);
+    keepCrackMeshes.push({ grp, darkMat: crackDarkMat, glowMat: matEmberCrack });
+  }
+
+  // 3. Spalling Masonry Blocks lined along the fracture zone & upper keep face (rain off during crack & lean!)
+  for (let i = 0; i < 64; i++) {
+    const side = i < 42 ? 0 : (i < 54 ? 1 : 2); // mostly front face + right flank + left flank
+    let lx, ly, lz;
+    if (side === 0) {
+      lx = (rng() - 0.5) * 7.2;
+      ly = 6.8 + rng() * 11.2;
+      lz = 3.25;
+    } else if (side === 1) {
+      lx = 3.65;
+      ly = 6.8 + rng() * 10.5;
+      lz = (rng() - 0.5) * 6.0;
+    } else {
+      lx = -3.65;
+      ly = 6.8 + rng() * 10.5;
+      lz = (rng() - 0.5) * 6.0;
+    }
+    const wx = KEEP_WX + lx;
+    const wy = HILL_PLATEAU_Y + ly;
+    const wz = KEEP_WZ + lz;
+    keepSpallBlocks.push({
+      homePos: new THREE.Vector3(wx, wy, wz),
+      // Offset relative to greatTowerPivot so spall stones follow the tower's lean until they detach!
+      pivotRel: new THREE.Vector3(lx, ly - 7.2, lz - 3.1),
+      pos: new THREE.Vector3(wx, wy, wz),
+      vel: new THREE.Vector3(),
+      quat: new THREE.Quaternion(),
+      angVel: new THREE.Vector3(),
+      scale: new THREE.Vector3(0.55 + rng() * 0.72, 0.45 + rng() * 0.55, 0.48 + rng() * 0.52),
+      triggerTime: 12.68 + rng() * 1.95, // progressively spall during crack -> lean -> collapse!
+      active: false,
+      settled: false
+    });
+  }
+
+  keepSpallInst = new THREE.InstancedMesh(wallBlockGeo, matBrokenStone, keepSpallBlocks.length);
+  keepSpallInst.castShadow = true;
+  keepSpallInst.receiveShadow = true;
+  scene.add(keepSpallInst);
+})();
+
+// ============================================================================
+// 8. TERRAIN-BOUNCING DEBRIS PHYSICS, PROJECTILES & VOLUMETRIC DUST/FIRE VFX
+// ============================================================================
+const GRAVITY = -28.0;
+const _rbNormal = new THREE.Vector3();
+const _rbDeltaQ = new THREE.Quaternion();
+const _rbAxis = new THREE.Vector3();
+const _rbMat = new THREE.Matrix4();
+const _rbZeroScale = new THREE.Vector3(0, 0, 0);
+
+// Shared physical rigid-body step with real sloped-hill bounce, tumbling & rolling friction
+function stepRigidBody(b, dt, radius, restitution = 0.28, bounceDustFn = null) {
+  if (!b.active || b.settled) return;
+  b.vel.y += GRAVITY * dt;
+  b.pos.addScaledVector(b.vel, dt);
+
+  // Spin rotation integration
+  const angSpeed = b.angVel.length();
+  if (angSpeed > 0.001) {
+    _rbAxis.copy(b.angVel).divideScalar(angSpeed);
+    _rbDeltaQ.setFromAxisAngle(_rbAxis, angSpeed * dt);
+    b.quat.premultiply(_rbDeltaQ).normalize();
+  }
+
+  const groundY = getTerrainHeight(b.pos.x, b.pos.z) + radius;
+  if (b.pos.y < groundY) {
+    b.pos.y = groundY;
+    getTerrainNormal(b.pos.x, b.pos.z, _rbNormal);
+    const vn = b.vel.dot(_rbNormal);
+    if (vn < 0) {
+      const impactSpeed = -vn;
+      if (bounceDustFn && impactSpeed > 5.8) {
+        bounceDustFn(b.pos.x, b.pos.y - radius * 0.4, b.pos.z, clamp(impactSpeed * 0.14, 0.7, 2.6));
+      }
+      // Reflect along sloped hill normal so stones naturally kick & tumble downhill!
+      b.vel.addScaledVector(_rbNormal, -(1 + restitution) * vn);
+      // Tangential friction
+      b.vel.x *= 0.80;
+      b.vel.z *= 0.80;
+      // Couple rolling spin to ground motion
+      b.angVel.set(b.vel.z * 0.9, b.angVel.y * 0.7, -b.vel.x * 0.9);
+      b.angVel.multiplyScalar(0.84);
+    }
+    // Downhill gravity slide assist on steep hillside slopes
+    const slopeTilt = 1.0 - _rbNormal.y;
+    if (slopeTilt > 0.08) {
+      b.vel.x += _rbNormal.x * 16.0 * dt;
+      b.vel.z += _rbNormal.z * 16.0 * dt;
+    } else if (b.vel.lengthSq() < 0.25 && b.angVel.lengthSq() < 0.3) {
+      b.vel.set(0, 0, 0);
+      b.angVel.set(0, 0, 0);
+      b.settled = true;
+    }
+  }
+}
+
+// --- 8A. Pooled Extra Debris InstancedMeshes (Zero runtime GC allocations) ---
+function createDebrisPool(geo, mat, capacity) {
+  const mesh = new THREE.InstancedMesh(geo, mat, capacity);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  mesh.frustumCulled = false;
+  scene.add(mesh);
+
+  const items = [];
+  for (let i = 0; i < capacity; i++) {
+    items.push({
+      active: false,
+      settled: false,
+      pos: new THREE.Vector3(),
+      vel: new THREE.Vector3(),
+      quat: new THREE.Quaternion(),
+      angVel: new THREE.Vector3(),
+      scale: new THREE.Vector3(1, 1, 1),
+      radius: 0.4,
+      restitution: 0.28
+    });
+    _rbMat.compose(items[i].pos, items[i].quat, _rbZeroScale);
+    mesh.setMatrixAt(i, _rbMat);
+  }
+  mesh.instanceMatrix.needsUpdate = true;
+
+  let cursor = 0;
+  function spawn(px, py, pz, vx, vy, vz, sx, sy, sz, spin = 5.5, rest = 0.28) {
+    const it = items[cursor];
+    cursor = (cursor + 1) % capacity;
+    it.active = true;
+    it.settled = false;
+    it.pos.set(px, py, pz);
+    it.vel.set(vx, vy, vz);
+    it.quat.setFromEuler(new THREE.Euler(px * 1.7, py * 2.3, pz * 1.3));
+    it.angVel.set((Math.sin(cursor * 12.9) ) * spin, (Math.cos(cursor * 7.3)) * spin, (Math.sin(cursor * 19.1)) * spin);
+    it.scale.set(sx, sy, sz);
+    it.radius = Math.max(sx, sy, sz) * 0.42;
+    it.restitution = rest;
+  }
+
+  function update(dt, bounceDustFn) {
+    let dirty = false;
+    for (let i = 0; i < capacity; i++) {
+      const it = items[i];
+      if (!it.active) continue;
+      if (!it.settled) {
+        stepRigidBody(it, dt, it.radius, it.restitution, bounceDustFn);
+        _rbMat.compose(it.pos, it.quat, it.scale);
+        mesh.setMatrixAt(i, _rbMat);
+        dirty = true;
+      }
+    }
+    if (dirty) mesh.instanceMatrix.needsUpdate = true;
+  }
+
+  function reset() {
+    cursor = 0;
+    for (let i = 0; i < capacity; i++) {
+      items[i].active = false;
+      items[i].settled = false;
+      _rbMat.compose(items[i].pos, items[i].quat, _rbZeroScale);
+      mesh.setMatrixAt(i, _rbMat);
+    }
+    mesh.instanceMatrix.needsUpdate = true;
+  }
+
+  return { spawn, update, reset, items, mesh };
+}
+
+// Jagged fractured rock shard geometry
+const shardGeo = new THREE.DodecahedronGeometry(0.55, 0);
+{
+  const sp = shardGeo.attributes.position;
+  for (let i = 0; i < sp.count; i++) {
+    const x = sp.getX(i), y = sp.getY(i), z = sp.getZ(i);
+    const n = 0.76 + valueNoise2(x * 4.5 + 2.0, z * 4.5 + y * 3.1) * 0.52;
+    sp.setXYZ(i, x * n, y * n * 0.85, z * n);
+  }
+  shardGeo.computeVertexNormals();
+}
+
+const poolRockShards  = createDebrisPool(shardGeo, matBrokenStone, 230);
+const poolAshlarRub   = createDebrisPool(wallBlockGeo, matCastleStone, 150);
+const poolTimberBeam  = createDebrisPool(wallBlockGeo, matOak, 68);
+const poolSlateShard  = createDebrisPool(wallBlockGeo, matSlate, 56);
+
+// --- 8B. Custom Single-Draw-Call Volumetric Dust, Smoke, Fire & Rolling Pyroclastic Cloud System ---
+const MAX_VFX = 820;
+
+const vfxSystem = (function createVolumetricVFX() {
+  const baseQuad = new THREE.PlaneGeometry(2, 2);
+  const geo = new THREE.InstancedBufferGeometry();
+  geo.index = baseQuad.index;
+  geo.attributes.position = baseQuad.attributes.position;
+  geo.attributes.uv = baseQuad.attributes.uv;
+
+  const aPos      = new Float32Array(MAX_VFX * 3);
+  const aScaleRot = new Float32Array(MAX_VFX * 2);
+  const aColor    = new Float32Array(MAX_VFX * 4);
+  const aMeta     = new Float32Array(MAX_VFX * 2); // x = emissiveMix, y = sunRim
+
+  const attrPos      = new THREE.InstancedBufferAttribute(aPos, 3).setUsage(THREE.DynamicDrawUsage);
+  const attrScaleRot = new THREE.InstancedBufferAttribute(aScaleRot, 2).setUsage(THREE.DynamicDrawUsage);
+  const attrColor    = new THREE.InstancedBufferAttribute(aColor, 4).setUsage(THREE.DynamicDrawUsage);
+  const attrMeta     = new THREE.InstancedBufferAttribute(aMeta, 2).setUsage(THREE.DynamicDrawUsage);
+
+  geo.setAttribute('aPos', attrPos);
+  geo.setAttribute('aScaleRot', attrScaleRot);
+  geo.setAttribute('aColor', attrColor);
+  geo.setAttribute('aMeta', attrMeta);
+  geo.instanceCount = 0;
+
+  const mat = new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    depthTest: true,
+    uniforms: {
+      uMap: { value: cloudPuffTex },
+      uFogColor: { value: scene.fog.color },
+      uFogDensity: { value: scene.fog.density }
+    },
+    vertexShader: `
+      attribute vec3 aPos;
+      attribute vec2 aScaleRot;
+      attribute vec4 aColor;
+      attribute vec2 aMeta;
+
+      varying vec2 vUv;
+      varying vec4 vColor;
+      varying vec2 vMeta;
+      varying float vFogDepth;
+
+      void main() {
+        vUv = uv;
+        vColor = aColor;
+        vMeta = aMeta;
+
+        float sz = aScaleRot.x;
+        float ang = aScaleRot.y;
+        float c = cos(ang), s = sin(ang);
+        vec2 rotPos = vec2(position.x * c - position.y * s, position.x * s + position.y * c) * sz;
+
+        vec4 mvCenter = modelViewMatrix * vec4(aPos, 1.0);
+        mvCenter.xy += rotPos;
+        vFogDepth = -mvCenter.z;
+        gl_Position = projectionMatrix * mvCenter;
+      }
+    `,
+    fragmentShader: `
+      uniform sampler2D uMap;
+      uniform vec3 uFogColor;
+      uniform float uFogDensity;
+
+      varying vec2 vUv;
+      varying vec4 vColor;
+      varying vec2 vMeta;
+      varying float vFogDepth;
+
+      void main() {
+        vec4 tex = texture2D(uMap, vUv);
+        float alpha = tex.a * vColor.a;
+        if (alpha < 0.008) discard;
+
+        // tex.r holds baked 3D volumetric lobe lighting (bright upper-left crest, shadowed lower belly)
+        float lobe = tex.r;
+        float emissive = vMeta.x;
+        float sunRim = vMeta.y;
+
+        // Matte dust & smoke: sculpted sunlit warm ochre crest vs cool dusty core shadow
+        vec3 shadowTint = vColor.rgb * vec3(0.56, 0.54, 0.55);
+        vec3 litTint    = vColor.rgb * mix(vec3(1.06, 0.99, 0.88), vec3(1.26, 1.12, 0.90), sunRim);
+        vec3 matteCol   = mix(shadowTint, litTint, smoothstep(0.20, 0.86, lobe));
+
+        // Fire & sparks: blazing hot core rolling into rich incandescent orange-gold
+        vec3 fireCore = mix(vColor.rgb * 1.4, vec3(2.8, 2.1, 0.85), smoothstep(0.32, 0.88, tex.a * lobe * 1.4));
+        vec3 finalCol = mix(matteCol, fireCore, emissive);
+
+        // Subtle atmospheric fog for distant clouds (muted for roaring fire)
+        float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * vFogDepth * vFogDepth);
+        finalCol = mix(finalCol, uFogColor, fogFactor * (1.0 - emissive * 0.85) * 0.72);
+
+        gl_FragColor = vec4(finalCol, alpha);
+      }
+    `
+  });
+
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.frustumCulled = false;
+  mesh.renderOrder = 10;
+  scene.add(mesh);
+
+  // Pre-allocated particle records
+  const pool = [];
+  for (let i = 0; i < MAX_VFX; i++) {
+    pool.push({
+      active: false,
+      age: 0,
+      life: 1,
+      x: 0, y: 0, z: 0,
+      vx: 0, vy: 0, vz: 0,
+      drag: 0.98,
+      gravity: 0,
+      size0: 1, size1: 3,
+      rot: 0, rotVel: 0,
+      r: 1, g: 1, b: 1,
+      alphaMax: 0.7,
+      emissive: 0,
+      sunRim: 0.5,
+      hugTerrain: false,
+      groundOffset: 0,
+      fadeIn: 0.14
+    });
+  }
+  const activeIndices = new Int32Array(MAX_VFX);
+  const distSqArr = new Float32Array(MAX_VFX);
+  let cursor = 0;
+
+  function spawn(opts) {
+    // Prefer an inactive slot first, else ring-overwrite
+    let p = null;
+    for (let tries = 0; tries < 24; tries++) {
+      const idx = (cursor + tries) % MAX_VFX;
+      if (!pool[idx].active) {
+        p = pool[idx];
+        cursor = (idx + 1) % MAX_VFX;
+        break;
+      }
+    }
+    if (!p) {
+      p = pool[cursor];
+      cursor = (cursor + 1) % MAX_VFX;
+    }
+    p.active = true;
+    p.age = 0;
+    p.life = opts.life || 2.0;
+    p.x = opts.x; p.y = opts.y; p.z = opts.z;
+    p.vx = opts.vx || 0; p.vy = opts.vy || 0; p.vz = opts.vz || 0;
+    p.drag = opts.drag !== undefined ? opts.drag : 0.965;
+    p.gravity = opts.gravity !== undefined ? opts.gravity : 0;
+    p.size0 = opts.size0 || 1.0;
+    p.size1 = opts.size1 || 3.5;
+    p.rot = opts.rot !== undefined ? opts.rot : (cursor * 1.73) % (Math.PI * 2);
+    p.rotVel = opts.rotVel !== undefined ? opts.rotVel : ((cursor % 2 ? 1 : -1) * 0.6);
+    p.r = opts.r !== undefined ? opts.r : 0.84;
+    p.g = opts.g !== undefined ? opts.g : 0.78;
+    p.b = opts.b !== undefined ? opts.b : 0.68;
+    p.alphaMax = opts.alpha !== undefined ? opts.alpha : 0.72;
+    p.emissive = opts.emissive || 0;
+    p.sunRim = opts.sunRim !== undefined ? opts.sunRim : 0.55;
+    p.hugTerrain = !!opts.hugTerrain;
+    p.groundOffset = opts.groundOffset || 0;
+    p.fadeIn = opts.fadeIn !== undefined ? opts.fadeIn : 0.12;
+  }
+
+  function update(dt, camPos) {
+    let activeCount = 0;
+    const dampPow = dt * 60.0;
+
+    for (let i = 0; i < MAX_VFX; i++) {
+      const p = pool[i];
+      if (!p.active) continue;
+      p.age += dt;
+      if (p.age >= p.life) {
+        p.active = false;
+        continue;
+      }
+      const d = Math.pow(p.drag, dampPow);
+      p.vx *= d;
+      p.vy = p.vy * d + p.gravity * dt;
+      p.vz *= d;
+      // Gentle crosswind blowing from left-back to right-front
+      p.vx += 0.35 * dt;
+
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.z += p.vz * dt;
+      p.rot += p.rotVel * dt;
+
+      // Pyroclastic rolling dust cloud hugs & rolls down the actual curved green hill surface!
+      if (p.hugTerrain) {
+        const ty = getTerrainHeight(p.x, p.z);
+        const targetY = ty + p.groundOffset + (p.age / p.life) * 2.4;
+        p.y = lerp(p.y, Math.max(p.y, targetY), clamp(dt * 7.5, 0, 1));
+      }
+
+      const dx = p.x - camPos.x;
+      const dy = p.y - camPos.y;
+      const dz = p.z - camPos.z;
+      distSqArr[i] = dx * dx + dy * dy + dz * dz;
+      activeIndices[activeCount++] = i;
+    }
+
+    // Fast insertion-assisted sort back-to-front by camera distance (eliminates billboard sorting artifacts)
+    // Simple radix-like shell/comb or JS insertion on nearly-sorted array is ultra-fast (< 0.15ms)
+    for (let gap = activeCount >> 1; gap > 0; gap >>= 1) {
+      for (let i = gap; i < activeCount; i++) {
+        const idx = activeIndices[i];
+        const d = distSqArr[idx];
+        let j = i;
+        while (j >= gap && distSqArr[activeIndices[j - gap]] < d) {
+          activeIndices[j] = activeIndices[j - gap];
+          j -= gap;
+        }
+        activeIndices[j] = idx;
+      }
+    }
+
+    // Pack sorted GPU instance buffers
+    for (let k = 0; k < activeCount; k++) {
+      const p = pool[activeIndices[k]];
+      const t = p.age / p.life;
+      const sz = lerp(p.size0, p.size1, easeOutCubic(t));
+
+      // Smooth fade-in then graceful volumetric dissipation
+      let alpha;
+      if (t < p.fadeIn) {
+        alpha = (t / p.fadeIn) * p.alphaMax;
+      } else {
+        const ft = (t - p.fadeIn) / (1.0 - p.fadeIn);
+        alpha = p.alphaMax * (1.0 - ft * ft);
+      }
+
+      // Softly fade right before camera near-plane so rolling dust never hard-clips
+      const dist = Math.sqrt(distSqArr[activeIndices[k]]);
+      if (dist < 4.5 && !p.emissive) {
+        alpha *= smoothstep(0.8, 4.2, dist);
+      }
+
+      const i3 = k * 3;
+      const i2 = k * 2;
+      const i4 = k * 4;
+      aPos[i3]     = p.x;
+      aPos[i3 + 1] = p.y;
+      aPos[i3 + 2] = p.z;
+      aScaleRot[i2]     = sz;
+      aScaleRot[i2 + 1] = p.rot;
+      aColor[i4]     = p.r;
+      aColor[i4 + 1] = p.g;
+      aColor[i4 + 2] = p.b;
+      aColor[i4 + 3] = alpha;
+      aMeta[i2]     = p.emissive;
+      aMeta[i2 + 1] = p.sunRim;
+    }
+
+    geo.instanceCount = activeCount;
+    attrPos.needsUpdate = true;
+    attrScaleRot.needsUpdate = true;
+    attrColor.needsUpdate = true;
+    attrMeta.needsUpdate = true;
+  }
+
+  function reset() {
+    for (let i = 0; i < MAX_VFX; i++) pool[i].active = false;
+    geo.instanceCount = 0;
+  }
+
+  return { spawn, update, reset };
+})();
+
+// Helper VFX Burst Spawners
+let vfxRng = createRNG(1234);
+
+function spawnDustPuff(x, y, z, scale = 1.0) {
+  const r = vfxRng();
+  vfxSystem.spawn({
+    x: x + (vfxRng() - 0.5) * 0.6 * scale,
+    y: y + vfxRng() * 0.4 * scale,
+    z: z + (vfxRng() - 0.5) * 0.6 * scale,
+    vx: (vfxRng() - 0.5) * 2.8 * scale,
+    vy: (1.0 + vfxRng() * 2.4) * scale,
+    vz: (vfxRng() - 0.3) * 2.8 * scale,
+    drag: 0.94,
+    gravity: -0.4,
+    life: 1.4 + vfxRng() * 1.6,
+    size0: 0.7 * scale,
+    size1: (2.8 + vfxRng() * 1.8) * scale,
+    rotVel: (r - 0.5) * 1.8,
+    r: 0.84 + r * 0.08,
+    g: 0.77 + r * 0.07,
+    b: 0.66 + r * 0.06,
+    alpha: 0.52 + vfxRng() * 0.22,
+    sunRim: 0.65
+  });
+}
+
+function spawnFireBurst(x, y, z, count = 24, scale = 1.0) {
+  for (let i = 0; i < count; i++) {
+    const isEmber = i > count * 0.62;
+    if (isEmber) {
+      vfxSystem.spawn({
+        x: x + (vfxRng() - 0.5) * 1.6 * scale,
+        y: y + (vfxRng() - 0.5) * 1.4 * scale,
+        z: z + (vfxRng() - 0.5) * 1.6 * scale,
+        vx: (vfxRng() - 0.5) * 14 * scale,
+        vy: (3 + vfxRng() * 11) * scale,
+        vz: (vfxRng() - 0.2) * 13 * scale,
+        drag: 0.96,
+        gravity: -8.5,
+        life: 0.8 + vfxRng() * 1.3,
+        size0: 0.22 * scale,
+        size1: 0.08 * scale,
+        r: 1.0, g: 0.58 + vfxRng() * 0.35, b: 0.12,
+        alpha: 0.95,
+        emissive: 1.0,
+        fadeIn: 0.05
+      });
+    } else {
+      vfxSystem.spawn({
+        x: x + (vfxRng() - 0.5) * 1.4 * scale,
+        y: y + (vfxRng() - 0.5) * 1.2 * scale,
+        z: z + (vfxRng() - 0.5) * 1.4 * scale,
+        vx: (vfxRng() - 0.5) * 6.5 * scale,
+        vy: (2.0 + vfxRng() * 5.5) * scale,
+        vz: (vfxRng() - 0.25) * 6.5 * scale,
+        drag: 0.93,
+        gravity: 2.2,
+        life: 0.55 + vfxRng() * 0.65,
+        size0: 0.9 * scale,
+        size1: (2.6 + vfxRng() * 1.4) * scale,
+        rotVel: (vfxRng() - 0.5) * 3.5,
+        r: 1.0, g: 0.38 + vfxRng() * 0.32, b: 0.06,
+        alpha: 0.88,
+        emissive: 1.0,
+        fadeIn: 0.06
+      });
+    }
+  }
+}
+
+function spawnPitchSmoke(x, y, z, scale = 1.0) {
+  const shade = 0.20 + vfxRng() * 0.16;
+  vfxSystem.spawn({
+    x: x + (vfxRng() - 0.5) * 0.9 * scale,
+    y: y + (vfxRng() - 0.5) * 0.8 * scale,
+    z: z + (vfxRng() - 0.5) * 0.9 * scale,
+    vx: (vfxRng() - 0.35) * 2.2 * scale,
+    vy: (2.2 + vfxRng() * 3.0) * scale,
+    vz: (vfxRng() - 0.4) * 2.2 * scale,
+    drag: 0.97,
+    gravity: 0.9,
+    life: 1.6 + vfxRng() * 1.9,
+    size0: 0.9 * scale,
+    size1: (3.6 + vfxRng() * 2.2) * scale,
+    rotVel: (vfxRng() - 0.5) * 1.6,
+    r: shade * 1.15, g: shade * 1.05, b: shade,
+    alpha: 0.62,
+    sunRim: 0.25
+  });
+}
+
+// Pyroclastic Rolling Dust Billows that hug the hill slope & surge violently TOWARD THE VIEWER!
+function spawnRollingDustBillow(x, y, z, forwardSpeed, lateralSpread, sizeScale = 1.0) {
+  const tone = vfxRng();
+  vfxSystem.spawn({
+    x: x + (vfxRng() - 0.5) * 3.5,
+    y: y,
+    z: z + (vfxRng() - 0.5) * 2.0,
+    vx: lateralSpread + (vfxRng() - 0.5) * 3.8,
+    vy: 1.2 + vfxRng() * 3.2,
+    vz: forwardSpeed * (0.85 + vfxRng() * 0.35),
+    drag: 0.986,
+    gravity: -0.25,
+    life: 3.4 + vfxRng() * 2.0,
+    size0: 2.0 * sizeScale,
+    size1: (8.6 + vfxRng() * 4.4) * sizeScale,
+    rotVel: (vfxRng() > 0.5 ? 1 : -1) * (0.8 + vfxRng() * 1.3),
+    r: lerp(0.76, 0.91, tone),
+    g: lerp(0.69, 0.83, tone),
+    b: lerp(0.58, 0.71, tone),
+    alpha: 0.72 + vfxRng() * 0.18,
+    sunRim: 0.82,
+    hugTerrain: true,
+    groundOffset: 1.4 + vfxRng() * 2.8,
+    fadeIn: 0.10
+  });
+}
+
+// --- 8C. Camera-Attached Sunlit Dust Veil (seamless atmospheric transition at loop reset) ---
+const dustVeilUniforms = {
+  uOpacity: { value: 0.0 },
+  uTime: { value: 0.0 }
+};
+const dustVeilMesh = new THREE.Mesh(
+  new THREE.PlaneGeometry(4, 4),
+  new THREE.ShaderMaterial({
+    transparent: true,
+    depthTest: false,
+    depthWrite: false,
+    uniforms: dustVeilUniforms,
+    vertexShader: `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = vec4(position.xy, 0.0, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform float uOpacity;
+      uniform float uTime;
+      varying vec2 vUv;
+
+      float h21(vec2 p) {
+        p = fract(p * vec2(127.1, 311.7));
+        p += dot(p, p + 34.5);
+        return fract(p.x * p.y);
+      }
+      float vn(vec2 p) {
+        vec2 i = floor(p), f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        return mix(mix(h21(i), h21(i + vec2(1.0, 0.0)), f.x),
+                   mix(h21(i + vec2(0.0, 1.0)), h21(i + vec2(1.0, 1.0)), f.x), f.y);
+      }
+      void main() {
+        if (uOpacity <= 0.001) discard;
+        vec2 uv = vUv * 3.5 + vec2(uTime * 0.25, -uTime * 0.45);
+        float swirl = vn(uv) * 0.6 + vn(uv * 2.3 - vec2(uTime * 0.5, 0.0)) * 0.4;
+        // Warm golden-ochre sunlit limestone dust cloud color
+        vec3 baseCol = mix(vec3(0.68, 0.60, 0.49), vec3(0.92, 0.82, 0.65), swirl * 0.75 + vUv.y * 0.35);
+        float a = clamp(uOpacity * (0.85 + swirl * 0.30), 0.0, 1.0);
+        gl_FragColor = vec4(baseCol, a);
+      }
+    `
+  })
+);
+dustVeilMesh.frustumCulled = false;
+dustVeilMesh.renderOrder = 999;
+scene.add(dustVeilMesh);
+
+// --- 8D. Hero Siege Boulders (Boulder #1, #2 & Blazing Fire Boulder #3) ---
+const boulderGeo = new THREE.IcosahedronGeometry(0.84, 2);
+{
+  const bp = boulderGeo.attributes.position;
+  for (let i = 0; i < bp.count; i++) {
+    const x = bp.getX(i), y = bp.getY(i), z = bp.getZ(i);
+    const n = 0.84 + valueNoise2(x * 3.2 + 7.1, z * 3.2 + y * 2.7) * 0.32;
+    bp.setXYZ(i, x * n, y * n, z * n);
+  }
+  boulderGeo.computeVertexNormals();
+}
+
+const heroBoulderGroup = new THREE.Group();
+scene.add(heroBoulderGroup);
+
+const boulderMesh = new THREE.Mesh(boulderGeo, matBrokenStone);
+boulderMesh.castShadow = true;
+boulderMesh.receiveShadow = true;
+heroBoulderGroup.add(boulderMesh);
+
+// Fiery pitch-soaked glowing core + flickering flame shell enabled for Shot #3!
+const fieryBoulderMat = new THREE.MeshStandardMaterial({
+  map: brokenTex.map,
+  bumpMap: brokenTex.bumpMap,
+  bumpScale: 0.25,
+  color: 0x3a241a,
+  emissive: new THREE.Color(0xff4e08),
+  emissiveIntensity: 2.2,
+  roughness: 0.88
+});
+
+const fireShellUniforms = { uTime: { value: 0 } };
+const fireShellMesh = new THREE.Mesh(
+  new THREE.IcosahedronGeometry(1.18, 2),
+  new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+    uniforms: fireShellUniforms,
+    vertexShader: `
+      uniform float uTime;
+      varying vec3 vNorm;
+      varying vec3 vViewDir;
+      varying float vNoise;
+      void main() {
+        float w = sin(position.x * 5.0 + uTime * 14.0) * cos(position.y * 5.0 - uTime * 16.0) * sin(position.z * 5.0 + uTime * 12.0);
+        vNoise = w * 0.5 + 0.5;
+        vec3 displaced = position * (1.0 + w * 0.22) + vec3(0.0, max(0.0, position.y) * 0.45, 0.0);
+        vec4 mv = modelViewMatrix * vec4(displaced, 1.0);
+        vNorm = normalize(normalMatrix * normal);
+        vViewDir = normalize(-mv.xyz);
+        gl_Position = projectionMatrix * mv;
+      }
+    `,
+    fragmentShader: `
+      varying vec3 vNorm;
+      varying vec3 vViewDir;
+      varying float vNoise;
+      void main() {
+        float fres = pow(1.0 - abs(dot(vNorm, vViewDir)), 1.35);
+        vec3 col = mix(vec3(1.0, 0.28, 0.02), vec3(1.0, 0.86, 0.28), vNoise * 0.7 + (1.0 - fres) * 0.4);
+        float a = (0.35 + vNoise * 0.55) * (0.4 + fres * 0.6);
+        gl_FragColor = vec4(col * 1.6, a);
+      }
+    `
+  })
+);
+fireShellMesh.visible = false;
+heroBoulderGroup.add(fireShellMesh);
+
+function setBoulderFiery(isFiery) {
+  boulderMesh.material = isFiery ? fieryBoulderMat : matBrokenStone;
+  fireShellMesh.visible = isFiery;
+}
+
+// Exact parabolic ballistic flight evaluator (guarantees pinpoint strikes on all 3 targets!)
+function evalBallisticArc(start, end, t, arcBoost, out) {
+  out.lerpVectors(start, end, t);
+  const arch = 4.0 * t * (1.0 - t) * arcBoost;
+  out.y += arch;
+  return out;
+}
+
+// ============================================================================
+// 9. MASTER CHOREOGRAPHY DIRECTOR, DESTRUCTION TRIGGERS & MAIN RENDER LOOP
+// ============================================================================
+const LOOP_DURATION = 19.0;
+
+// Exact target world positions for all 3 escalating siege strikes
+const TARGET_WALL = new THREE.Vector3(CASTLE_CENTER_X - 1.2, HILL_PLATEAU_Y + 3.6, CASTLE_CENTER_Z + 6.4);
+const TARGET_CORNER = new THREE.Vector3(CORNER_TOWER_WX - 0.55, HILL_PLATEAU_Y + 8.6, CORNER_TOWER_WZ + 0.55);
+const TARGET_KEEP = new THREE.Vector3(KEEP_WX + 0.25, HILL_PLATEAU_Y + 13.6, KEEP_WZ + 3.25);
+
+// Timing milestones (Impact #1 < 3s, Impact #2 < 8s, Great Tower Collapse by 15s, loops smoothly)
+const T_FIRE1   = 0.42;
+const T_REL1    = 0.52;
+const T_HIT1    = 2.10; // BIG MOMENT #1: Curtain wall punched through!
+
+const T_RELOAD2_START = 2.65;
+const T_RELOAD2_END   = 5.08;
+const T_FIRE2   = 5.18;
+const T_REL2    = 5.28;
+const T_HIT2    = 7.35; // BIG MOMENT #2: Corner tower sheared off!
+
+const T_RELOAD3_START = 7.95;
+const T_RELOAD3_END   = 10.42;
+const T_FIRE3   = 10.52;
+const T_REL3    = 10.62;
+const T_HIT3    = 12.55; // Flaming boulder strikes Great Tower -> Cracks!
+const T_LEAN3   = 13.35; // Great Tower leans forward toward viewer!
+const T_BREAK3  = 14.32; // BIGGEST MOMENT (by 15s!): Great Tower crashes down in rolling cloud of dust!
+
+// Active simulation state flags (reset cleanly every loop)
+let simTime = 0;
+let totalTime = 0;
+let loopCount = 0;
+let camShake = 0;
+let camRumble = 0;
+let dustWaveAccum = 0;
+let fireTrailAccum = 0;
+let crackDustAccum = 0;
+
+let hit1Triggered = false;
+let hit2Triggered = false;
+let hit3Triggered = false;
+let break3Triggered = false;
+let fire1DustTriggered = false;
+let fire2DustTriggered = false;
+let fire3DustTriggered = false;
+
+const launchStartPos = new THREE.Vector3();
+const activeBoulderBody = {
+  active: false,
+  settled: false,
+  pos: new THREE.Vector3(),
+  vel: new THREE.Vector3(),
+  quat: new THREE.Quaternion(),
+  angVel: new THREE.Vector3()
+};
+
+// Scratch vectors for zero-GC frame loop
+const _cupPos = new THREE.Vector3();
+const _vA = new THREE.Vector3();
+const _vB = new THREE.Vector3();
+const _camPos = new THREE.Vector3();
+const _camTarget = new THREE.Vector3();
+const _idQuat = new THREE.Quaternion();
+const _oneScale = new THREE.Vector3(1, 1, 1);
+
+function syncWallBlocksInst() {
+  for (let i = 0; i < wallBlocks.length; i++) {
+    const b = wallBlocks[i];
+    _rbMat.compose(b.pos, b.quat, b.scale);
+    wallBreachInst.setMatrixAt(i, _rbMat);
+  }
+  wallBreachInst.instanceMatrix.needsUpdate = true;
+}
+
+function syncCornerTowerInst() {
+  for (let i = 0; i < cornerTowerBlocks.length; i++) {
+    const b = cornerTowerBlocks[i];
+    _rbMat.compose(b.pos, b.quat, b.scale);
+    cornerTowerInst.setMatrixAt(i, _rbMat);
+  }
+  cornerTowerInst.instanceMatrix.needsUpdate = true;
+}
+
+function syncSpallInst() {
+  for (let i = 0; i < keepSpallBlocks.length; i++) {
+    const b = keepSpallBlocks[i];
+    if (b.active) {
+      _rbMat.compose(b.pos, b.quat, b.scale);
+    } else {
+      _rbMat.compose(b.homePos, _idQuat, _rbZeroScale);
+    }
+    keepSpallInst.setMatrixAt(i, _rbMat);
+  }
+  keepSpallInst.instanceMatrix.needsUpdate = true;
+}
+
+// --- RESET ENTIRE WORLD CLEANLY FOR SEAMLESS LOOPING ---
+function resetSceneState() {
+  vfxRng = createRNG(1234 + loopCount * 31);
+  hit1Triggered = false;
+  hit2Triggered = false;
+  hit3Triggered = false;
+  break3Triggered = false;
+  fire1DustTriggered = false;
+  fire2DustTriggered = false;
+  fire3DustTriggered = false;
+  camShake = 0;
+  camRumble = 0;
+  fireLight.intensity = 0;
+  ruinGlowLight.intensity = 0;
+  activeBoulderBody.active = false;
+  activeBoulderBody.settled = false;
+  setBoulderFiery(false);
+
+  // Restore curtain wall blocks
+  for (let i = 0; i < wallBlocks.length; i++) {
+    const b = wallBlocks[i];
+    b.pos.copy(b.homePos);
+    b.vel.set(0, 0, 0);
+    b.quat.identity();
+    b.angVel.set(0, 0, 0);
+    b.active = false;
+    b.delay = 0;
+    b.settled = false;
+  }
+  syncWallBlocksInst();
+
+  // Restore right corner tower blocks, slate roof wedges & interior oak joists
+  for (let i = 0; i < cornerTowerBlocks.length; i++) {
+    const b = cornerTowerBlocks[i];
+    b.pos.copy(b.homePos);
+    b.vel.set(0, 0, 0);
+    b.quat.copy(b.homeQuat);
+    b.angVel.set(0, 0, 0);
+    b.active = false;
+    b.delay = 0;
+    b.settled = false;
+  }
+  syncCornerTowerInst();
+
+  for (let i = 0; i < cornerRoofPieces.length; i++) {
+    const p = cornerRoofPieces[i];
+    p.pos.copy(p.homePos);
+    p.vel.set(0, 0, 0);
+    p.quat.copy(p.homeQuat);
+    p.angVel.set(0, 0, 0);
+    p.active = false;
+    p.settled = false;
+    p.mesh.position.copy(p.pos);
+    p.mesh.quaternion.copy(p.quat);
+  }
+  for (let i = 0; i < cornerTowerBeams.length; i++) {
+    const bm = cornerTowerBeams[i];
+    bm.pos.copy(bm.homePos);
+    bm.vel.set(0, 0, 0);
+    bm.quat.copy(bm.homeQuat);
+    bm.angVel.set(0, 0, 0);
+    bm.active = false;
+    bm.settled = false;
+    bm.mesh.position.copy(bm.pos);
+    bm.mesh.quaternion.copy(bm.quat);
+  }
+
+  // Restore Great Tower pivot, 5 mega-chunks, cracks & spall stones
+  greatTowerPivot.position.set(KEEP_WX, KEEP_HINGE_WY, KEEP_HINGE_WZ);
+  greatTowerPivot.rotation.set(0, 0, 0);
+  greatTowerPivot.updateMatrixWorld(true);
+
+  for (let i = 0; i < keepMegaChunks.length; i++) {
+    const ch = keepMegaChunks[i];
+    if (ch.group.parent !== greatTowerPivot) {
+      greatTowerPivot.add(ch.group);
+    }
+    ch.group.position.copy(ch.homeLocalPos);
+    ch.group.quaternion.copy(ch.homeLocalQuat);
+    ch.detached = false;
+    ch.settled = false;
+    ch.vel.set(0, 0, 0);
+    ch.angVel.set(0, 0, 0);
+  }
+
+  for (let i = 0; i < keepCrackMeshes.length; i++) {
+    keepCrackMeshes[i].darkMat.opacity = 0;
+    keepCrackMeshes[i].glowMat.opacity = 0;
+  }
+
+  for (let i = 0; i < keepSpallBlocks.length; i++) {
+    const sb = keepSpallBlocks[i];
+    sb.pos.copy(sb.homePos);
+    sb.vel.set(0, 0, 0);
+    sb.quat.identity();
+    sb.angVel.set(0, 0, 0);
+    sb.active = false;
+    sb.settled = false;
+  }
+  syncSpallInst();
+
+  // Clear all debris & VFX pools
+  poolRockShards.reset();
+  poolAshlarRub.reset();
+  poolTimberBeam.reset();
+  poolSlateShard.reset();
+  vfxSystem.reset();
+
+  // Position catapult cocked & loaded for immediate action at t = 0
+  catapultRig.update(1.14, 0, 0, 0, 0, true);
+  catapultRig.getCupWorldPos(_cupPos);
+  heroBoulderGroup.visible = true;
+  heroBoulderGroup.scale.setScalar(1.0);
+  heroBoulderGroup.rotation.set(0, 0, 0);
+  heroBoulderGroup.position.copy(_cupPos);
+  dustWaveAccum = 0;
+  fireTrailAccum = 0;
+  crackDustAccum = 0;
+}
+
+// --- BIG MOMENT #1: CURTAIN WALL BREACH (t = 2.10s) ---
+function triggerWallBreach() {
+  const rng = createRNG(2101);
+  camShake = Math.max(camShake, 0.58);
+
+  // Deflect Boulder #1 tumbling violently down the green hill after smashing through the stone
+  activeBoulderBody.active = true;
+  activeBoulderBody.settled = false;
+  activeBoulderBody.pos.copy(TARGET_WALL);
+  activeBoulderBody.vel.set(-2.4, 3.8, 5.2);
+  activeBoulderBody.angVel.set(7.5, -4.0, 5.0);
+
+  // Punch an authentic cavernous jagged hole through the real masonry wall blocks
+  for (let i = 0; i < wallBlocks.length; i++) {
+    const b = wallBlocks[i];
+    const dx = b.pos.x - TARGET_WALL.x;
+    const dy = b.pos.y - TARGET_WALL.y;
+    const dist = Math.hypot(dx * 0.92, dy * 1.05);
+
+    const isCoreHole = dist < 2.25 + b.jitter * 0.45;
+    const isUnsupportedCrown = Math.abs(dx) < 2.1 && b.localY > 4.4;
+
+    if (isCoreHole) {
+      b.active = true;
+      b.delay = 0;
+      // Front-layer & outer rim spray outward toward viewer/hill; back-layer blasts inward into courtyard!
+      const blastZ = b.layer === 1
+        ? -(6.0 + rng() * 9.0)
+        : (4.5 + rng() * 9.5);
+      const speed = lerp(13.5, 5.5, clamp(dist / 2.6, 0, 1));
+      b.vel.set(
+        (dx / (dist + 0.35)) * speed + (rng() - 0.5) * 4.5,
+        2.5 + (dy / (dist + 0.5)) * 5.0 + rng() * 4.5,
+        blastZ
+      );
+      b.angVel.set((rng() - 0.5) * 12, (rng() - 0.5) * 12, (rng() - 0.5) * 12);
+    } else if (isUnsupportedCrown) {
+      // Crenellations and upper arch stones lose support and tumble down moments later
+      b.active = true;
+      b.delay = 0.06 + rng() * 0.24;
+      b.vel.set((rng() - 0.5) * 4.2, 1.5 + rng() * 3.0, 3.2 + rng() * 4.8);
+      b.angVel.set((rng() - 0.5) * 9, (rng() - 0.5) * 9, (rng() - 0.5) * 9);
+    } else if (dist < 3.15) {
+      // Slightly fracture/cantilever rim blocks right around the hole for jagged realism
+      b.quat.setFromEuler(new THREE.Euler(
+        (rng() - 0.5) * 0.22,
+        (rng() - 0.5) * 0.18,
+        (dx > 0 ? -1 : 1) * (0.06 + rng() * 0.14)
+      ));
+      b.pos.z += (rng() - 0.5) * 0.18;
+    }
+  }
+  syncWallBlocksInst();
+
+  // Burst of flying jagged limestone chunks & dressed stones cascading down the front green hill
+  for (let i = 0; i < 58; i++) {
+    const sc = 0.35 + rng() * 0.85;
+    poolRockShards.spawn(
+      TARGET_WALL.x + (rng() - 0.5) * 3.0,
+      TARGET_WALL.y + (rng() - 0.5) * 2.4,
+      TARGET_WALL.z + (rng() - 0.3) * 1.4,
+      (rng() - 0.5) * 13.5,
+      3.0 + rng() * 10.0,
+      (rng() > 0.28 ? 1 : -1) * (4.0 + rng() * 11.5),
+      sc, sc * (0.7 + rng() * 0.5), sc * (0.7 + rng() * 0.5),
+      9.0, 0.30
+    );
+  }
+  for (let i = 0; i < 16; i++) {
+    poolAshlarRub.spawn(
+      TARGET_WALL.x + (rng() - 0.5) * 2.6,
+      TARGET_WALL.y + (rng() - 0.4) * 2.0,
+      TARGET_WALL.z + 0.8,
+      (rng() - 0.5) * 9.0,
+      2.5 + rng() * 7.5,
+      5.5 + rng() * 8.5,
+      0.7 + rng() * 0.5, 0.5 + rng() * 0.4, 0.6 + rng() * 0.4,
+      7.0, 0.28
+    );
+  }
+
+  // Thick sunlit limestone dust plume erupting from the punched wall breach
+  for (let i = 0; i < 34; i++) {
+    vfxSystem.spawn({
+      x: TARGET_WALL.x + (rng() - 0.5) * 3.4,
+      y: TARGET_WALL.y + (rng() - 0.4) * 2.8,
+      z: TARGET_WALL.z + (rng() - 0.2) * 2.2,
+      vx: (rng() - 0.5) * 6.5,
+      vy: 1.5 + rng() * 5.8,
+      vz: 2.5 + rng() * 6.2,
+      drag: 0.94,
+      gravity: -0.35,
+      life: 2.2 + rng() * 2.4,
+      size0: 1.0 + rng() * 0.8,
+      size1: 4.5 + rng() * 3.2,
+      rotVel: (rng() - 0.5) * 1.9,
+      r: 0.88, g: 0.82, b: 0.72,
+      alpha: 0.66 + rng() * 0.18,
+      sunRim: 0.75
+    });
+  }
+}
+
+// --- BIG MOMENT #2: RIGHT CORNER TOWER SHEARED OFF (t = 7.35s) ---
+function triggerCornerTowerCollapse() {
+  const rng = createRNG(2202);
+  camShake = Math.max(camShake, 0.92);
+
+  // Boulder #2 blasts through the waist and tumbles down the right hillside
+  activeBoulderBody.active = true;
+  activeBoulderBody.settled = false;
+  activeBoulderBody.pos.copy(TARGET_CORNER);
+  activeBoulderBody.vel.set(6.5, 3.5, 6.2);
+  activeBoulderBody.angVel.set(-8.0, 6.0, -7.5);
+
+  // Shear off ALL upper stone masonry drum blocks & merlons (leaving the jagged broken stump!)
+  for (let i = 0; i < cornerTowerBlocks.length; i++) {
+    const b = cornerTowerBlocks[i];
+    const radialX = Math.sin(b.angle);
+    const radialZ = Math.cos(b.angle);
+    const heightRatio = clamp((b.localY - 4.8) / 7.6, 0, 1);
+
+    b.active = true;
+    // Slight stagger from bottom-impact waist upward so it visually shears & peels apart!
+    b.delay = heightRatio * 0.08 + rng() * 0.05;
+    const blast = 5.5 + rng() * 7.5;
+    b.vel.set(
+      radialX * blast + 4.8 + heightRatio * 3.8 + (rng() - 0.5) * 3.5,
+      3.0 + heightRatio * 4.5 + rng() * 4.2,
+      radialZ * blast + 4.2 + (rng() - 0.5) * 3.5
+    );
+    b.angVel.set((rng() - 0.5) * 11, (rng() - 0.5) * 11, (rng() - 0.5) * 11);
+  }
+
+  // Send all 8 conical slate roof wedges + banner finial spire pitching violently off to right-front!
+  for (let i = 0; i < cornerRoofPieces.length; i++) {
+    const p = cornerRoofPieces[i];
+    p.active = true;
+    const rx = Math.sin(p.angle);
+    const rz = Math.cos(p.angle);
+    p.vel.set(
+      rx * 3.8 + 6.4 + (rng() - 0.5) * 3.0,
+      4.5 + rng() * 4.0 + (p.isSpire ? 3.5 : 0),
+      rz * 3.8 + 5.2 + (rng() - 0.5) * 2.8
+    );
+    p.angVel.set(2.8 + rng() * 3.5, (rng() - 0.5) * 4.0, -(3.5 + rng() * 4.0));
+  }
+
+  // Snap and hurl interior oak joists
+  for (let i = 0; i < cornerTowerBeams.length; i++) {
+    const bm = cornerTowerBeams[i];
+    bm.active = true;
+    bm.vel.set(4.5 + rng() * 7.0, 4.0 + rng() * 6.5, 3.5 + rng() * 6.5);
+    bm.angVel.set((rng() - 0.5) * 10, (rng() - 0.5) * 10, (rng() - 0.5) * 10);
+  }
+
+  // Massive extra rubble, slate tile shards & splintered timber shower cascading down the right hill
+  for (let i = 0; i < 72; i++) {
+    const sc = 0.42 + rng() * 0.95;
+    poolRockShards.spawn(
+      CORNER_TOWER_WX + (rng() - 0.5) * 4.2,
+      HILL_PLATEAU_Y + 6.0 + rng() * 7.5,
+      CORNER_TOWER_WZ + (rng() - 0.5) * 4.2,
+      3.5 + (rng() - 0.35) * 14.0,
+      3.0 + rng() * 11.0,
+      3.0 + (rng() - 0.35) * 13.0,
+      sc, sc * 0.85, sc * 0.85,
+      9.5, 0.32
+    );
+  }
+  for (let i = 0; i < 30; i++) {
+    poolSlateShard.spawn(
+      CORNER_TOWER_WX + (rng() - 0.5) * 3.6,
+      HILL_PLATEAU_Y + 12.2 + rng() * 4.2,
+      CORNER_TOWER_WZ + (rng() - 0.5) * 3.6,
+      4.5 + (rng() - 0.3) * 11.0,
+      3.5 + rng() * 8.5,
+      4.0 + (rng() - 0.3) * 10.5,
+      0.85 + rng() * 0.6, 0.14, 0.75 + rng() * 0.5,
+      11.0, 0.22
+    );
+  }
+  for (let i = 0; i < 22; i++) {
+    poolTimberBeam.spawn(
+      CORNER_TOWER_WX + (rng() - 0.5) * 3.4,
+      HILL_PLATEAU_Y + 7.5 + rng() * 6.5,
+      CORNER_TOWER_WZ + (rng() - 0.5) * 3.4,
+      4.0 + (rng() - 0.35) * 12.0,
+      4.0 + rng() * 9.5,
+      3.5 + (rng() - 0.35) * 11.0,
+      0.22, 0.22, 1.4 + rng() * 1.8,
+      9.0, 0.26
+    );
+  }
+
+  // Enormous sunlit stone dust & smoke explosion enveloping the sheared corner tower
+  for (let i = 0; i < 56; i++) {
+    vfxSystem.spawn({
+      x: CORNER_TOWER_WX + (rng() - 0.5) * 4.8,
+      y: HILL_PLATEAU_Y + 5.8 + rng() * 8.5,
+      z: CORNER_TOWER_WZ + (rng() - 0.5) * 4.8,
+      vx: 2.2 + (rng() - 0.35) * 9.0,
+      vy: 1.5 + rng() * 7.2,
+      vz: 2.8 + (rng() - 0.3) * 8.5,
+      drag: 0.945,
+      gravity: -0.35,
+      life: 2.8 + rng() * 3.0,
+      size0: 1.4 + rng() * 1.0,
+      size1: 6.2 + rng() * 4.0,
+      rotVel: (rng() - 0.5) * 2.0,
+      r: 0.87, g: 0.80, b: 0.69,
+      alpha: 0.72 + rng() * 0.16,
+      sunRim: 0.78
+    });
+  }
+}
+
+// --- BIG MOMENT #3A: FLAMING BOULDER STRIKES GREAT TOWER (t = 12.55s) ---
+function triggerKeepFieryImpact() {
+  const rng = createRNG(2303);
+  camShake = Math.max(camShake, 1.05);
+  camRumble = 0.55;
+
+  // Hide the projectile inside the fiery blast & transfer intense firelight to the wound
+  heroBoulderGroup.visible = false;
+  activeBoulderBody.active = false;
+  ruinGlowLight.position.set(TARGET_KEEP.x, TARGET_KEEP.y, TARGET_KEEP.z + 1.8);
+
+  // Roaring pitch-fire explosion + shower of glowing sparks + black smoke + initial blasted stone chunks
+  spawnFireBurst(TARGET_KEEP.x, TARGET_KEEP.y, TARGET_KEEP.z + 0.5, 52, 1.55);
+  for (let i = 0; i < 24; i++) {
+    spawnPitchSmoke(TARGET_KEEP.x + (rng() - 0.5) * 3.5, TARGET_KEEP.y + (rng() - 0.3) * 3.0, TARGET_KEEP.z + 0.8, 1.35);
+  }
+  for (let i = 0; i < 32; i++) {
+    spawnDustPuff(TARGET_KEEP.x + (rng() - 0.5) * 4.5, TARGET_KEEP.y + (rng() - 0.5) * 4.0, TARGET_KEEP.z + 0.8, 1.5);
+  }
+  for (let i = 0; i < 36; i++) {
+    const sc = 0.4 + rng() * 0.85;
+    poolRockShards.spawn(
+      TARGET_KEEP.x + (rng() - 0.5) * 4.0,
+      TARGET_KEEP.y + (rng() - 0.5) * 3.2,
+      TARGET_KEEP.z + 0.6,
+      (rng() - 0.5) * 14.0,
+      2.5 + rng() * 10.5,
+      5.0 + rng() * 12.0,
+      sc, sc * 0.8, sc * 0.8,
+      10.0, 0.30
+    );
+  }
+}
+
+// --- BIGGEST MOMENT #3C: GREAT TOWER COLLAPSES IN ROLLING CLOUD OF DUST TOWARD VIEWER (t = 14.32s) ---
+function triggerKeepCatastrophicCollapse() {
+  const rng = createRNG(2404);
+  camShake = Math.max(camShake, 1.45);
+  camRumble = 1.15;
+
+  greatTowerPivot.updateMatrixWorld(true);
+  const pivotWorldPos = greatTowerPivot.position;
+
+  // Seamlessly detach all 5 colossal architectural mega-chunks preserving exact angular momentum!
+  const toppleOmegaX = 1.65; // rad/s forward pitch speed at moment of structural shatter
+  for (let i = 0; i < keepMegaChunks.length; i++) {
+    const ch = keepMegaChunks[i];
+    ch.group.getWorldPosition(ch.pos);
+    ch.group.getWorldQuaternion(ch.quat);
+    scene.add(ch.group);
+    ch.group.position.copy(ch.pos);
+    ch.group.quaternion.copy(ch.quat);
+
+    // v = omega x r (forward +Z and downward -Y proportional to height above pivot!)
+    const ry = ch.pos.y - pivotWorldPos.y;
+    const rz = ch.pos.z - pivotWorldPos.z;
+    ch.vel.set(
+      ch.breakBias.x + (rng() - 0.5) * 3.2,
+      -toppleOmegaX * rz + ch.breakBias.y - 3.5,
+      toppleOmegaX * ry * 0.68 + ch.breakBias.z + 3.5
+    );
+    ch.angVel.set(1.6 + rng() * 1.8, (rng() - 0.5) * 2.2, (rng() - 0.5) * 2.4);
+    ch.detached = true;
+    ch.settled = false;
+  }
+
+  // Collapse remaining front curtain wall stones near the breach under the falling keep's weight!
+  for (let i = 0; i < wallBlocks.length; i++) {
+    const b = wallBlocks[i];
+    if (!b.active && Math.abs(b.localX + 1.0) < 3.4) {
+      b.active = true;
+      b.delay = 0.08 + rng() * 0.28;
+      b.vel.set((rng() - 0.5) * 8.0, 2.5 + rng() * 6.5, 6.5 + rng() * 9.0);
+      b.angVel.set((rng() - 0.5) * 10, (rng() - 0.5) * 10, (rng() - 0.5) * 10);
+    }
+  }
+
+  // Massive stone avalanche cascading over the broken wall and bounding down the green hill toward viewer!
+  for (let i = 0; i < 125; i++) {
+    poolAshlarRub.spawn(
+      KEEP_WX + (rng() - 0.5) * 8.5,
+      HILL_PLATEAU_Y + 6.5 + rng() * 13.5,
+      KEEP_WZ + 2.5 + rng() * 5.0,
+      (rng() - 0.5) * 13.5,
+      2.0 + rng() * 9.5,
+      6.5 + rng() * 14.5,
+      0.75 + rng() * 0.95, 0.55 + rng() * 0.75, 0.65 + rng() * 0.85,
+      7.5, 0.26
+    );
+  }
+  for (let i = 0; i < 95; i++) {
+    const sc = 0.45 + rng() * 1.15;
+    poolRockShards.spawn(
+      KEEP_WX + (rng() - 0.5) * 9.2,
+      HILL_PLATEAU_Y + 5.0 + rng() * 12.0,
+      KEEP_WZ + 3.0 + rng() * 6.0,
+      (rng() - 0.5) * 15.0,
+      2.5 + rng() * 10.5,
+      7.5 + rng() * 15.5,
+      sc, sc * 0.8, sc * 0.8,
+      10.5, 0.30
+    );
+  }
+  for (let i = 0; i < 40; i++) {
+    poolTimberBeam.spawn(
+      KEEP_WX + (rng() - 0.5) * 7.5,
+      HILL_PLATEAU_Y + 9.0 + rng() * 10.0,
+      KEEP_WZ + 2.0 + rng() * 4.5,
+      (rng() - 0.5) * 13.0,
+      4.0 + rng() * 11.0,
+      6.5 + rng() * 13.5,
+      0.28, 0.28, 1.8 + rng() * 2.4,
+      8.5, 0.24
+    );
+  }
+  for (let i = 0; i < 24; i++) {
+    poolSlateShard.spawn(
+      KEEP_WX + (rng() - 0.5) * 6.8,
+      HILL_PLATEAU_Y + 14.0 + rng() * 6.5,
+      KEEP_WZ + 3.0 + rng() * 4.0,
+      (rng() - 0.5) * 13.0,
+      3.0 + rng() * 9.0,
+      7.0 + rng() * 13.0,
+      1.0 + rng() * 0.7, 0.16, 0.9 + rng() * 0.6,
+      11.0, 0.20
+    );
+  }
+
+  // Fiery secondary explosion & embers rising above the falling keep
+  spawnFireBurst(KEEP_WX, HILL_PLATEAU_Y + 10.5, KEEP_WZ + 4.5, 42, 1.8);
+
+  // INITIAL COLOSSAL ROLLING CLOUD OF DUST FRONT SURGING DOWNHILL TOWARD THE VIEWER!
+  for (let i = 0; i < 68; i++) {
+    const lane = (rng() - 0.5) * 15.5;
+    spawnRollingDustBillow(
+      KEEP_WX + lane,
+      HILL_PLATEAU_Y + 1.5 + rng() * 5.5,
+      KEEP_WZ + 4.2 + rng() * 4.5,
+      12.5 + rng() * 9.0,   // Powerful downhill surge directly toward viewer (+Z)!
+      lane * 0.34,
+      1.05 + rng() * 0.65
+    );
+  }
+}
+
+// Compute Catapult mechanical kinematics cleanly from simTime
+function evaluateCatapultState(t) {
+  let armAngle = 1.14;
+  let recoilZ = 0;
+  let chassisPitch = 0;
+  let shake = 0;
+  let winchAngle = 0;
+  let ropeAttached = true;
+
+  // Helper for violent forward release whip & padded crossbar bounce-ringing
+  function fireWhip(dtSinceFire, power = 1.0) {
+    if (dtSinceFire < 0.16) {
+      const p = easeInCubic(dtSinceFire / 0.16);
+      armAngle = lerp(1.14 + (power - 1) * 0.08, -0.25, p);
+      recoilZ = -p * 0.35 * power;
+      chassisPitch = -p * 0.04 * power;
+      ropeAttached = false;
+    } else {
+      const slamT = dtSinceFire - 0.16;
+      // Arm slams into padded cushion & rings with damped spring vibration
+      const ring = Math.exp(-slamT * 7.2) * Math.sin(slamT * 34.0) * 0.11 * power;
+      armAngle = -0.25 + Math.max(0, ring);
+      // Heavy chassis forward lunge then slam down into muddy turf
+      const slamEnv = Math.exp(-slamT * 4.8);
+      recoilZ = (-0.42 * slamEnv * Math.cos(slamT * 11.5)) * power;
+      chassisPitch = (-0.065 * slamEnv * Math.sin(slamT * 14.0)) * power;
+      shake = slamEnv * 1.4 * power;
+      ropeAttached = false;
+    }
+  }
+
+  // Helper for mechanical ratcheting windlass reload
+  function windReload(tStart, tEnd, maxCock = 1.16) {
+    const p = clamp((t - tStart) / (tEnd - tStart), 0, 1);
+    const e = easeInOutQuad(p);
+    // Subtle rhythmic mechanical ratchet tug pulses as winch cranks arm back
+    const ratchet = Math.sin(p * Math.PI * 16) * 0.008 * (1 - p * 0.5);
+    armAngle = lerp(-0.25, maxCock, e) + ratchet;
+    winchAngle = p * Math.PI * 9.0;
+    shake = p * 0.55;
+    ropeAttached = true;
+  }
+
+  if (t < T_FIRE1) {
+    // Opening tension tremble right before Shot #1
+    armAngle = 1.14 + Math.sin(t * 48) * 0.004;
+    shake = 0.55;
+    ropeAttached = true;
+  } else if (t < T_RELOAD2_START) {
+    fireWhip(t - T_FIRE1, 1.0);
+  } else if (t < T_RELOAD2_END) {
+    windReload(T_RELOAD2_START, T_RELOAD2_END, 1.17);
+  } else if (t < T_FIRE2) {
+    armAngle = 1.17 + Math.sin(t * 52) * 0.005;
+    shake = 0.72;
+    ropeAttached = true;
+  } else if (t < T_RELOAD3_START) {
+    fireWhip(t - T_FIRE2, 1.15);
+  } else if (t < T_RELOAD3_END) {
+    windReload(T_RELOAD3_START, T_RELOAD3_END, 1.23);
+  } else if (t < T_FIRE3) {
+    // Maximum wood-groaning tension with roaring flaming boulder in cup!
+    armAngle = 1.23 + Math.sin(t * 60) * 0.007;
+    shake = 1.05;
+    ropeAttached = true;
+  } else {
+    fireWhip(t - T_FIRE3, 1.38);
+  }
+
+  catapultRig.update(armAngle, recoilZ, chassisPitch, shake, winchAngle, ropeAttached);
+}
+
+// Kick up muddy dust puffs beneath the catapult wheels when the arm slams the crossbar
+function spawnCatapultRecoilDust(scale = 1.0) {
+  for (let i = 0; i < 12; i++) {
+    const side = (i % 2 === 0 ? -1 : 1) * (1.8 + vfxRng() * 1.4);
+    spawnDustPuff(
+      CATAPULT_X + side,
+      CATAPULT_Y + 0.35,
+      CATAPULT_Z + (vfxRng() - 0.5) * 4.5,
+      0.85 * scale
+    );
+  }
+}
+
+// Initialize clean pristine state immediately on load (no delay, no click!)
+resetSceneState();
+
+// ============================================================================
+// 10. SMOOTH HIGH-PERFORMANCE ANIMATION LOOP
+// ============================================================================
+let lastNow = performance.now();
+
+function animate(now) {
+  requestAnimationFrame(animate);
+  const rawDt = (now - lastNow) * 0.001;
+  lastNow = now;
+  const dt = clamp(rawDt, 0.001, 0.045);
+
+  totalTime += dt;
+  simTime += dt;
+
+  // Seamless cycle wrap right at peak sunlit rolling dust veil
+  if (simTime >= LOOP_DURATION) {
+    simTime -= LOOP_DURATION;
+    loopCount++;
+    resetSceneState();
+  }
+
+  // Environment micro-motion (drifting clouds, swaying grass, fluttering medieval banners)
+  skyUniforms.uTime.value = totalTime;
+  grassWindUniform.value = totalTime;
+  fireShellUniforms.uTime.value = totalTime;
+  dustVeilUniforms.uTime.value = totalTime;
+  updateBanners(totalTime);
+
+  // 1. Update enormous foreground catapult mechanics & recoil puffs
+  evaluateCatapultState(simTime);
+  if (!fire1DustTriggered && simTime >= T_FIRE1 + 0.16) {
+    fire1DustTriggered = true;
+    spawnCatapultRecoilDust(0.95);
+    camShake = Math.max(camShake, 0.24);
+  }
+  if (!fire2DustTriggered && simTime >= T_FIRE2 + 0.16) {
+    fire2DustTriggered = true;
+    spawnCatapultRecoilDust(1.1);
+    camShake = Math.max(camShake, 0.30);
+  }
+  if (!fire3DustTriggered && simTime >= T_FIRE3 + 0.16) {
+    fire3DustTriggered = true;
+    spawnCatapultRecoilDust(1.3);
+    camShake = Math.max(camShake, 0.38);
+  }
+
+  // 2. Hero Boulder Choreography (Seated in Cup -> Pinpoint Ballistic Flight -> Post-Impact Tumble)
+  catapultRig.getCupWorldPos(_cupPos);
+  let showFireLight = false;
+
+  if (simTime < T_REL1) {
+    // Shot #1 cocked and whipping forward
+    setBoulderFiery(false);
+    heroBoulderGroup.visible = true;
+    heroBoulderGroup.position.copy(_cupPos);
+    launchStartPos.copy(_cupPos);
+  } else if (simTime < T_HIT1) {
+    // Shot #1 soaring across sky into Front Curtain Wall
+    const ft = (simTime - T_REL1) / (T_HIT1 - T_REL1);
+    evalBallisticArc(launchStartPos, TARGET_WALL, ft, 8.8, heroBoulderGroup.position);
+    heroBoulderGroup.rotation.x -= dt * 6.5;
+    heroBoulderGroup.rotation.z += dt * 3.2;
+    if (vfxRng() < dt * 16) spawnDustPuff(heroBoulderGroup.position.x, heroBoulderGroup.position.y, heroBoulderGroup.position.z, 0.32);
+  } else if (simTime < T_RELOAD2_START + 1.55) {
+    // Shot #1 Hit!
+    if (!hit1Triggered) {
+      hit1Triggered = true;
+      triggerWallBreach();
+    }
+  } else if (simTime < T_REL2) {
+    // Shot #2 loaded into cup & whipping forward
+    activeBoulderBody.active = false;
+    setBoulderFiery(false);
+    heroBoulderGroup.visible = true;
+    const loadFade = smoothstep(T_RELOAD2_START + 1.55, T_RELOAD2_START + 2.05, simTime);
+    heroBoulderGroup.position.copy(_cupPos);
+    heroBoulderGroup.scale.setScalar(lerp(0.01, 1.08, loadFade));
+    launchStartPos.copy(_cupPos);
+  } else if (simTime < T_HIT2) {
+    // Shot #2 soaring high toward Right Front Corner Tower
+    heroBoulderGroup.scale.setScalar(1.08);
+    const ft = (simTime - T_REL2) / (T_HIT2 - T_REL2);
+    evalBallisticArc(launchStartPos, TARGET_CORNER, ft, 11.4, heroBoulderGroup.position);
+    heroBoulderGroup.rotation.x -= dt * 7.2;
+    heroBoulderGroup.rotation.y += dt * 4.0;
+    if (vfxRng() < dt * 18) spawnDustPuff(heroBoulderGroup.position.x, heroBoulderGroup.position.y, heroBoulderGroup.position.z, 0.36);
+  } else if (simTime < T_RELOAD3_START + 1.35) {
+    // Shot #2 Hit!
+    if (!hit2Triggered) {
+      hit2Triggered = true;
+      triggerCornerTowerCollapse();
+    }
+  } else if (simTime < T_REL3) {
+    // Shot #3 — GIANT FLAMING BOULDER loaded in cup, lighting up the catapult & foreground grass!
+    activeBoulderBody.active = false;
+    setBoulderFiery(true);
+    heroBoulderGroup.visible = true;
+    const loadFade = smoothstep(T_RELOAD3_START + 1.35, T_RELOAD3_START + 1.85, simTime);
+    heroBoulderGroup.position.copy(_cupPos);
+    heroBoulderGroup.scale.setScalar(lerp(0.01, 1.22, loadFade));
+    heroBoulderGroup.rotation.y += dt * 1.4;
+    launchStartPos.copy(_cupPos);
+
+    showFireLight = true;
+    fireLight.position.copy(_cupPos).add(new THREE.Vector3(0, 0.9, 0.5));
+    fireLight.intensity = (16 + Math.sin(totalTime * 29) * 3.5 + Math.cos(totalTime * 47) * 2.5) * loadFade;
+
+    // Continuous roaring flames, pitch smoke & windblown sparks rising off Boulder #3 in the cup!
+    fireTrailAccum += dt;
+    while (fireTrailAccum > 0.032) {
+      fireTrailAccum -= 0.032;
+      spawnFireBurst(_cupPos.x, _cupPos.y + 0.3, _cupPos.z, 2, 0.58 * loadFade);
+      spawnPitchSmoke(_cupPos.x, _cupPos.y + 0.85, _cupPos.z, 0.65 * loadFade);
+    }
+  } else if (simTime < T_HIT3) {
+    // Shot #3 blazing comet streaking high into the Great Tower!
+    heroBoulderGroup.scale.setScalar(1.22);
+    const ft = (simTime - T_REL3) / (T_HIT3 - T_REL3);
+    evalBallisticArc(launchStartPos, TARGET_KEEP, ft, 13.8, heroBoulderGroup.position);
+    heroBoulderGroup.rotation.x -= dt * 8.5;
+    heroBoulderGroup.rotation.z += dt * 5.0;
+
+    showFireLight = true;
+    fireLight.position.copy(heroBoulderGroup.position);
+    fireLight.intensity = 28 + Math.sin(totalTime * 38) * 5.0;
+
+    // Blazing trail of volumetric fireballs, black pitch smoke & embers across the sky
+    fireTrailAccum += dt;
+    while (fireTrailAccum > 0.018) {
+      fireTrailAccum -= 0.018;
+      const bp = heroBoulderGroup.position;
+      spawnFireBurst(bp.x, bp.y, bp.z, 3, 0.72);
+      spawnPitchSmoke(bp.x, bp.y + 0.2, bp.z, 0.85);
+    }
+  } else {
+    // Shot #3 Hit -> Great Tower Cracks, Leans, and Collapses in a Rolling Cloud of Dust!
+    if (!hit3Triggered) {
+      hit3Triggered = true;
+      triggerKeepFieryImpact();
+    }
+    // Fiery ruin glow & rising burning smoke/embers from the burning keep
+    const postHit = simTime - T_HIT3;
+    const burnFade = clamp(1.0 - Math.max(0, postHit - 2.6) * 0.28, 0.15, 1.0);
+    ruinGlowLight.intensity = (24 + Math.sin(totalTime * 27) * 6.5) * burnFade;
+
+    // PHASE 3A: Dramatic jagged ember-lit CRACKS rip across the Great Tower (12.55s -> 13.40s)
+    const crackProg = smoothstep(T_HIT3, T_LEAN3, simTime);
+    for (let i = 0; i < keepCrackMeshes.length; i++) {
+      const segStart = (i / keepCrackMeshes.length) * 0.55;
+      const segVis = smoothstep(segStart, segStart + 0.35, crackProg);
+      keepCrackMeshes[i].darkMat.opacity = segVis * 0.96;
+      keepCrackMeshes[i].glowMat.opacity = segVis * (0.72 + Math.sin(totalTime * 22 + i) * 0.24) * burnFade;
+    }
+
+    // PHASE 3B: Great Tower shudders, cracks widen, then LEANS inexorably forward toward viewer!
+    if (simTime < T_BREAK3) {
+      const shudder = (1.0 - smoothstep(T_LEAN3, T_BREAK3, simTime) * 0.35) * 0.11;
+      greatTowerPivot.position.set(
+        KEEP_WX + Math.sin(totalTime * 54) * shudder,
+        KEEP_HINGE_WY + Math.cos(totalTime * 43) * shudder * 0.4,
+        KEEP_HINGE_WZ
+      );
+
+      if (simTime >= T_LEAN3) {
+        const leanT = clamp((simTime - T_LEAN3) / (T_BREAK3 - T_LEAN3), 0, 1);
+        // Accelerating gravitational topple curve: slow ominous groan -> accelerating tilt!
+        const leanEase = Math.pow(leanT, 2.25);
+        greatTowerPivot.rotation.x = leanEase * 0.72;   // leans forward (+Z) right toward the viewer!
+        greatTowerPivot.rotation.z = -leanEase * 0.11;  // subtle ominous sideways twist
+        greatTowerPivot.rotation.y = leanEase * 0.05;
+        camRumble = Math.max(camRumble, 0.35 + leanEase * 0.65);
+      }
+
+      // Dust & smoke pouring continuously from widening cracks & crushing base hinge
+      crackDustAccum += dt;
+      while (crackDustAccum > 0.045) {
+        crackDustAccum -= 0.045;
+        spawnDustPuff(
+          KEEP_WX + (vfxRng() - 0.5) * 6.8,
+          KEEP_HINGE_WY + 0.8 + vfxRng() * 4.5,
+          KEEP_HINGE_WZ + 0.4,
+          1.35
+        );
+        spawnFireBurst(TARGET_KEEP.x + (vfxRng() - 0.5) * 2.5, TARGET_KEEP.y - 0.5, TARGET_KEEP.z, 2, 0.68);
+        spawnPitchSmoke(TARGET_KEEP.x + (vfxRng() - 0.5) * 3.0, TARGET_KEEP.y + 0.5, TARGET_KEEP.z, 1.1);
+      }
+    } else {
+      // PHASE 3C: CATASTROPHIC COLLAPSE & ROLLING PYROCLASTIC CLOUD OF DUST TOWARD VIEWER!
+      if (!break3Triggered) {
+        break3Triggered = true;
+        triggerKeepCatastrophicCollapse();
+      }
+
+      // Continuous surging waves of rolling dust advancing down the hill & engulfing the foreground!
+      const collapseAge = simTime - T_BREAK3;
+      if (collapseAge < 3.9) {
+        dustWaveAccum += dt;
+        const rate = collapseAge < 1.35 ? 0.022 : 0.038;
+        while (dustWaveAccum > rate) {
+          dustWaveAccum -= rate;
+          // Advancing wave front position rushing down from z = -7.5 past the catapult all the way toward viewer!
+          const frontZ = lerp(-7.5, 30.5, clamp(collapseAge / 3.4, 0, 1));
+          const spreadX = lerp(9.5, 22.0, clamp(collapseAge / 3.4, 0, 1));
+          const lx = (vfxRng() - 0.5) * spreadX;
+          const zSpawn = frontZ - vfxRng() * 9.0;
+          const gy = getTerrainHeight(KEEP_WX + lx, zSpawn);
+          spawnRollingDustBillow(
+            KEEP_WX + lx,
+            gy + 1.4 + vfxRng() * 3.2,
+            zSpawn,
+            12.0 + vfxRng() * 8.5,
+            lx * 0.22,
+            lerp(1.15, 1.85, clamp(collapseAge / 3.2, 0, 1))
+          );
+
+          // Glowing fire smoke & embers still rising through the ruined keep behind the dust wave
+          if (vfxRng() < 0.45) {
+            spawnPitchSmoke(KEEP_WX + (vfxRng() - 0.5) * 6.0, HILL_PLATEAU_Y + 6.0, KEEP_WZ + 2.5, 1.5);
+            spawnFireBurst(KEEP_WX + (vfxRng() - 0.5) * 5.0, HILL_PLATEAU_Y + 5.5, KEEP_WZ + 3.0, 2, 0.85);
+          }
+        }
+      }
+    }
+
+    // Trigger spalling masonry stones popping off the cracking & leaning Great Tower
+    greatTowerPivot.updateMatrixWorld(true);
+    let spallDirty = false;
+    for (let i = 0; i < keepSpallBlocks.length; i++) {
+      const sb = keepSpallBlocks[i];
+      if (!sb.active && simTime >= sb.triggerTime) {
+        sb.active = true;
+        sb.pos.copy(sb.pivotRel);
+        greatTowerPivot.localToWorld(sb.pos);
+        sb.vel.set((vfxRng() - 0.5) * 7.5, 1.5 + vfxRng() * 4.5, 4.5 + vfxRng() * 8.5);
+        sb.angVel.set((vfxRng() - 0.5) * 11, (vfxRng() - 0.5) * 11, (vfxRng() - 0.5) * 11);
+        spallDirty = true;
+      }
+      if (sb.active && !sb.settled) {
+        stepRigidBody(sb, dt, 0.36, 0.28, spawnDustPuff);
+        spallDirty = true;
+      }
+    }
+    if (spallDirty) syncSpallInst();
+  }
+
+  if (!showFireLight) {
+    fireLight.intensity = lerp(fireLight.intensity, 0, clamp(dt * 8, 0, 1));
+  }
+
+  // 3. Step post-impact tumbling Hero Boulder
+  if (activeBoulderBody.active) {
+    stepRigidBody(activeBoulderBody, dt, 0.84, 0.34, spawnDustPuff);
+    heroBoulderGroup.position.copy(activeBoulderBody.pos);
+    heroBoulderGroup.quaternion.copy(activeBoulderBody.quat);
+  }
+
+  // 4. Step Curtain Wall destructible blocks
+  let wallDirty = false;
+  for (let i = 0; i < wallBlocks.length; i++) {
+    const b = wallBlocks[i];
+    if (!b.active || b.settled) continue;
+    if (b.delay > 0) {
+      b.delay -= dt;
+      continue;
+    }
+    stepRigidBody(b, dt, 0.52, 0.28, spawnDustPuff);
+    wallDirty = true;
+  }
+  if (wallDirty) syncWallBlocksInst();
+
+  // 5. Step Right Corner Tower blocks, conical roof wedges & oak joists
+  let cornerDirty = false;
+  for (let i = 0; i < cornerTowerBlocks.length; i++) {
+    const b = cornerTowerBlocks[i];
+    if (!b.active || b.settled) continue;
+    if (b.delay > 0) {
+      b.delay -= dt;
+      continue;
+    }
+    stepRigidBody(b, dt, 0.54, 0.30, spawnDustPuff);
+    cornerDirty = true;
+  }
+  if (cornerDirty) syncCornerTowerInst();
+
+  for (let i = 0; i < cornerRoofPieces.length; i++) {
+    const p = cornerRoofPieces[i];
+    if (!p.active || p.settled) continue;
+    stepRigidBody(p, dt, p.isSpire ? 0.45 : 0.95, 0.22, spawnDustPuff);
+    p.mesh.position.copy(p.pos);
+    p.mesh.quaternion.copy(p.quat);
+  }
+  for (let i = 0; i < cornerTowerBeams.length; i++) {
+    const bm = cornerTowerBeams[i];
+    if (!bm.active || bm.settled) continue;
+    stepRigidBody(bm, dt, 0.35, 0.26, null);
+    bm.mesh.position.copy(bm.pos);
+    bm.mesh.quaternion.copy(bm.quat);
+  }
+
+  // 6. Step detached colossal Great Tower mega-chunks smashing down onto the hill
+  for (let i = 0; i < keepMegaChunks.length; i++) {
+    const ch = keepMegaChunks[i];
+    if (!ch.detached || ch.settled) continue;
+    stepRigidBody(ch, dt, 1.95, 0.18, (x, y, z, s) => {
+      // Colossal masonry slab slamming into the earth triggers massive dust wave + camera thump!
+      camShake = Math.max(camShake, 0.55);
+      for (let k = 0; k < 4; k++) {
+        spawnRollingDustBillow(x, y + 1.0, z, 9.5 + vfxRng() * 5.0, (vfxRng() - 0.5) * 6.0, 1.25);
+      }
+    });
+    ch.group.position.copy(ch.pos);
+    ch.group.quaternion.copy(ch.quat);
+  }
+
+  // 7. Step all pooled debris InstancedMeshes
+  poolRockShards.update(dt, spawnDustPuff);
+  poolAshlarRub.update(dt, spawnDustPuff);
+  poolTimberBeam.update(dt, null);
+  poolSlateShard.update(dt, null);
+
+  // 8. Cinematic Camera Micro-Drift, Impact Jolt & Rolling Collapse Seismic Rumble
+  camShake = Math.max(0, camShake - dt * 1.45);
+  camRumble = Math.max(0, camRumble - dt * 0.34);
+
+  const shakeAmt = camShake * camShake * 0.65;
+  const rumbleAmt = camRumble * 0.18;
+  const driftX = Math.sin(totalTime * 0.38) * 0.32;
+  const driftY = Math.cos(totalTime * 0.29) * 0.18;
+
+  // Subtle dramatic push-in toward the castle as the siege reaches its fiery climax
+  const climaxPush = smoothstep(9.5, 14.8, simTime) * 1.45 - smoothstep(15.2, 18.8, simTime) * 1.45;
+
+  _camPos.copy(BASE_CAM_POS);
+  _camPos.x += driftX + (Math.sin(totalTime * 67) * shakeAmt) + (Math.sin(totalTime * 29) * rumbleAmt);
+  _camPos.y += driftY + (Math.cos(totalTime * 59) * shakeAmt) + (Math.cos(totalTime * 23) * rumbleAmt);
+  _camPos.z -= climaxPush;
+
+  _camTarget.copy(BASE_CAM_TARGET);
+  _camTarget.x += (Math.cos(totalTime * 53) * shakeAmt * 0.8);
+  _camTarget.y += (Math.sin(totalTime * 47) * shakeAmt * 0.8) + smoothstep(10.5, 13.8, simTime) * 1.1;
+
+  camera.position.copy(_camPos);
+  camera.lookAt(_camTarget);
+
+  // 9. Update Volumetric Dust, Fire, Smoke & Rolling Cloud Particles
+  vfxSystem.update(dt, _camPos);
+
+  // 10. Seamless Sunlit Rolling Dust Veil right as the dust cloud rushes across the viewer at loop end
+  let veilOpacity = 0.0;
+  if (simTime > 17.65) {
+    veilOpacity = smoothstep(17.65, 18.88, simTime);
+  } else if (loopCount > 0 && simTime < 0.48) {
+    veilOpacity = 1.0 - smoothstep(0.0, 0.48, simTime);
+  }
+  dustVeilUniforms.uOpacity.value = veilOpacity;
+
+  renderer.render(scene, camera);
+}
+
+requestAnimationFrame(animate);
+</script>
+</body>
+</html>
