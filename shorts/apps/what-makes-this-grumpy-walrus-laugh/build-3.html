@@ -1,0 +1,2808 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no">
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:100%;height:100%;overflow:hidden;background:#6cb8f0;touch-action:none;user-select:none}
+canvas{display:block;width:100vw;height:100vh}
+</style>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.min.js';
+
+// ============================================================================
+// RENDERER, SCENE & ADAPTIVE PORTRAIT CAMERA
+// ============================================================================
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.08;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x6ec0f7);
+scene.fog = new THREE.FogExp2(0xc4e5fa, 0.0085);
+
+const camera = new THREE.PerspectiveCamera(46, window.innerWidth / window.innerHeight, 0.1, 220);
+
+function updateCameraAspect() {
+  const w = window.innerWidth, h = window.innerHeight;
+  const aspect = w / h;
+  renderer.setSize(w, h);
+  camera.aspect = aspect;
+  // Adaptive vertical FOV so the main subject fills most of the screen on tall phone AND desktop
+  if (aspect < 0.65) {
+    camera.fov = 50 + (0.56 - aspect) * 28;
+  } else if (aspect < 1.0) {
+    camera.fov = 44 + (0.65 - aspect) * -8;
+  } else {
+    camera.fov = 38;
+  }
+  camera.fov = THREE.MathUtils.clamp(camera.fov, 35, 62);
+  camera.updateProjectionMatrix();
+}
+updateCameraAspect();
+window.addEventListener('resize', updateCameraAspect);
+
+// ============================================================================
+// PROCEDURAL SUNLIT ENVIRONMENT MAP (PMREM for crisp chrome/eye/cream sheen)
+// ============================================================================
+function createSunlitEnvMap() {
+  const envScene = new THREE.Scene();
+  const envGeo = new THREE.SphereGeometry(50, 32, 16);
+  const envMat = new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    uniforms: {
+      sunDir: { value: new THREE.Vector3(0.55, 0.72, 0.42).normalize() }
+    },
+    vertexShader: `
+      varying vec3 vDir;
+      void main() {
+        vDir = normalize(position);
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      varying vec3 vDir;
+      uniform vec3 sunDir;
+      void main() {
+        float y = vDir.y;
+        vec3 zenith = vec3(0.18, 0.56, 0.96);
+        vec3 horizon = vec3(0.84, 0.94, 1.0);
+        vec3 ground = vec3(0.32, 0.50, 0.19);
+        vec3 col = y >= 0.0
+          ? mix(horizon, zenith, pow(y, 0.55))
+          : mix(vec3(0.52, 0.64, 0.36), ground, pow(-y, 0.45));
+        float sunAmt = max(dot(normalize(vDir), sunDir), 0.0);
+        col += vec3(1.0, 0.95, 0.78) * pow(sunAmt, 42.0) * 3.5;
+        col += vec3(1.0, 0.92, 0.72) * pow(sunAmt, 6.0) * 0.35;
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `
+  });
+  envScene.add(new THREE.Mesh(envGeo, envMat));
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const rt = pmrem.fromScene(envScene, 0.03);
+  envGeo.dispose();
+  envMat.dispose();
+  pmrem.dispose();
+  return rt.texture;
+}
+scene.environment = createSunlitEnvMap();
+
+// ============================================================================
+// FULL-SUN LIGHTING RIG
+// ============================================================================
+const sunLight = new THREE.DirectionalLight(0xfff4dc, 3.2);
+sunLight.position.set(10, 17, 10);
+sunLight.castShadow = true;
+sunLight.shadow.mapSize.set(1024, 1024);
+sunLight.shadow.camera.near = 2;
+sunLight.shadow.camera.far = 42;
+sunLight.shadow.camera.left = -9.5;
+sunLight.shadow.camera.right = 9.5;
+sunLight.shadow.camera.top = 11.5;
+sunLight.shadow.camera.bottom = -7.5;
+sunLight.shadow.bias = -0.0006;
+sunLight.shadow.normalBias = 0.028;
+scene.add(sunLight);
+
+const hemiLight = new THREE.HemisphereLight(0x88ccff, 0x5c7f34, 0.92);
+scene.add(hemiLight);
+
+const rimLight = new THREE.DirectionalLight(0xffe7b8, 0.65);
+rimLight.position.set(-9, 8, -10);
+scene.add(rimLight);
+
+const bounceLight = new THREE.PointLight(0xfff1cc, 0.45, 16);
+bounceLight.position.set(0, 1.6, 3.6);
+scene.add(bounceLight);
+
+// ============================================================================
+// DETERMINISTIC PRNG & PROCEDURAL TEXTURE LIBRARY
+// ============================================================================
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0; a = a + 0x6D2B79F5 | 0;
+    let t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+
+function makeCanvasTex(size, drawFn, repeatX = 1, repeatY = 1, isColor = true) {
+  const c = document.createElement('canvas');
+  c.width = size; c.height = size;
+  const ctx = c.getContext('2d');
+  drawFn(ctx, size);
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(repeatX, repeatY);
+  if (isColor) tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+  return tex;
+}
+
+const TEX = {};
+
+// 1. Walrus rich organic mottled brown skin (soft velvety blubber, ZERO wood-grain stripes!)
+TEX.walrusColor = makeCanvasTex(512, (ctx, s) => {
+  const rnd = mulberry32(101);
+  const g = ctx.createRadialGradient(s*0.5, s*0.45, s*0.08, s*0.5, s*0.5, s*0.72);
+  g.addColorStop(0, '#8d5b3b');
+  g.addColorStop(0.6, '#76492d');
+  g.addColorStop(1, '#5d3720');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, s, s);
+  // Soft organic mottled skin patches
+  for (let i = 0; i < 650; i++) {
+    const x = rnd() * s, y = rnd() * s, r = 10 + rnd() * 36;
+    const rg = ctx.createRadialGradient(x, y, 1, x, y, r);
+    const col = rnd() > 0.48 ? '164,114,76' : '64,34,18';
+    const a = 0.04 + rnd() * 0.08;
+    rg.addColorStop(0, `rgba(${col},${a})`);
+    rg.addColorStop(1, `rgba(${col},0)`);
+    ctx.fillStyle = rg;
+    ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI*2); ctx.fill();
+  }
+  // Fine subtle tactile hide pores & warm sheen flecks
+  for (let i = 0; i < 3200; i++) {
+    const x = rnd() * s, y = rnd() * s;
+    ctx.fillStyle = rnd() > 0.45 ? 'rgba(46,24,13,0.16)' : 'rgba(182,132,94,0.14)';
+    ctx.beginPath(); ctx.arc(x, y, 0.8 + rnd() * 1.4, 0, Math.PI*2); ctx.fill();
+  }
+}, 2, 2, true);
+
+TEX.walrusBump = makeCanvasTex(512, (ctx, s) => {
+  const rnd = mulberry32(102);
+  ctx.fillStyle = '#808080';
+  ctx.fillRect(0, 0, s, s);
+  for (let i = 0; i < 900; i++) {
+    const x = rnd() * s, y = rnd() * s, r = 3 + rnd() * 16;
+    const v = Math.floor(105 + rnd() * 50);
+    const rg = ctx.createRadialGradient(x, y, 0, x, y, r);
+    rg.addColorStop(0, `rgba(${v},${v},${v},0.35)`);
+    rg.addColorStop(1, 'rgba(128,128,128,0)');
+    ctx.fillStyle = rg;
+    ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI*2); ctx.fill();
+  }
+}, 2, 2, false);
+
+// Cozy interior vintage striped wallpaper for exposed cutaway house!
+TEX.wallpaper = makeCanvasTex(512, (ctx, s) => {
+  ctx.fillStyle = '#f2e4c6';
+  ctx.fillRect(0, 0, s, s);
+  for (let x = 0; x < s; x += 32) {
+    ctx.fillStyle = 'rgba(186,158,118,0.28)';
+    ctx.fillRect(x, 0, 14, s);
+  }
+  // Subtle warm wainscoting lower trim band
+  ctx.fillStyle = '#8a5d3b';
+  ctx.fillRect(0, s * 0.72, s, s * 0.28);
+  ctx.fillStyle = '#f8f2e4';
+  ctx.fillRect(0, s * 0.70, s, s * 0.03);
+}, 2, 1, true);
+
+// 2. Tufted red velvet armchair texture
+TEX.chairColor = makeCanvasTex(512, (ctx, s) => {
+  const rnd = mulberry32(203);
+  ctx.fillStyle = '#aa1c21';
+  ctx.fillRect(0, 0, s, s);
+  // Subtle fabric weave
+  for (let i = 0; i < 2400; i++) {
+    ctx.fillStyle = rnd() > 0.5 ? 'rgba(255,140,120,0.06)' : 'rgba(60,5,8,0.09)';
+    ctx.fillRect(rnd()*s, rnd()*s, 3, 2);
+  }
+  // Diamond tuft creases & buttons
+  const step = 128;
+  ctx.strokeStyle = 'rgba(55,6,8,0.32)';
+  ctx.lineWidth = 3;
+  for (let y = -s; y < s*2; y += step) {
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(s, y + s); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(s, y); ctx.lineTo(0, y + s); ctx.stroke();
+  }
+  for (let y = 0; y <= s; y += step) {
+    for (let x = 0; x <= s; x += step) {
+      const gx = x + ((y / step) % 2 ? step * 0.5 : 0);
+      const rg = ctx.createRadialGradient(gx, y, 2, gx, y, 18);
+      rg.addColorStop(0, 'rgba(35,4,6,0.72)');
+      rg.addColorStop(0.45, 'rgba(130,18,22,0.22)');
+      rg.addColorStop(1, 'rgba(170,28,33,0)');
+      ctx.fillStyle = rg;
+      ctx.beginPath(); ctx.arc(gx, y, 18, 0, Math.PI*2); ctx.fill();
+    }
+  }
+}, 2, 2, true);
+
+TEX.chairBump = makeCanvasTex(512, (ctx, s) => {
+  ctx.fillStyle = '#b0b0b0';
+  ctx.fillRect(0, 0, s, s);
+  const step = 128;
+  ctx.strokeStyle = '#606060';
+  ctx.lineWidth = 5;
+  for (let y = -s; y < s*2; y += step) {
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(s, y + s); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(s, y); ctx.lineTo(0, y + s); ctx.stroke();
+  }
+  for (let y = 0; y <= s; y += step) {
+    for (let x = 0; x <= s; x += step) {
+      const gx = x + ((y / step) % 2 ? step * 0.5 : 0);
+      const rg = ctx.createRadialGradient(gx, y, 1, gx, y, 20);
+      rg.addColorStop(0, '#222222');
+      rg.addColorStop(1, '#b0b0b0');
+      ctx.fillStyle = rg;
+      ctx.beginPath(); ctx.arc(gx, y, 20, 0, Math.PI*2); ctx.fill();
+    }
+  }
+}, 2, 2, false);
+
+// 3. Yellow clapboard house siding
+TEX.clapboardColor = makeCanvasTex(512, (ctx, s) => {
+  const rnd = mulberry32(304);
+  const rows = 10;
+  const rh = s / rows;
+  for (let r = 0; r < rows; r++) {
+    const y = r * rh;
+    const g = ctx.createLinearGradient(0, y, 0, y + rh);
+    const shade = (rnd() - 0.5) * 10;
+    g.addColorStop(0, `rgb(${248+shade|0},${210+shade|0},${76+shade|0})`);
+    g.addColorStop(0.84, `rgb(${236+shade|0},${191+shade|0},${54+shade|0})`);
+    g.addColorStop(0.92, '#b6831c');
+    g.addColorStop(1, '#8c6010');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, y, s, rh);
+    // Subtle painted wood grain
+    for (let i = 0; i < 30; i++) {
+      ctx.fillStyle = rnd() > 0.5 ? 'rgba(255,245,190,0.09)' : 'rgba(155,105,20,0.08)';
+      ctx.fillRect(0, y + rnd() * (rh - 5), s, 1.5);
+    }
+  }
+}, 2.4, 2.2, true);
+
+TEX.clapboardBump = makeCanvasTex(512, (ctx, s) => {
+  const rows = 10;
+  const rh = s / rows;
+  for (let r = 0; r < rows; r++) {
+    const y = r * rh;
+    const g = ctx.createLinearGradient(0, y, 0, y + rh);
+    g.addColorStop(0, '#9a9a9a');
+    g.addColorStop(0.86, '#ececec');
+    g.addColorStop(0.93, '#252525');
+    g.addColorStop(1, '#606060');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, y, s, rh);
+  }
+}, 2.4, 2.2, false);
+
+// 4. Cedar roof shingles
+TEX.roofColor = makeCanvasTex(512, (ctx, s) => {
+  const rnd = mulberry32(405);
+  ctx.fillStyle = '#5a3a28';
+  ctx.fillRect(0, 0, s, s);
+  const rows = 8, cols = 8;
+  const rh = s / rows, cw = s / cols;
+  for (let r = 0; r < rows; r++) {
+    const off = (r % 2) * (cw * 0.5);
+    for (let c = -1; c <= cols; c++) {
+      const x = c * cw + off, y = r * rh;
+      const v = (rnd() - 0.5) * 28;
+      ctx.fillStyle = `rgb(${112+v|0},${66+v*0.6|0},${44+v*0.4|0})`;
+      ctx.fillRect(x + 2, y + 2, cw - 4, rh - 3);
+      ctx.fillStyle = 'rgba(30,15,8,0.45)';
+      ctx.fillRect(x, y + rh - 4, cw, 4);
+    }
+  }
+}, 3, 2, true);
+
+// 5. Sunlit rich grass lawn
+TEX.lawnColor = makeCanvasTex(512, (ctx, s) => {
+  const rnd = mulberry32(506);
+  ctx.fillStyle = '#569436';
+  ctx.fillRect(0, 0, s, s);
+  for (let i = 0; i < 380; i++) {
+    const x = rnd()*s, y = rnd()*s, r = 12 + rnd()*44;
+    ctx.fillStyle = rnd() > 0.45 ? 'rgba(116,174,56,0.14)' : 'rgba(54,106,32,0.16)';
+    ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI*2); ctx.fill();
+  }
+  for (let i = 0; i < 4500; i++) {
+    const x = rnd()*s, y = rnd()*s;
+    ctx.strokeStyle = rnd() > 0.5 ? 'rgba(148,205,74,0.28)' : 'rgba(42,88,24,0.26)';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + (rnd()-0.5)*5, y - 4 - rnd()*7); ctx.stroke();
+  }
+}, 14, 14, true);
+
+// 6. Rhino heavy creased grey hide
+TEX.rhinoColor = makeCanvasTex(512, (ctx, s) => {
+  const rnd = mulberry32(607);
+  ctx.fillStyle = '#757a82';
+  ctx.fillRect(0, 0, s, s);
+  for (let i = 0; i < 480; i++) {
+    const x = rnd()*s, y = rnd()*s, r = 5 + rnd()*24;
+    ctx.fillStyle = rnd() > 0.5 ? 'rgba(155,160,170,0.11)' : 'rgba(58,62,68,0.14)';
+    ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI*2); ctx.fill();
+  }
+  for (let i = 0; i < 200; i++) {
+    const x = rnd()*s, y = rnd()*s;
+    ctx.strokeStyle = 'rgba(48,50,55,0.26)';
+    ctx.lineWidth = 1.5 + rnd()*1.5;
+    ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + (rnd()-0.5)*48, y + (rnd()-0.5)*36); ctx.stroke();
+  }
+}, 2, 2, true);
+
+TEX.rhinoBump = makeCanvasTex(512, (ctx, s) => {
+  const rnd = mulberry32(608);
+  ctx.fillStyle = '#808080';
+  ctx.fillRect(0, 0, s, s);
+  for (let i = 0; i < 1100; i++) {
+    const x = rnd()*s, y = rnd()*s, r = 2 + rnd()*7;
+    const v = 90 + Math.floor(rnd()*90);
+    ctx.fillStyle = `rgba(${v},${v},${v},0.35)`;
+    ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI*2); ctx.fill();
+  }
+}, 2, 2, false);
+
+// ============================================================================
+// SKY DOME, SUN, CLOUDS, LUSH LAWN & BACKGROUND YARD
+// ============================================================================
+const skyGeo = new THREE.SphereGeometry(130, 32, 20);
+const skyMat = new THREE.ShaderMaterial({
+  side: THREE.BackSide,
+  depthWrite: false,
+  uniforms: {
+    sunDir: { value: new THREE.Vector3(0.45, 0.56, -0.68).normalize() }
+  },
+  vertexShader: `
+    varying vec3 vWorldPos;
+    void main() {
+      vec4 wp = modelMatrix * vec4(position, 1.0);
+      vWorldPos = wp.xyz;
+      gl_Position = projectionMatrix * viewMatrix * wp;
+    }
+  `,
+  fragmentShader: `
+    varying vec3 vWorldPos;
+    uniform vec3 sunDir;
+    void main() {
+      vec3 dir = normalize(vWorldPos);
+      float h = clamp(dir.y, 0.0, 1.0);
+      vec3 zenith = vec3(0.16, 0.53, 0.94);
+      vec3 midSky = vec3(0.42, 0.76, 0.98);
+      vec3 horizon = vec3(0.84, 0.95, 1.0);
+      vec3 col = mix(horizon, midSky, smoothstep(0.0, 0.28, h));
+      col = mix(col, zenith, smoothstep(0.24, 0.85, h));
+      float s = max(dot(dir, sunDir), 0.0);
+      col += vec3(1.0, 0.97, 0.82) * pow(s, 90.0) * 1.6;
+      col += vec3(1.0, 0.94, 0.74) * pow(s, 7.0) * 0.24;
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `
+});
+scene.add(new THREE.Mesh(skyGeo, skyMat));
+
+// Fluffy sunlit 3D clouds
+const cloudGroup = new THREE.Group();
+const cloudMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.95, metalness: 0.0, emissive: 0xffeacc, emissiveIntensity: 0.08 });
+const cloudRnd = mulberry32(77);
+for (let i = 0; i < 14; i++) {
+  const cg = new THREE.Group();
+  const puffs = 4 + Math.floor(cloudRnd() * 4);
+  for (let p = 0; p < puffs; p++) {
+    const r = 1.8 + cloudRnd() * 2.4;
+    const m = new THREE.Mesh(new THREE.SphereGeometry(r, 12, 10), cloudMat);
+    m.position.set((p - puffs * 0.5) * 2.1 + (cloudRnd()-0.5)*1.2, (cloudRnd()-0.3)*1.1, (cloudRnd()-0.5)*1.6);
+    m.scale.set(1.2, 0.68, 0.85);
+    cg.add(m);
+  }
+  const angle = (i / 14) * Math.PI * 2 + (cloudRnd()-0.5)*0.3;
+  const dist = 38 + cloudRnd() * 34;
+  cg.position.set(Math.cos(angle) * dist, 15 + cloudRnd() * 14, Math.sin(angle) * dist - 14);
+  cg.userData.speed = 0.12 + cloudRnd() * 0.22;
+  cg.userData.baseX = cg.position.x;
+  cloudGroup.add(cg);
+}
+scene.add(cloudGroup);
+
+// Main sunlit yard ground + gentle distant hills
+const groundGeo = new THREE.CircleGeometry(95, 64);
+groundGeo.rotateX(-Math.PI / 2);
+const groundMat = new THREE.MeshStandardMaterial({
+  map: TEX.lawnColor,
+  roughness: 0.92,
+  metalness: 0.0
+});
+const ground = new THREE.Mesh(groundGeo, groundMat);
+ground.receiveShadow = true;
+scene.add(ground);
+
+// Subtle warm flagstone stepping path from porch toward front right
+const stoneMat = new THREE.MeshStandardMaterial({ color: 0xc9bfa8, roughness: 0.88 });
+const stoneCoords = [
+  [0, -2.5, 1.3, 0.55], [0.2, -1.75, 1.1, 0.48], [-1.9, 1.9, 0.75, 0.55],
+  [-2.6, 2.55, 0.82, 0.58], [2.2, 1.85, 0.78, 0.52]
+];
+stoneCoords.forEach(([x, z, sx, sz], idx) => {
+  const st = new THREE.Mesh(new THREE.CylinderGeometry(sx*0.5, sx*0.54, 0.06, 10), stoneMat);
+  st.scale.set(1, 1, sz / sx);
+  st.position.set(x, 0.025, z);
+  st.rotation.y = idx * 0.7;
+  st.receiveShadow = true;
+  scene.add(st);
+});
+
+// Distant rolling sunlit hills (framing sky cleanly when house flies away!)
+const hillMat = new THREE.MeshStandardMaterial({ color: 0x5ea33a, roughness: 0.95 });
+const hillSpecs = [
+  [-24, -2.8, -34, 24, 5.2, 14],
+  [22, -2.6, -38, 28, 6.2, 16],
+  [0, -3.2, -46, 36, 7.0, 18]
+];
+hillSpecs.forEach(([x, y, z, sx, sy, sz]) => {
+  const h = new THREE.Mesh(new THREE.SphereGeometry(1, 20, 14), hillMat);
+  h.scale.set(sx, sy, sz);
+  h.position.set(x, y, z);
+  scene.add(h);
+});
+
+// White picket fence in background (curving gently behind yard)
+const picketCount = 46;
+const picketGeo = new THREE.BoxGeometry(0.16, 1.25, 0.05);
+const picketMat = new THREE.MeshStandardMaterial({ color: 0xfbf8ee, roughness: 0.65 });
+const picketMesh = new THREE.InstancedMesh(picketGeo, picketMat, picketCount);
+picketMesh.receiveShadow = true;
+const dummy = new THREE.Object3D();
+for (let i = 0; i < picketCount; i++) {
+  const f = (i / (picketCount - 1)) - 0.5;
+  const x = f * 30;
+  const z = -12.5 + Math.abs(f) * 3.8;
+  dummy.position.set(x, 0.62, z);
+  dummy.rotation.set(0, f > 0 ? -0.25 : 0.25, 0);
+  dummy.scale.set(1, 1, 1);
+  dummy.updateMatrix();
+  picketMesh.setMatrixAt(i, dummy.matrix);
+}
+scene.add(picketMesh);
+
+// Sunlit background trees & lush bushes
+const treeTrunkMat = new THREE.MeshStandardMaterial({ color: 0x6b472b, roughness: 0.92 });
+const foliageColors = [0x3d8a2d, 0x4ea334, 0x62b53c];
+const treeSpecs = [
+  [-9.5, -9.2, 1.15], [-13.5, -6.5, 1.35], [9.8, -8.8, 1.25], [13.5, -5.2, 1.1],
+  [-6.8, -14.5, 1.5], [7.2, -15.0, 1.45], [-1.5, -18.5, 1.6]
+];
+treeSpecs.forEach(([x, z, sc], i) => {
+  const tg = new THREE.Group();
+  const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.26*sc, 0.42*sc, 2.6*sc, 8), treeTrunkMat);
+  trunk.position.y = 1.3*sc;
+  trunk.castShadow = true;
+  tg.add(trunk);
+  const fMat = new THREE.MeshStandardMaterial({ color: foliageColors[i % 3], roughness: 0.85 });
+  const crowns = [[0, 3.1, 0, 1.55], [-0.8, 2.6, 0.3, 1.15], [0.85, 2.7, -0.2, 1.2], [0.1, 3.9, 0.1, 1.1]];
+  crowns.forEach(([cx, cy, cz, cr]) => {
+    const cm = new THREE.Mesh(new THREE.IcosahedronGeometry(cr*sc, 2), fMat);
+    cm.position.set(cx*sc, cy*sc, cz*sc);
+    cm.castShadow = true;
+    cm.receiveShadow = true;
+    tg.add(cm);
+  });
+  tg.position.set(x, 0, z);
+  scene.add(tg);
+});
+
+// Instanced lush multi-blade swaying grass tufts (natural soft clumps!)
+const grassCount = 280;
+function makeGrassTuftGeo() {
+  const positions = [], normals = [];
+  const blades = [
+    [-0.06, 0, 0.02, -0.14, 0.22, 0.04],
+    [0.0, 0, -0.02, 0.02, 0.26, -0.05],
+    [0.06, 0, 0.02, 0.14, 0.20, 0.03]
+  ];
+  blades.forEach(([bx, by, bz, tx, ty, tz]) => {
+    const w = 0.035;
+    positions.push(bx - w, by, bz, bx + w, by, bz, tx, ty, tz);
+    normals.push(0, 0.5, 0.86, 0, 0.5, 0.86, 0, 0.7, 0.7);
+    positions.push(bx + w, by, bz, bx - w, by, bz, tx, ty, tz);
+    normals.push(0, 0.5, -0.86, 0, 0.5, -0.86, 0, 0.7, -0.7);
+  });
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  g.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  return g;
+}
+const bladeGeo = makeGrassTuftGeo();
+const bladeMat = new THREE.MeshStandardMaterial({ color: 0x62ab38, roughness: 0.88, side: THREE.DoubleSide });
+const grassInst = new THREE.InstancedMesh(bladeGeo, bladeMat, grassCount);
+const grassData = [];
+const gRnd = mulberry32(909);
+for (let i = 0; i < grassCount; i++) {
+  let x, z;
+  do {
+    const ang = gRnd() * Math.PI * 2;
+    const rad = 2.0 + Math.pow(gRnd(), 0.72) * 14.0;
+    x = Math.cos(ang) * rad;
+    z = Math.sin(ang) * rad - 1.0;
+  } while (Math.abs(x) < 1.8 && Math.abs(z) < 1.7);
+  const sy = 0.65 + gRnd() * 0.85;
+  const rotY = gRnd() * Math.PI * 2;
+  const lean = (gRnd() - 0.5) * 0.18;
+  grassData.push({ x, z, sy, rotY, lean, phase: gRnd() * 6.28 });
+  const c = new THREE.Color().setHSL(0.25 + (gRnd()-0.5)*0.04, 0.52, 0.38 + gRnd()*0.13);
+  grassInst.setColorAt(i, c);
+}
+grassInst.instanceColor.needsUpdate = true;
+scene.add(grassInst);
+
+// Sunny daisies & buttercups scattered in the lawn
+const flowerCount = 55;
+const flowerGeo = new THREE.CylinderGeometry(0.085, 0.04, 0.03, 7);
+const flowerMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.6 });
+const flowerInst = new THREE.InstancedMesh(flowerGeo, flowerMat, flowerCount);
+const fColors = [0xfff8dc, 0xffdf40, 0xff9ec2, 0xffffff];
+for (let i = 0; i < flowerCount; i++) {
+  const ang = gRnd() * Math.PI * 2;
+  const rad = 2.4 + gRnd() * 11.5;
+  const x = Math.cos(ang) * rad;
+  const z = Math.sin(ang) * rad - 1.2;
+  dummy.position.set(x, 0.08 + gRnd() * 0.07, z);
+  dummy.rotation.set((gRnd()-0.5)*0.4, gRnd()*6.28, (gRnd()-0.5)*0.4);
+  const sc = 0.7 + gRnd() * 0.7;
+  dummy.scale.set(sc, sc, sc);
+  dummy.updateMatrix();
+  flowerInst.setMatrixAt(i, dummy.matrix);
+  flowerInst.setColorAt(i, new THREE.Color(fColors[i % fColors.length]));
+}
+flowerInst.instanceColor.needsUpdate = true;
+scene.add(flowerInst);
+
+// ============================================================================
+// RED TUFTED ARMCHAIR
+// ============================================================================
+const chairGroup = new THREE.Group();
+scene.add(chairGroup);
+
+const chairVelvetMat = new THREE.MeshStandardMaterial({
+  map: TEX.chairColor,
+  bumpMap: TEX.chairBump,
+  bumpScale: 0.045,
+  roughness: 0.72,
+  metalness: 0.04
+});
+const chairTrimMat = new THREE.MeshStandardMaterial({ color: 0x7d1216, roughness: 0.65 });
+const chairWoodMat = new THREE.MeshStandardMaterial({ color: 0x452616, roughness: 0.55, metalness: 0.05 });
+const brassMat = new THREE.MeshStandardMaterial({ color: 0xe6b94c, roughness: 0.25, metalness: 0.88 });
+
+const chairBody = new THREE.Group();
+chairGroup.add(chairBody);
+
+// Four sturdy turned walnut wooden legs
+[[-0.98, -0.82], [0.98, -0.82], [-1.02, 0.78], [1.02, 0.78]].forEach(([lx, lz]) => {
+  const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.075, 0.34, 12), chairWoodMat);
+  leg.position.set(lx, 0.17, lz);
+  leg.castShadow = true;
+  leg.receiveShadow = true;
+  chairGroup.add(leg);
+  const foot = new THREE.Mesh(new THREE.SphereGeometry(0.085, 10, 8), brassMat);
+  foot.scale.set(1, 0.5, 1);
+  foot.position.set(lx, 0.04, lz);
+  chairGroup.add(foot);
+});
+
+// Wooden base skirt & upholstered frame
+const chairBase = new THREE.Mesh(new THREE.BoxGeometry(2.38, 0.34, 1.92), chairVelvetMat);
+chairBase.position.set(0, 0.46, -0.02);
+chairBase.castShadow = true;
+chairBase.receiveShadow = true;
+chairBody.add(chairBase);
+
+// Plush deformable seat cushion (squishes deeply under walrus & rhino!)
+const chairCushion = new THREE.Mesh(new THREE.SphereGeometry(1, 24, 16), chairVelvetMat);
+chairCushion.scale.set(1.04, 0.28, 0.92);
+chairCushion.position.set(0, 0.72, 0.08);
+chairCushion.castShadow = true;
+chairCushion.receiveShadow = true;
+chairBody.add(chairCushion);
+
+// Tall plump tufted wingback backrest
+const chairBack = new THREE.Mesh(new THREE.SphereGeometry(1, 26, 20), chairVelvetMat);
+chairBack.scale.set(1.18, 1.12, 0.38);
+chairBack.position.set(0, 1.56, -0.82);
+chairBack.rotation.x = -0.1;
+chairBack.castShadow = true;
+chairBack.receiveShadow = true;
+chairBody.add(chairBack);
+
+// Rounded wingback sides
+[-1, 1].forEach(side => {
+  const wing = new THREE.Mesh(new THREE.SphereGeometry(0.45, 16, 14), chairVelvetMat);
+  wing.scale.set(0.52, 1.45, 0.92);
+  wing.position.set(side * 1.12, 1.72, -0.52);
+  wing.rotation.y = side * -0.22;
+  wing.castShadow = true;
+  wing.receiveShadow = true;
+  chairBody.add(wing);
+
+  // Thick rolled armrest
+  const armWall = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.72, 1.72), chairVelvetMat);
+  armWall.position.set(side * 1.12, 0.84, 0.0);
+  armWall.castShadow = true;
+  armWall.receiveShadow = true;
+  chairBody.add(armWall);
+
+  const armRoll = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.24, 1.82, 18), chairVelvetMat);
+  armRoll.rotation.x = Math.PI / 2;
+  armRoll.position.set(side * 1.15, 1.18, 0.02);
+  armRoll.castShadow = true;
+  armRoll.receiveShadow = true;
+  chairBody.add(armRoll);
+
+  // Front scroll cap + brass upholstery studs
+  const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.22, 0.06, 16), chairTrimMat);
+  cap.rotation.x = Math.PI / 2;
+  cap.position.set(side * 1.15, 1.18, 0.93);
+  chairBody.add(cap);
+  for (let t = 0; t < 8; t++) {
+    const a = (t / 8) * Math.PI * 2;
+    const stud = new THREE.Mesh(new THREE.SphereGeometry(0.024, 8, 6), brassMat);
+    stud.position.set(side * 1.15 + Math.cos(a) * 0.175, 1.18 + Math.sin(a) * 0.175, 0.96);
+    chairBody.add(stud);
+  }
+});
+
+// ============================================================================
+// FAT BROWN WALRUS (HERO SUBJECT)
+// ============================================================================
+const walrusGroup = new THREE.Group();
+scene.add(walrusGroup);
+
+const walrusMat = new THREE.MeshStandardMaterial({
+  map: TEX.walrusColor,
+  bumpMap: TEX.walrusBump,
+  bumpScale: 0.032,
+  roughness: 0.72,
+  metalness: 0.02
+});
+const walrusDarkMat = new THREE.MeshStandardMaterial({
+  map: TEX.walrusColor,
+  bumpMap: TEX.walrusBump,
+  bumpScale: 0.028,
+  color: 0xb89680,
+  roughness: 0.62
+});
+const walrusNoseMat = new THREE.MeshStandardMaterial({
+  color: 0x361e14,
+  roughness: 0.28,
+  metalness: 0.06
+});
+const walrusMuzzleMat = new THREE.MeshStandardMaterial({
+  map: TEX.walrusColor,
+  bumpMap: TEX.walrusBump,
+  bumpScale: 0.04,
+  color: 0xcba68c,
+  roughness: 0.78
+});
+const tuskMat = new THREE.MeshStandardMaterial({
+  color: 0xf7efd8,
+  roughness: 0.26,
+  metalness: 0.05
+});
+const whiskerMat = new THREE.MeshStandardMaterial({
+  color: 0xf3e8d2,
+  roughness: 0.45
+});
+const mouthDarkMat = new THREE.MeshStandardMaterial({ color: 0x3b0e14, roughness: 0.85 });
+const tongueMat = new THREE.MeshStandardMaterial({ color: 0xd95f76, roughness: 0.35 });
+
+// Massive torso & wobbling blubbery belly
+const walrusBody = new THREE.Group();
+walrusGroup.add(walrusBody);
+
+const bellyGroup = new THREE.Group();
+bellyGroup.position.set(0, 1.24, 0.22);
+walrusBody.add(bellyGroup);
+
+const bellyMain = new THREE.Mesh(new THREE.SphereGeometry(1, 32, 24), walrusMat);
+bellyMain.scale.set(1.02, 0.82, 0.94);
+bellyMain.castShadow = true;
+bellyMain.receiveShadow = true;
+bellyGroup.add(bellyMain);
+
+// Sagging lower fat roll & lap pouch
+const bellyLower = new THREE.Mesh(new THREE.SphereGeometry(0.86, 26, 18), walrusMat);
+bellyLower.scale.set(1.12, 0.56, 0.88);
+bellyLower.position.set(0, -0.32, 0.18);
+bellyLower.castShadow = true;
+bellyLower.receiveShadow = true;
+bellyGroup.add(bellyLower);
+
+// Upper chest & thick folded neck rolls
+const chestMesh = new THREE.Mesh(new THREE.SphereGeometry(0.86, 28, 22), walrusMat);
+chestMesh.scale.set(1.02, 0.84, 0.84);
+chestMesh.position.set(0, 1.88, -0.06);
+chestMesh.castShadow = true;
+chestMesh.receiveShadow = true;
+walrusBody.add(chestMesh);
+
+const neckRoll1 = new THREE.Mesh(new THREE.TorusGeometry(0.56, 0.21, 14, 28), walrusMat);
+neckRoll1.rotation.x = Math.PI / 2 + 0.12;
+neckRoll1.scale.set(1.12, 0.95, 0.82);
+neckRoll1.position.set(0, 2.2, 0.04);
+neckRoll1.castShadow = true;
+walrusBody.add(neckRoll1);
+
+// Stubby hind flippers sticking lazily out front of chair
+[-1, 1].forEach(side => {
+  const hind = new THREE.Mesh(new THREE.SphereGeometry(0.32, 16, 12), walrusDarkMat);
+  hind.scale.set(0.88, 0.42, 1.48);
+  hind.position.set(side * 0.46, 0.54, 1.12);
+  hind.rotation.set(0.18, side * 0.34, side * -0.1);
+  hind.castShadow = true;
+  hind.receiveShadow = true;
+  walrusBody.add(hind);
+});
+
+// Expressive thick front flippers resting on the red armrests
+const leftFlipper = new THREE.Group();
+const rightFlipper = new THREE.Group();
+leftFlipper.position.set(-0.92, 1.66, -0.06);
+rightFlipper.position.set(0.92, 1.66, -0.06);
+walrusBody.add(leftFlipper, rightFlipper);
+
+[[-1, leftFlipper], [1, rightFlipper]].forEach(([side, grp]) => {
+  const upperArm = new THREE.Mesh(new THREE.CapsuleGeometry(0.22, 0.44, 10, 16), walrusMat);
+  upperArm.position.set(side * 0.16, -0.18, 0.22);
+  upperArm.rotation.set(0.68, 0, side * -0.45);
+  upperArm.castShadow = true;
+  grp.add(upperArm);
+
+  const paddle = new THREE.Mesh(new THREE.SphereGeometry(0.26, 16, 12), walrusDarkMat);
+  paddle.scale.set(0.85, 0.34, 1.55);
+  paddle.position.set(side * 0.26, -0.34, 0.62);
+  paddle.rotation.set(0.16, side * -0.22, side * 0.15);
+  paddle.castShadow = true;
+  grp.add(paddle);
+});
+
+// ============================================================================
+// WALRUS HEAD: GRUMPY EYES, 38 TREMBLING WHISKERS, CURVED TUSKS, LAUGH JAW
+// ============================================================================
+const headGroup = new THREE.Group();
+headGroup.position.set(0, 2.58, 0.18);
+walrusBody.add(headGroup);
+
+const cranium = new THREE.Mesh(new THREE.SphereGeometry(0.66, 30, 24), walrusMat);
+cranium.scale.set(1.06, 0.96, 0.96);
+cranium.castShadow = true;
+cranium.receiveShadow = true;
+headGroup.add(cranium);
+
+// Plump droopy cheek jowls
+[-1, 1].forEach(side => {
+  const jowl = new THREE.Mesh(new THREE.SphereGeometry(0.42, 20, 16), walrusMat);
+  jowl.scale.set(0.95, 0.88, 0.85);
+  jowl.position.set(side * 0.42, -0.18, 0.24);
+  jowl.castShadow = true;
+  headGroup.add(jowl);
+
+  // Tiny folded ear nubs
+  const ear = new THREE.Mesh(new THREE.SphereGeometry(0.085, 10, 8), walrusDarkMat);
+  ear.scale.set(0.65, 1.0, 0.8);
+  ear.position.set(side * 0.68, 0.14, -0.08);
+  headGroup.add(ear);
+});
+
+// Forehead wrinkle roll
+const foreheadRoll = new THREE.Mesh(new THREE.CapsuleGeometry(0.13, 0.56, 8, 16), walrusMat);
+foreheadRoll.rotation.z = Math.PI / 2;
+foreheadRoll.position.set(0, 0.36, 0.44);
+headGroup.add(foreheadRoll);
+
+// Articulated lower jaw + mouth cavity + pink tongue (tucked invisibly when closed!)
+const jawGroup = new THREE.Group();
+jawGroup.position.set(0, -0.28, 0.14);
+headGroup.add(jawGroup);
+
+const chin = new THREE.Mesh(new THREE.SphereGeometry(0.36, 20, 16), walrusMat);
+chin.scale.set(1.05, 0.56, 0.86);
+chin.position.set(0, -0.18, 0.14);
+chin.castShadow = true;
+jawGroup.add(chin);
+
+const mouthInnerGroup = new THREE.Group();
+jawGroup.add(mouthInnerGroup);
+
+const mouthCavity = new THREE.Mesh(new THREE.SphereGeometry(0.34, 18, 14), mouthDarkMat);
+mouthCavity.scale.set(1.06, 0.72, 0.82);
+mouthCavity.position.set(0, -0.02, 0.16);
+mouthInnerGroup.add(mouthCavity);
+
+const tongue = new THREE.Mesh(new THREE.SphereGeometry(0.24, 16, 12), tongueMat);
+tongue.scale.set(1.0, 0.46, 1.25);
+tongue.position.set(0, -0.10, 0.28);
+mouthInnerGroup.add(tongue);
+mouthInnerGroup.visible = false;
+
+// Big iconic split fleshy walrus muzzle pads
+const muzzleGroup = new THREE.Group();
+muzzleGroup.position.set(0, -0.08, 0.56);
+headGroup.add(muzzleGroup);
+
+const leftMuzzlePad = new THREE.Mesh(new THREE.SphereGeometry(0.31, 22, 18), walrusMuzzleMat);
+leftMuzzlePad.scale.set(1.08, 0.92, 0.88);
+leftMuzzlePad.position.set(-0.23, -0.06, 0.08);
+leftMuzzlePad.castShadow = true;
+muzzleGroup.add(leftMuzzlePad);
+
+const rightMuzzlePad = new THREE.Mesh(new THREE.SphereGeometry(0.31, 22, 18), walrusMuzzleMat);
+rightMuzzlePad.scale.set(1.08, 0.92, 0.88);
+rightMuzzlePad.position.set(0.23, -0.06, 0.08);
+rightMuzzlePad.castShadow = true;
+muzzleGroup.add(rightMuzzlePad);
+
+// Broad dark leathery walrus nose + nostrils
+const noseBridge = new THREE.Mesh(new THREE.SphereGeometry(0.21, 18, 14), walrusNoseMat);
+noseBridge.scale.set(1.38, 0.78, 0.85);
+noseBridge.position.set(0, 0.15, 0.22);
+noseBridge.castShadow = true;
+muzzleGroup.add(noseBridge);
+
+[-1, 1].forEach(side => {
+  const nostril = new THREE.Mesh(new THREE.SphereGeometry(0.052, 10, 8), new THREE.MeshStandardMaterial({ color: 0x160a06, roughness: 0.9 }));
+  nostril.scale.set(1.0, 0.65, 0.8);
+  nostril.position.set(side * 0.11, 0.13, 0.36);
+  muzzleGroup.add(nostril);
+});
+
+// 38 individual curved 3D whiskers (tremble individually when UFO approaches nose!)
+const whiskers = [];
+const whiskerGeo = new THREE.ConeGeometry(0.014, 0.44, 6);
+whiskerGeo.rotateX(Math.PI / 2);
+whiskerGeo.translate(0, 0, 0.22);
+const wRnd = mulberry32(818);
+for (let side of [-1, 1]) {
+  for (let row = 0; row < 4; row++) {
+    const cols = row === 3 ? 4 : 5;
+    for (let col = 0; col < cols; col++) {
+      const wm = new THREE.Mesh(whiskerGeo, whiskerMat);
+      const bx = side * (0.11 + col * 0.088 + (row % 2) * 0.02);
+      const by = 0.04 - row * 0.072;
+      const bz = 0.28 - col * 0.028;
+      wm.position.set(bx, by, bz);
+      const baseRotX = 0.32 + row * 0.14 + (wRnd() - 0.5) * 0.12;
+      const baseRotY = side * (0.18 + col * 0.17 + (wRnd() - 0.5) * 0.1);
+      const lenScale = 0.72 + col * 0.15 + wRnd() * 0.18;
+      wm.scale.set(1, 1, lenScale);
+      wm.rotation.set(baseRotX, baseRotY, 0);
+      wm.userData = { baseRotX, baseRotY, phase: wRnd() * Math.PI * 2, freq: 28 + wRnd() * 18 };
+      muzzleGroup.add(wm);
+      whiskers.push(wm);
+    }
+  }
+}
+
+// Two magnificent curved ivory tusks (poke straight down through cream splat!)
+function makeTusk(side) {
+  const curve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(side * 0.23, -0.18, 0.56),
+    new THREE.Vector3(side * 0.25, -0.46, 0.64),
+    new THREE.Vector3(side * 0.23, -0.78, 0.61),
+    new THREE.Vector3(side * 0.20, -1.04, 0.51)
+  ]);
+  const geo = new THREE.TubeGeometry(curve, 18, 0.068, 12, false);
+  // Taper radius gracefully to ivory tip
+  const pos = geo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const ring = Math.floor(i / 13);
+    const t = ring / 18;
+    const center = curve.getPointAt(Math.min(t, 1));
+    const scale = 1.0 - Math.pow(t, 1.35) * 0.86;
+    pos.setXYZ(
+      i,
+      center.x + (pos.getX(i) - center.x) * scale,
+      center.y + (pos.getY(i) - center.y) * scale,
+      center.z + (pos.getZ(i) - center.z) * scale
+    );
+  }
+  geo.computeVertexNormals();
+  const mesh = new THREE.Mesh(geo, tuskMat);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  return mesh;
+}
+headGroup.add(makeTusk(-1), makeTusk(1));
+
+// EXPRESSIVE GRUMPY EYES (sclera, amber iris, black pupil, catchlight, heavy eyelids, brows)
+const eyeScleraMat = new THREE.MeshStandardMaterial({ color: 0xfff8ec, roughness: 0.14, metalness: 0.02 });
+const eyeIrisMat = new THREE.MeshStandardMaterial({ color: 0x8b4a18, roughness: 0.12, metalness: 0.05 });
+const eyePupilMat = new THREE.MeshStandardMaterial({ color: 0x0a0808, roughness: 0.08 });
+const eyeCatchMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+const lidMat = new THREE.MeshStandardMaterial({ map: TEX.walrusColor, color: 0xb08970, roughness: 0.72 });
+
+function createWalrusEye(side) {
+  const socket = new THREE.Group();
+  socket.position.set(side * 0.255, 0.24, 0.56);
+
+  const eyeball = new THREE.Group();
+  const globe = new THREE.Mesh(new THREE.SphereGeometry(0.142, 22, 18), eyeScleraMat);
+  eyeball.add(globe);
+
+  const iris = new THREE.Mesh(new THREE.SphereGeometry(0.088, 18, 12), eyeIrisMat);
+  iris.scale.set(1, 1, 0.42);
+  iris.position.set(0, 0, 0.112);
+  eyeball.add(iris);
+
+  const pupil = new THREE.Mesh(new THREE.SphereGeometry(0.052, 14, 10), eyePupilMat);
+  pupil.scale.set(1, 1, 0.38);
+  pupil.position.set(0, 0, 0.132);
+  eyeball.add(pupil);
+
+  const catchlight = new THREE.Mesh(new THREE.SphereGeometry(0.019, 8, 8), eyeCatchMat);
+  catchlight.position.set(0.028, 0.032, 0.146);
+  eyeball.add(catchlight);
+  socket.add(eyeball);
+
+  // Heavy flat drooping upper eyelid (rotX = 0 sits flat across eye equator for grumpy glare!)
+  const upperLidPivot = new THREE.Group();
+  const upperLid = new THREE.Mesh(
+    new THREE.SphereGeometry(0.153, 20, 14, 0, Math.PI * 2, 0, Math.PI * 0.46),
+    lidMat
+  );
+  upperLidPivot.add(upperLid);
+  socket.add(upperLidPivot);
+
+  // Lower eyelid (stays tucked below at rest, rises during laugh squint!)
+  const lowerLidPivot = new THREE.Group();
+  const lowerLid = new THREE.Mesh(
+    new THREE.SphereGeometry(0.151, 20, 14, 0, Math.PI * 2, Math.PI * 0.58, Math.PI * 0.42),
+    lidMat
+  );
+  lowerLidPivot.add(lowerLid);
+  socket.add(lowerLidPivot);
+
+  // Heavy furrowed walrus eyebrow ridge
+  const brow = new THREE.Mesh(new THREE.CapsuleGeometry(0.054, 0.24, 8, 12), walrusDarkMat);
+  brow.rotation.z = Math.PI / 2;
+  brow.position.set(side * 0.01, 0.165, 0.09);
+  socket.add(brow);
+
+  headGroup.add(socket);
+  return { socket, eyeball, upperLidPivot, lowerLidPivot, brow, side };
+}
+const leftEye = createWalrusEye(-1);
+const rightEye = createWalrusEye(1);
+
+// ============================================================================
+// SCULPTED WHIPPED-CREAM CAKE SPLAT MASK ON WALRUS FACE (crisp eye cutouts!)
+// ============================================================================
+const splatMaskGroup = new THREE.Group();
+headGroup.add(splatMaskGroup);
+
+const creamMat = new THREE.MeshPhysicalMaterial({
+  color: 0xfffbf0,
+  roughness: 0.22,
+  metalness: 0.0,
+  clearcoat: 0.42,
+  clearcoatRoughness: 0.18
+});
+const cherryMat = new THREE.MeshPhysicalMaterial({
+  color: 0xd91023,
+  roughness: 0.10,
+  metalness: 0.02,
+  clearcoat: 0.95,
+  clearcoatRoughness: 0.06
+});
+const stemMat = new THREE.MeshStandardMaterial({ color: 0x2e6f1e, roughness: 0.65 });
+const jamStreakMat = new THREE.MeshPhysicalMaterial({ color: 0xc91a38, roughness: 0.18, clearcoat: 0.8 });
+
+// Flattened, face-hugging whipped-cream splat plastering brow, bridge, cheeks & snout —
+// leaving wide clean dramatic holes right around both grumpy eyes!
+const splatBlobSpecs = [
+  // Flat splashed crown plastering forehead & top of brows
+  [0, 0.50, 0.48, 0.48, 0.15, 0.14],
+  [-0.36, 0.47, 0.43, 0.28, 0.14, 0.12],
+  [0.36, 0.47, 0.43, 0.28, 0.14, 0.12],
+  // Cream splatter running straight down bridge between eyes
+  [0, 0.27, 0.62, 0.105, 0.18, 0.09],
+  [0, 0.12, 0.68, 0.15, 0.11, 0.10],
+  // Cheek splatters framing OUTSIDE & BELOW eyes (eyes 100% unobstructed!)
+  [-0.50, 0.22, 0.42, 0.16, 0.20, 0.10],
+  [0.50, 0.22, 0.42, 0.16, 0.20, 0.10],
+  [-0.46, 0.02, 0.54, 0.22, 0.14, 0.11],
+  [0.46, 0.02, 0.54, 0.22, 0.14, 0.11],
+  // Thick whipped cream plastered across nose & whiskered cheeks
+  [0, 0.04, 0.80, 0.30, 0.12, 0.11],
+  [-0.28, -0.09, 0.75, 0.24, 0.14, 0.10],
+  [0.28, -0.09, 0.75, 0.24, 0.14, 0.10],
+  [-0.08, -0.20, 0.74, 0.20, 0.12, 0.09],
+  [0.14, -0.20, 0.74, 0.20, 0.12, 0.09],
+  // Irregular splashed frosting rays & smeared edge globs
+  [-0.56, 0.38, 0.32, 0.15, 0.10, 0.08],
+  [0.56, 0.38, 0.32, 0.15, 0.10, 0.08],
+  [-0.22, 0.60, 0.34, 0.22, 0.10, 0.10],
+  [0.24, 0.59, 0.34, 0.20, 0.09, 0.10]
+];
+const splatBlobs = [];
+const sRnd = mulberry32(314);
+splatBlobSpecs.forEach(([x, y, z, sx, sy, sz]) => {
+  const b = new THREE.Mesh(new THREE.IcosahedronGeometry(1, 2), creamMat);
+  b.position.set(x, y, z);
+  b.scale.set(sx, sy, sz);
+  b.rotation.set((sRnd()-0.5)*0.4, (sRnd()-0.5)*0.4, (sRnd()-0.5)*0.6);
+  b.castShadow = true;
+  b.receiveShadow = true;
+  b.userData = {
+    bx: x, by: y, bz: z, sx, sy, sz,
+    vx: (x * 2.2 + (sRnd()-0.5)*2.0),
+    vy: 1.5 + sRnd()*3.0,
+    vz: 2.5 + sRnd()*3.5
+  };
+  splatMaskGroup.add(b);
+  splatBlobs.push(b);
+});
+
+// Strawberry jam smear & golden sponge crumb specks embedded in the face cream!
+[[-0.18, 0.48, 0.57, 0.11, 0.045, 0.05], [0.22, -0.04, 0.81, 0.09, 0.04, 0.04]].forEach(([x, y, z, sx, sy, sz]) => {
+  const jm = new THREE.Mesh(new THREE.SphereGeometry(1, 12, 10), jamStreakMat);
+  jm.position.set(x, y, z);
+  jm.scale.set(sx, sy, sz);
+  jm.userData = { bx: x, by: y, bz: z, sx, sy, sz, vx: x * 3, vy: 2.8, vz: 3.8 };
+  splatMaskGroup.add(jm);
+  splatBlobs.push(jm);
+});
+
+// Slowly oozing cream drips hanging from brows & snout
+const creamDrips = [];
+const dripSpecs = [
+  [-0.44, -0.15, 0.64, 0.045],
+  [0.42, -0.14, 0.64, 0.042],
+  [-0.14, -0.24, 0.78, 0.050],
+  [0.18, -0.22, 0.78, 0.046],
+  [0.01, 0.40, 0.63, 0.036]
+];
+dripSpecs.forEach(([x, y, z, r], i) => {
+  const d = new THREE.Mesh(new THREE.CapsuleGeometry(r, 0.10, 8, 12), creamMat);
+  d.position.set(x, y, z);
+  d.userData = { bx: x, by: y, bz: z, r, speed: 0.018 + i * 0.005 };
+  splatMaskGroup.add(d);
+  creamDrips.push(d);
+});
+
+// Absurd glossy red cherry perched right in the frosting above his brow!
+const faceCherry = new THREE.Group();
+const fCherryBall = new THREE.Mesh(new THREE.SphereGeometry(0.088, 16, 12), cherryMat);
+const fCherryStem = new THREE.Mesh(new THREE.CylinderGeometry(0.01, 0.012, 0.16, 6), stemMat);
+fCherryStem.position.set(0.03, 0.11, 0);
+fCherryStem.rotation.z = -0.35;
+faceCherry.add(fCherryBall, fCherryStem);
+faceCherry.position.set(-0.18, 0.56, 0.54);
+splatMaskGroup.add(faceCherry);
+splatMaskGroup.visible = false;
+
+// ============================================================================
+// FLYING CREAM CAKE (TOSSES IN & SPLATS AT t = 1.0s)
+// ============================================================================
+const cakeGroup = new THREE.Group();
+scene.add(cakeGroup);
+
+const spongeMat = new THREE.MeshStandardMaterial({ color: 0xf0be66, roughness: 0.85 });
+const jamMat = new THREE.MeshStandardMaterial({ color: 0xc21e3a, roughness: 0.28 });
+const panMat = new THREE.MeshStandardMaterial({ color: 0xd8dde4, roughness: 0.28, metalness: 0.82 });
+
+// Shiny aluminum pie/cake tin (kept separate so it clatters away on impact!)
+const cakeTin = new THREE.Mesh(new THREE.CylinderGeometry(0.56, 0.48, 0.08, 24), panMat);
+cakeTin.castShadow = true;
+cakeGroup.add(cakeTin);
+
+const cakeVisual = new THREE.Group();
+cakeGroup.add(cakeVisual);
+
+// Sponge + jam middle layer
+const sponge = new THREE.Mesh(new THREE.CylinderGeometry(0.46, 0.48, 0.34, 24), spongeMat);
+sponge.position.y = 0.21;
+sponge.castShadow = true;
+cakeVisual.add(sponge);
+
+const jamBand = new THREE.Mesh(new THREE.CylinderGeometry(0.472, 0.472, 0.06, 24), jamMat);
+jamBand.position.y = 0.21;
+cakeVisual.add(jamBand);
+
+// Lush whipped-cream crown & frosting sides
+const frostingTop = new THREE.Mesh(new THREE.CylinderGeometry(0.49, 0.49, 0.18, 24), creamMat);
+frostingTop.position.y = 0.36;
+frostingTop.castShadow = true;
+cakeVisual.add(frostingTop);
+
+const frostingMound = new THREE.Mesh(new THREE.SphereGeometry(0.45, 22, 14), creamMat);
+frostingMound.scale.set(1, 0.42, 1);
+frostingMound.position.y = 0.44;
+cakeVisual.add(frostingMound);
+
+// Piped cream rosettes & glossy red cherries around rim
+for (let i = 0; i < 8; i++) {
+  const a = (i / 8) * Math.PI * 2;
+  const ros = new THREE.Mesh(new THREE.ConeGeometry(0.11, 0.16, 10), creamMat);
+  ros.position.set(Math.cos(a) * 0.35, 0.51, Math.sin(a) * 0.35);
+  cakeVisual.add(ros);
+  if (i % 2 === 0) {
+    const ch = new THREE.Mesh(new THREE.SphereGeometry(0.068, 12, 10), cherryMat);
+    ch.position.set(Math.cos(a) * 0.35, 0.60, Math.sin(a) * 0.35);
+    cakeVisual.add(ch);
+  }
+}
+const topCherry = new THREE.Mesh(new THREE.SphereGeometry(0.082, 14, 10), cherryMat);
+topCherry.position.y = 0.65;
+cakeVisual.add(topCherry);
+
+// Separate clattering tin after impact
+const looseTin = cakeTin.clone();
+looseTin.visible = false;
+scene.add(looseTin);
+
+// ============================================================================
+// YELLOW HOUSE WITH BUSTER-KEATON PIVOTING FRONT FACADE & OPEN WINDOW
+// ============================================================================
+const houseRoot = new THREE.Group();
+scene.add(houseRoot);
+
+const yellowWallMat = new THREE.MeshStandardMaterial({
+  map: TEX.clapboardColor,
+  bumpMap: TEX.clapboardBump,
+  bumpScale: 0.04,
+  roughness: 0.68,
+  metalness: 0.02
+});
+// Match plank vertical scale on shorter header/lower spandrel wall pieces!
+const texClapHeader = TEX.clapboardColor.clone();
+texClapHeader.repeat.set(1.8, 0.46);
+texClapHeader.needsUpdate = true;
+const yellowHeaderMat = new THREE.MeshStandardMaterial({ map: texClapHeader, roughness: 0.68 });
+
+const texClapLower = TEX.clapboardColor.clone();
+texClapLower.repeat.set(1.8, 0.70);
+texClapLower.needsUpdate = true;
+const yellowLowerMat = new THREE.MeshStandardMaterial({ map: texClapLower, roughness: 0.68 });
+
+const whiteTrimMat = new THREE.MeshStandardMaterial({ color: 0xfbf8ef, roughness: 0.55 });
+const roofShingleMat = new THREE.MeshStandardMaterial({ map: TEX.roofColor, roughness: 0.85 });
+const shutterMat = new THREE.MeshStandardMaterial({ color: 0x2a6b48, roughness: 0.62 });
+const doorMat = new THREE.MeshStandardMaterial({ color: 0x2d8a8a, roughness: 0.52 });
+const brickMat = new THREE.MeshStandardMaterial({ color: 0xa64632, roughness: 0.88 });
+const curtainMat = new THREE.MeshStandardMaterial({ color: 0xfffef8, roughness: 0.8, side: THREE.DoubleSide });
+const interiorDarkMat = new THREE.MeshStandardMaterial({ color: 0x5c3c24, roughness: 0.88 });
+const wallpaperMat = new THREE.MeshStandardMaterial({ map: TEX.wallpaper, roughness: 0.90 });
+const potMat = new THREE.MeshStandardMaterial({ color: 0xc9643a, roughness: 0.78 });
+
+// Stationary back house shell (revealed when front wall falls; flies away in Act 4!)
+const houseBackShell = new THREE.Group();
+houseBackShell.position.set(0, 0, -3.85);
+houseRoot.add(houseBackShell);
+
+// Back wall & rich cozy interior room cutaway
+const backWall = new THREE.Mesh(new THREE.BoxGeometry(10.2, 7.1, 0.3), yellowWallMat);
+backWall.position.set(0, 3.55, -4.6);
+backWall.castShadow = true;
+backWall.receiveShadow = true;
+houseBackShell.add(backWall);
+
+const interiorWallpaper = new THREE.Mesh(new THREE.PlaneGeometry(9.8, 6.8), wallpaperMat);
+interiorWallpaper.position.set(0, 3.55, -4.42);
+houseBackShell.add(interiorWallpaper);
+
+// Crooked framed painting + cozy wall shelf inside the cutaway room!
+const frameOuter = new THREE.Mesh(new THREE.BoxGeometry(1.75, 1.35, 0.10), new THREE.MeshStandardMaterial({ color: 0xc99636, roughness: 0.4, metalness: 0.35 }));
+frameOuter.position.set(0.3, 4.45, -4.35);
+frameOuter.rotation.z = -0.09;
+houseBackShell.add(frameOuter);
+const frameArt = new THREE.Mesh(new THREE.PlaneGeometry(1.42, 1.02), new THREE.MeshStandardMaterial({ color: 0x4ca6c8, roughness: 0.8 }));
+frameArt.position.set(0.3, 4.45, -4.29);
+frameArt.rotation.z = -0.09;
+houseBackShell.add(frameArt);
+const wallLamp = new THREE.Mesh(new THREE.ConeGeometry(0.38, 0.36, 12), new THREE.MeshStandardMaterial({ color: 0xffe49e, emissive: 0xffc855, emissiveIntensity: 0.35 }));
+wallLamp.position.set(-2.1, 4.65, -4.1);
+houseBackShell.add(wallLamp);
+
+// Cozy dark interior floorboards & second-floor dividing ledge
+const intFloor1 = new THREE.Mesh(new THREE.BoxGeometry(10.0, 0.25, 4.6), interiorDarkMat);
+intFloor1.position.set(0, 0.12, -2.35);
+intFloor1.receiveShadow = true;
+houseBackShell.add(intFloor1);
+
+const intFloor2 = new THREE.Mesh(new THREE.BoxGeometry(10.0, 0.24, 4.4), interiorDarkMat);
+intFloor2.position.set(0, 2.22, -2.35);
+houseBackShell.add(intFloor2);
+
+// Side yellow walls
+[-1, 1].forEach(side => {
+  const sWall = new THREE.Mesh(new THREE.BoxGeometry(0.32, 7.1, 4.7), yellowWallMat);
+  sWall.position.set(side * 5.05, 3.55, -2.35);
+  sWall.castShadow = true;
+  sWall.receiveShadow = true;
+  houseBackShell.add(sWall);
+});
+
+// Main pitched cedar shingle roof behind facade
+[-1, 1].forEach(side => {
+  const slope = new THREE.Mesh(new THREE.BoxGeometry(6.15, 0.28, 5.2), roofShingleMat);
+  slope.position.set(side * 2.72, 8.15, -2.35);
+  slope.rotation.z = side * -0.43;
+  slope.castShadow = true;
+  slope.receiveShadow = true;
+  houseBackShell.add(slope);
+});
+
+// Charming red brick chimney on right roof slope
+const chimney = new THREE.Mesh(new THREE.BoxGeometry(0.95, 2.2, 0.95), brickMat);
+chimney.position.set(3.2, 9.0, -3.1);
+chimney.castShadow = true;
+houseBackShell.add(chimney);
+const chimneyCap = new THREE.Mesh(new THREE.BoxGeometry(1.12, 0.18, 1.12), whiteTrimMat);
+chimneyCap.position.set(3.2, 10.12, -3.1);
+houseBackShell.add(chimneyCap);
+
+// ============================================================================
+// PIVOTING YELLOW HOUSE FRONT FACADE (hinged at y = 0, z = -3.8)
+// Open Window Cutout: x in [-1.75, +1.75], y in [2.25, 5.65] -> ZERO CLIPPING!
+// ============================================================================
+const houseFrontPivot = new THREE.Group();
+houseFrontPivot.position.set(0, 0, -3.8);
+houseRoot.add(houseFrontPivot);
+
+const houseLaunchParts = [];
+
+function addHouseChunk(name, cx, cy, cz) {
+  const g = new THREE.Group();
+  g.position.set(cx, cy, cz);
+  g.userData = { bx: cx, by: cy, bz: cz, name };
+  houseFrontPivot.add(g);
+  houseLaunchParts.push(g);
+  return g;
+}
+
+// 1. Left facade wing (x: -5.2 to -1.75, y: 0 to 7.1)
+const leftWing = addHouseChunk('leftWing', -3.475, 3.55, 0);
+const lwWall = new THREE.Mesh(new THREE.BoxGeometry(3.45, 7.1, 0.34), yellowWallMat);
+lwWall.castShadow = true; lwWall.receiveShadow = true;
+leftWing.add(lwWall);
+// White corner board
+const lCorner = new THREE.Mesh(new THREE.BoxGeometry(0.26, 7.15, 0.40), whiteTrimMat);
+lCorner.position.set(-1.62, 0, 0.02);
+leftWing.add(lCorner);
+// Cute decorative side window + flowerbox on left wing
+const sideWinGlassMat = new THREE.MeshStandardMaterial({ color: 0x3b6d8f, roughness: 0.15, metalness: 0.3 });
+const lSideWinFrame = new THREE.Mesh(new THREE.BoxGeometry(1.36, 1.56, 0.12), whiteTrimMat);
+lSideWinFrame.position.set(-0.1, -1.65, 0.18);
+leftWing.add(lSideWinFrame);
+const lSideWinGlass = new THREE.Mesh(new THREE.BoxGeometry(1.12, 1.32, 0.06), sideWinGlassMat);
+lSideWinGlass.position.set(-0.1, -1.65, 0.22);
+leftWing.add(lSideWinGlass);
+const lFlowerBox = new THREE.Mesh(new THREE.BoxGeometry(1.48, 0.32, 0.36), potMat);
+lFlowerBox.position.set(-0.1, -2.54, 0.32);
+lFlowerBox.castShadow = true;
+leftWing.add(lFlowerBox);
+for (let f = 0; f < 5; f++) {
+  const fl = new THREE.Mesh(
+    new THREE.SphereGeometry(0.14, 8, 8),
+    new THREE.MeshStandardMaterial({ color: [0xff4b6e, 0xffd23f, 0xff70a6, 0x3cb371, 0xff595e][f], roughness: 0.7 })
+  );
+  fl.position.set(-0.62 + f * 0.26, -2.32, 0.34);
+  leftWing.add(fl);
+}
+// Green shutter left of big open window
+const lShutter = new THREE.Mesh(new THREE.BoxGeometry(0.68, 3.42, 0.1), shutterMat);
+lShutter.position.set(1.36, 0.4, 0.21);
+lShutter.castShadow = true;
+leftWing.add(lShutter);
+
+// 2. Right facade wing (x: +1.75 to +5.2, y: 0 to 7.1)
+const rightWing = addHouseChunk('rightWing', 3.475, 3.55, 0);
+const rwWall = new THREE.Mesh(new THREE.BoxGeometry(3.45, 7.1, 0.34), yellowWallMat);
+rwWall.castShadow = true; rwWall.receiveShadow = true;
+rightWing.add(rwWall);
+const rCorner = new THREE.Mesh(new THREE.BoxGeometry(0.26, 7.15, 0.40), whiteTrimMat);
+rCorner.position.set(1.62, 0, 0.02);
+rightWing.add(rCorner);
+const rSideWinFrame = new THREE.Mesh(new THREE.BoxGeometry(1.36, 1.56, 0.12), whiteTrimMat);
+rSideWinFrame.position.set(0.1, -1.65, 0.18);
+rightWing.add(rSideWinFrame);
+const rSideWinGlass = new THREE.Mesh(new THREE.BoxGeometry(1.12, 1.32, 0.06), sideWinGlassMat);
+rSideWinGlass.position.set(0.1, -1.65, 0.22);
+rightWing.add(rSideWinGlass);
+const rFlowerBox = new THREE.Mesh(new THREE.BoxGeometry(1.48, 0.32, 0.36), potMat);
+rFlowerBox.position.set(0.1, -2.54, 0.32);
+rFlowerBox.castShadow = true;
+rightWing.add(rFlowerBox);
+for (let f = 0; f < 5; f++) {
+  const fl = new THREE.Mesh(
+    new THREE.SphereGeometry(0.14, 8, 8),
+    new THREE.MeshStandardMaterial({ color: [0xffd23f, 0xff4b6e, 0x3cb371, 0xff70a6, 0xffe066][f], roughness: 0.7 })
+  );
+  fl.position.set(-0.42 + f * 0.26, -2.32, 0.34);
+  rightWing.add(fl);
+}
+// Green shutter right of big open window
+const rShutter = new THREE.Mesh(new THREE.BoxGeometry(0.68, 3.42, 0.1), shutterMat);
+rShutter.position.set(-1.36, 0.4, 0.21);
+rShutter.castShadow = true;
+rightWing.add(rShutter);
+
+// 3. Center lower spandrel below open window (x: -1.75 to 1.75, y: 0 to 2.25) + Front Door
+const lowerCenter = addHouseChunk('lowerCenter', 0, 1.125, 0);
+const lcWall = new THREE.Mesh(new THREE.BoxGeometry(3.52, 2.25, 0.34), yellowLowerMat);
+lcWall.castShadow = true; lcWall.receiveShadow = true;
+lowerCenter.add(lcWall);
+// Charming paneled front door right behind the armchair
+const doorFrame = new THREE.Mesh(new THREE.BoxGeometry(1.46, 2.02, 0.12), whiteTrimMat);
+doorFrame.position.set(0, -0.1, 0.18);
+lowerCenter.add(doorFrame);
+const frontDoor = new THREE.Mesh(new THREE.BoxGeometry(1.24, 1.88, 0.08), doorMat);
+frontDoor.position.set(0, -0.14, 0.22);
+lowerCenter.add(frontDoor);
+const doorKnob = new THREE.Mesh(new THREE.SphereGeometry(0.065, 10, 8), brassMat);
+doorKnob.position.set(0.45, -0.18, 0.30);
+lowerCenter.add(doorKnob);
+// Bold crisp white lower windowsill of the BIG OPEN WINDOW (at y = 2.25)
+const winBottomSill = new THREE.Mesh(new THREE.BoxGeometry(3.86, 0.24, 0.56), whiteTrimMat);
+winBottomSill.position.set(0, 1.12, 0.08);
+winBottomSill.castShadow = true;
+winBottomSill.receiveShadow = true;
+lowerCenter.add(winBottomSill);
+
+// 4. Center upper header & pitched yellow gable peak above open window (y: 5.65 to 9.3)
+const upperGable = addHouseChunk('upperGable', 0, 6.45, 0);
+const uhWall = new THREE.Mesh(new THREE.BoxGeometry(3.52, 1.48, 0.34), yellowHeaderMat);
+uhWall.position.set(0, -0.06, 0);
+uhWall.castShadow = true; uhWall.receiveShadow = true;
+upperGable.add(uhWall);
+
+// Crisp white top lintel & side jambs framing the BIG OPEN WINDOW (x = ±1.75, y = 2.25..5.65)
+const winTopTrim = new THREE.Mesh(new THREE.BoxGeometry(3.88, 0.26, 0.46), whiteTrimMat);
+winTopTrim.position.set(0, -0.78, 0.06);
+winTopTrim.castShadow = true;
+upperGable.add(winTopTrim);
+
+[-1, 1].forEach(side => {
+  const jamb = new THREE.Mesh(new THREE.BoxGeometry(0.22, 3.44, 0.44), whiteTrimMat);
+  jamb.position.set(side * 1.82, -2.5, 0.05);
+  jamb.castShadow = true;
+  upperGable.add(jamb);
+});
+
+// Fluttering white curtains pinned inside the top corners of the OPEN WINDOW!
+const leftCurtain = new THREE.Group();
+leftCurtain.position.set(-1.55, -0.88, -0.08);
+const lCurtMesh = new THREE.Mesh(new THREE.BoxGeometry(0.46, 2.95, 0.05), curtainMat);
+lCurtMesh.position.set(0.18, -1.48, 0);
+leftCurtain.add(lCurtMesh);
+upperGable.add(leftCurtain);
+
+const rightCurtain = new THREE.Group();
+rightCurtain.position.set(1.55, -0.88, -0.08);
+const rCurtMesh = new THREE.Mesh(new THREE.BoxGeometry(0.46, 2.95, 0.05), curtainMat);
+rCurtMesh.position.set(-0.18, -1.48, 0);
+rightCurtain.add(rCurtMesh);
+upperGable.add(rightCurtain);
+
+// Triangular yellow gable pediment above y = 7.1
+const gableShape = new THREE.Shape();
+gableShape.moveTo(-5.3, 0);
+gableShape.lineTo(5.3, 0);
+gableShape.lineTo(0, 2.45);
+gableShape.closePath();
+const gableGeo = new THREE.ExtrudeGeometry(gableShape, { depth: 0.34, bevelEnabled: false });
+gableGeo.translate(0, 0, -0.17);
+const gableMesh = new THREE.Mesh(gableGeo, yellowWallMat);
+gableMesh.position.set(0, 0.65, 0);
+gableMesh.castShadow = true;
+gableMesh.receiveShadow = true;
+upperGable.add(gableMesh);
+
+// Cute round attic vent window in the gable peak
+const atticRing = new THREE.Mesh(new THREE.TorusGeometry(0.46, 0.08, 10, 22), whiteTrimMat);
+atticRing.position.set(0, 1.55, 0.2);
+upperGable.add(atticRing);
+const atticGlass = new THREE.Mesh(new THREE.CircleGeometry(0.42, 20), sideWinGlassMat);
+atticGlass.position.set(0, 1.55, 0.19);
+upperGable.add(atticGlass);
+
+// Front overhanging roof bargeboards & cedar eaves attached to gable
+[-1, 1].forEach(side => {
+  const eave = new THREE.Mesh(new THREE.BoxGeometry(6.2, 0.28, 0.95), roofShingleMat);
+  eave.position.set(side * 2.75, 1.72, 0.32);
+  eave.rotation.z = side * -0.43;
+  eave.castShadow = true;
+  upperGable.add(eave);
+
+  const fascia = new THREE.Mesh(new THREE.BoxGeometry(6.24, 0.18, 0.12), whiteTrimMat);
+  fascia.position.set(side * 2.75, 1.62, 0.80);
+  fascia.rotation.z = side * -0.43;
+  upperGable.add(fascia);
+});
+
+// ============================================================================
+// LITTLE TUXEDO PENGUIN (EARNEST VAUDEVILLE SHOWMAN)
+// ============================================================================
+const penguinGroup = new THREE.Group();
+scene.add(penguinGroup);
+
+const pengBlackMat = new THREE.MeshStandardMaterial({ color: 0x1b222c, roughness: 0.38, metalness: 0.08 });
+const pengWhiteMat = new THREE.MeshStandardMaterial({ color: 0xfbfaf5, roughness: 0.65 });
+const pengOrangeMat = new THREE.MeshStandardMaterial({ color: 0xff8c1a, roughness: 0.42 });
+const pengYellowMat = new THREE.MeshStandardMaterial({ color: 0xffcb45, roughness: 0.55 });
+const bowTieMat = new THREE.MeshStandardMaterial({ color: 0xe61c2e, roughness: 0.45 });
+
+const pengBody = new THREE.Group();
+penguinGroup.add(pengBody);
+
+// Plump tuxedo torso
+const pTorso = new THREE.Mesh(new THREE.SphereGeometry(0.36, 22, 18), pengBlackMat);
+pTorso.scale.set(0.95, 1.28, 0.88);
+pTorso.position.y = 0.52;
+pTorso.castShadow = true;
+pTorso.receiveShadow = true;
+pengBody.add(pTorso);
+
+// Crisp snowy-white belly patch
+const pBelly = new THREE.Mesh(new THREE.SphereGeometry(0.31, 20, 16), pengWhiteMat);
+pBelly.scale.set(0.84, 1.16, 0.68);
+pBelly.position.set(0, 0.50, 0.14);
+pengBody.add(pBelly);
+
+// Little golden-orange Emperor cheek tint
+const pCollar = new THREE.Mesh(new THREE.SphereGeometry(0.24, 16, 12), pengYellowMat);
+pCollar.scale.set(0.92, 0.42, 0.72);
+pCollar.position.set(0, 0.82, 0.12);
+pengBody.add(pCollar);
+
+// Expressive head + eyes + hinged orange beak
+const pengHead = new THREE.Group();
+pengHead.position.set(0, 1.02, 0.02);
+pengBody.add(pengHead);
+
+const pSkull = new THREE.Mesh(new THREE.SphereGeometry(0.25, 20, 16), pengBlackMat);
+pSkull.castShadow = true;
+pengHead.add(pSkull);
+
+// Cute white face cheek patches + expressive eyes
+[-1, 1].forEach(side => {
+  const pEyeW = new THREE.Mesh(new THREE.SphereGeometry(0.068, 14, 12), eyeScleraMat);
+  pEyeW.position.set(side * 0.105, 0.04, 0.195);
+  pengHead.add(pEyeW);
+  const pPupil = new THREE.Mesh(new THREE.SphereGeometry(0.038, 12, 10), eyePupilMat);
+  pPupil.position.set(side * 0.11, 0.04, 0.242);
+  pengHead.add(pPupil);
+  const pGlint = new THREE.Mesh(new THREE.SphereGeometry(0.013, 8, 8), eyeCatchMat);
+  pGlint.position.set(side * 0.12, 0.056, 0.268);
+  pengHead.add(pGlint);
+});
+
+const pUpperBeak = new THREE.Mesh(new THREE.ConeGeometry(0.075, 0.24, 10), pengOrangeMat);
+pUpperBeak.rotation.x = Math.PI / 2 + 0.08;
+pUpperBeak.scale.set(1.1, 1, 0.65);
+pUpperBeak.position.set(0, -0.01, 0.29);
+pengHead.add(pUpperBeak);
+
+const pengLowerBeak = new THREE.Mesh(new THREE.ConeGeometry(0.062, 0.19, 10), pengOrangeMat);
+pengLowerBeak.rotation.x = Math.PI / 2 + 0.25;
+pengLowerBeak.scale.set(1.0, 1, 0.55);
+pengLowerBeak.position.set(0, -0.055, 0.26);
+pengHead.add(pengLowerBeak);
+
+// Tiny red vaudeville bow tie!
+const bowTie = new THREE.Group();
+bowTie.position.set(0, 0.84, 0.30);
+const bowL = new THREE.Mesh(new THREE.ConeGeometry(0.075, 0.14, 6), bowTieMat);
+bowL.rotation.z = -Math.PI / 2; bowL.position.x = -0.065;
+const bowR = new THREE.Mesh(new THREE.ConeGeometry(0.075, 0.14, 6), bowTieMat);
+bowR.rotation.z = Math.PI / 2; bowR.position.x = 0.065;
+const bowKnot = new THREE.Mesh(new THREE.SphereGeometry(0.036, 8, 8), bowTieMat);
+bowTie.add(bowL, bowR, bowKnot);
+pengBody.add(bowTie);
+
+// Articulated expressive flippers
+const pengLeftWing = new THREE.Group();
+pengLeftWing.position.set(-0.33, 0.72, 0);
+const pWingMeshL = new THREE.Mesh(new THREE.SphereGeometry(0.11, 14, 12), pengBlackMat);
+pWingMeshL.scale.set(0.45, 2.35, 0.92);
+pWingMeshL.position.set(-0.04, -0.22, 0.03);
+pWingMeshL.castShadow = true;
+pengLeftWing.add(pWingMeshL);
+pengBody.add(pengLeftWing);
+
+const pengRightWing = new THREE.Group();
+pengRightWing.position.set(0.33, 0.72, 0);
+const pWingMeshR = pWingMeshL.clone();
+pWingMeshR.position.set(0.04, -0.22, 0.03);
+pengRightWing.add(pWingMeshR);
+pengBody.add(pengRightWing);
+
+// Webbed orange feet
+const pengLeftFoot = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.055, 0.28), pengOrangeMat);
+pengLeftFoot.position.set(-0.14, 0.04, 0.08);
+pengLeftFoot.castShadow = true;
+penguinGroup.add(pengLeftFoot);
+
+const pengRightFoot = pengLeftFoot.clone();
+pengRightFoot.position.set(0.14, 0.04, 0.08);
+penguinGroup.add(pengRightFoot);
+
+// ============================================================================
+// RHINO IN A PINK BALLERINA TUTU
+// ============================================================================
+const rhinoGroup = new THREE.Group();
+rhinoGroup.scale.setScalar(0.74);
+scene.add(rhinoGroup);
+
+const rhinoMat = new THREE.MeshStandardMaterial({
+  map: TEX.rhinoColor,
+  bumpMap: TEX.rhinoBump,
+  bumpScale: 0.032,
+  roughness: 0.78,
+  metalness: 0.03
+});
+const rhinoHornMat = new THREE.MeshStandardMaterial({ color: 0xeee6d0, roughness: 0.36 });
+const pinkSatinMat = new THREE.MeshStandardMaterial({ color: 0xff5498, roughness: 0.32, metalness: 0.08 });
+
+const rhinoBody = new THREE.Group();
+rhinoGroup.add(rhinoBody);
+
+// Chunky muscular barrel torso + rounded haunches & chest (smooth organic sculpture!)
+const rBarrel = new THREE.Mesh(new THREE.SphereGeometry(0.68, 26, 20), rhinoMat);
+rBarrel.scale.set(0.90, 0.86, 1.32);
+rBarrel.position.set(0, 0.92, 0);
+rBarrel.castShadow = true;
+rBarrel.receiveShadow = true;
+rhinoBody.add(rBarrel);
+
+const rHaunch = new THREE.Mesh(new THREE.SphereGeometry(0.56, 20, 16), rhinoMat);
+rHaunch.scale.set(0.96, 0.92, 0.86);
+rHaunch.position.set(0, 0.94, -0.45);
+rHaunch.castShadow = true;
+rhinoBody.add(rHaunch);
+
+const rChest = new THREE.Mesh(new THREE.SphereGeometry(0.58, 20, 16), rhinoMat);
+rChest.scale.set(0.95, 0.94, 0.84);
+rChest.position.set(0, 0.98, 0.44);
+rChest.castShadow = true;
+rhinoBody.add(rChest);
+
+// Expressive sculpted rhino head + rounded snout + TWO curved horns + perked ears
+const rhinoHead = new THREE.Group();
+rhinoHead.position.set(0, 1.06, 0.92);
+rhinoBody.add(rhinoHead);
+
+const rSkull = new THREE.Mesh(new THREE.SphereGeometry(0.42, 22, 16), rhinoMat);
+rSkull.scale.set(0.88, 0.85, 1.18);
+rSkull.castShadow = true;
+rhinoHead.add(rSkull);
+
+const rSnout = new THREE.Mesh(new THREE.SphereGeometry(0.32, 18, 14), rhinoMat);
+rSnout.scale.set(0.88, 0.72, 1.12);
+rSnout.position.set(0, -0.06, 0.40);
+rSnout.castShadow = true;
+rhinoHead.add(rSnout);
+
+// Sculpted nostrils
+[-1, 1].forEach(side => {
+  const rn = new THREE.Mesh(new THREE.SphereGeometry(0.042, 8, 8), eyePupilMat);
+  rn.position.set(side * 0.12, -0.02, 0.70);
+  rhinoHead.add(rn);
+});
+
+// Iconic big front horn + smaller rear horn!
+const bigHorn = new THREE.Mesh(new THREE.ConeGeometry(0.11, 0.56, 14), rhinoHornMat);
+bigHorn.position.set(0, 0.25, 0.56);
+bigHorn.rotation.x = 0.28;
+bigHorn.castShadow = true;
+rhinoHead.add(bigHorn);
+
+const smallHorn = new THREE.Mesh(new THREE.ConeGeometry(0.072, 0.28, 12), rhinoHornMat);
+smallHorn.position.set(0, 0.24, 0.28);
+smallHorn.rotation.x = 0.16;
+rhinoHead.add(smallHorn);
+
+// Wide comic eyes + perky ears + tiny pink ear bow
+[-1, 1].forEach(side => {
+  const rEyeW = new THREE.Mesh(new THREE.SphereGeometry(0.095, 14, 12), eyeScleraMat);
+  rEyeW.position.set(side * 0.29, 0.14, 0.18);
+  rhinoHead.add(rEyeW);
+  const rPup = new THREE.Mesh(new THREE.SphereGeometry(0.052, 12, 10), eyePupilMat);
+  rPup.position.set(side * 0.34, 0.14, 0.22);
+  rhinoHead.add(rPup);
+  const rGlint = new THREE.Mesh(new THREE.SphereGeometry(0.016, 8, 8), eyeCatchMat);
+  rGlint.position.set(side * 0.36, 0.16, 0.25);
+  rhinoHead.add(rGlint);
+  const rEar = new THREE.Mesh(new THREE.ConeGeometry(0.10, 0.26, 8), rhinoMat);
+  rEar.position.set(side * 0.28, 0.36, -0.14);
+  rEar.rotation.set(-0.2, 0, side * -0.45);
+  rhinoHead.add(rEar);
+});
+
+// Tiny pink ballerina ribbon bow beside right ear!
+const earBow = new THREE.Group();
+earBow.position.set(0.32, 0.38, -0.02);
+const ebL = new THREE.Mesh(new THREE.ConeGeometry(0.07, 0.13, 6), pinkSatinMat);
+ebL.rotation.z = -1.3; ebL.position.x = -0.06;
+const ebR = new THREE.Mesh(new THREE.ConeGeometry(0.07, 0.13, 6), pinkSatinMat);
+ebR.rotation.z = 1.3; ebR.position.x = 0.06;
+earBow.add(ebL, ebR);
+rhinoHead.add(earBow);
+
+// Stubby tufted tail
+const rTail = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.025, 0.42, 8), rhinoMat);
+rTail.position.set(0, 0.96, -0.94);
+rTail.rotation.x = -0.6;
+rhinoBody.add(rTail);
+
+// Four chunky legs wearing adorable PINK BALLET SLIPPERS!
+const rhinoLegs = [];
+[[-0.36, 0.56, 0.52], [0.36, 0.56, 0.52], [-0.38, 0.56, -0.54], [0.38, 0.56, -0.54]].forEach(([lx, ly, lz]) => {
+  const legG = new THREE.Group();
+  legG.position.set(lx, ly, lz);
+  const legCyl = new THREE.Mesh(new THREE.CylinderGeometry(0.17, 0.15, 0.56, 12), rhinoMat);
+  legCyl.position.y = -0.24;
+  legCyl.castShadow = true;
+  legG.add(legCyl);
+  // Pink satin pointe ballet slipper!
+  const slipper = new THREE.Mesh(new THREE.SphereGeometry(0.175, 14, 10), pinkSatinMat);
+  slipper.scale.set(1.0, 0.65, 1.32);
+  slipper.position.set(0, -0.50, 0.05);
+  slipper.castShadow = true;
+  legG.add(slipper);
+  // Pink ankle ribbon band
+  const ribbon = new THREE.Mesh(new THREE.TorusGeometry(0.16, 0.028, 8, 16), pinkSatinMat);
+  ribbon.rotation.x = Math.PI / 2;
+  ribbon.position.y = -0.37;
+  legG.add(ribbon);
+  rhinoBody.add(legG);
+  rhinoLegs.push(legG);
+});
+
+// LUSH SMOOTH 4-LAYER RUFFLED PINK BALLERINA TUTU encircling waist!
+const tutuGroup = new THREE.Group();
+tutuGroup.position.set(0, 0.92, -0.10);
+rhinoBody.add(tutuGroup);
+
+// Satin pink waistband
+const waistband = new THREE.Mesh(new THREE.TorusGeometry(0.61, 0.095, 14, 36), pinkSatinMat);
+waistband.scale.set(0.98, 0.95, 1.15);
+tutuGroup.add(waistband);
+
+// 4 silky smooth scalloped pink tulle ballerina skirt layers
+function createRuffledTutuLayer(innerR, outerR, waves, amp, colorHex, opacity, zOff) {
+  const segR = 96, segRad = 8;
+  const geo = new THREE.RingGeometry(innerR, outerR, segR, segRad);
+  const pos = geo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), y = pos.getY(i);
+    const r = Math.hypot(x, y);
+    const ang = Math.atan2(y, x);
+    const frac = THREE.MathUtils.clamp((r - innerR) / (outerR - innerR), 0, 1);
+    const ruffle = Math.sin(ang * waves + zOff * 9.0) * amp * Math.pow(frac, 1.6);
+    const flare = -frac * 0.24;
+    pos.setXYZ(i, x, y, ruffle + flare);
+  }
+  geo.computeVertexNormals();
+  const mat = new THREE.MeshStandardMaterial({
+    color: colorHex,
+    roughness: 0.48,
+    metalness: 0.04,
+    side: THREE.DoubleSide,
+    transparent: opacity < 1,
+    opacity
+  });
+  const m = new THREE.Mesh(geo, mat);
+  m.position.z = zOff;
+  m.castShadow = true;
+  m.receiveShadow = true;
+  return m;
+}
+tutuGroup.add(createRuffledTutuLayer(0.55, 1.06, 12, 0.09, 0xff4f94, 0.95, 0.05));
+tutuGroup.add(createRuffledTutuLayer(0.57, 1.12, 14, 0.10, 0xff7db4, 0.90, -0.02));
+tutuGroup.add(createRuffledTutuLayer(0.56, 1.06, 13, 0.09, 0xffa4cc, 0.88, -0.09));
+tutuGroup.add(createRuffledTutuLayer(0.58, 0.98, 11, 0.08, 0xffc8e2, 0.92, -0.15));
+
+// Big glossy pink bow at top of tutu waist
+const tutuBow = new THREE.Group();
+tutuBow.position.set(0, 0.68, -0.02);
+const tbL = new THREE.Mesh(new THREE.SphereGeometry(0.18, 12, 10), pinkSatinMat);
+tbL.scale.set(1.4, 0.85, 0.6); tbL.position.x = -0.18; tbL.rotation.z = 0.25;
+const tbR = tbL.clone(); tbR.position.x = 0.18; tbR.rotation.z = -0.25;
+const tbC = new THREE.Mesh(new THREE.SphereGeometry(0.09, 10, 8), pinkSatinMat);
+tutuBow.add(tbL, tbR, tbC);
+tutuGroup.add(tutuBow);
+
+// ============================================================================
+// THE UNMISTAKABLE SURPRISE (NEVER PART OF THE SHOW):
+// TINY POLISHED CHROME UFO WITH A WAVING LITTLE NEON-GREEN ALIEN INSIDE!
+// ============================================================================
+const ufoGroup = new THREE.Group();
+scene.add(ufoGroup);
+
+const chromeMat = new THREE.MeshStandardMaterial({
+  color: 0xeaf2f8,
+  metalness: 0.94,
+  roughness: 0.11
+});
+const chromeDarkMat = new THREE.MeshStandardMaterial({
+  color: 0x627385,
+  metalness: 0.88,
+  roughness: 0.25
+});
+const glassDomeMat = new THREE.MeshPhysicalMaterial({
+  color: 0xd9f7ff,
+  roughness: 0.05,
+  metalness: 0.05,
+  clearcoat: 1.0,
+  clearcoatRoughness: 0.04,
+  transparent: true,
+  opacity: 0.42
+});
+const alienGreenMat = new THREE.MeshStandardMaterial({
+  color: 0x3ef03a,
+  roughness: 0.35,
+  emissive: 0x166b14,
+  emissiveIntensity: 0.28
+});
+
+const ufoBody = new THREE.Group();
+ufoGroup.add(ufoBody);
+
+// Classic chrome flying saucer hull (upper + lower flared convex discs)
+const saucerUpper = new THREE.Mesh(new THREE.CylinderGeometry(0.19, 0.36, 0.095, 32), chromeMat);
+saucerUpper.position.y = 0.042;
+saucerUpper.castShadow = true;
+ufoBody.add(saucerUpper);
+
+const saucerRim = new THREE.Mesh(new THREE.TorusGeometry(0.355, 0.036, 12, 36), chromeDarkMat);
+saucerRim.rotation.x = Math.PI / 2;
+ufoBody.add(saucerRim);
+
+const saucerLower = new THREE.Mesh(new THREE.CylinderGeometry(0.35, 0.14, 0.085, 32), chromeMat);
+saucerLower.position.y = -0.045;
+saucerLower.castShadow = true;
+ufoBody.add(saucerLower);
+
+// Glowing cyan reactor core underneath
+const ufoCoreMat = new THREE.MeshBasicMaterial({ color: 0x56fff5 });
+const ufoCore = new THREE.Mesh(new THREE.SphereGeometry(0.095, 16, 12), ufoCoreMat);
+ufoCore.scale.set(1, 0.45, 1);
+ufoCore.position.y = -0.088;
+ufoBody.add(ufoCore);
+
+// 10 chasing colorful rim dome lights around saucer equator
+const ufoLights = [];
+const rimColors = [0x00ffff, 0x5eff3b, 0xff40c8, 0xffdf3b];
+for (let i = 0; i < 10; i++) {
+  const a = (i / 10) * Math.PI * 2;
+  const lm = new THREE.MeshBasicMaterial({ color: rimColors[i % 4] });
+  const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.032, 10, 8), lm);
+  bulb.position.set(Math.cos(a) * 0.365, 0.006, Math.sin(a) * 0.365);
+  ufoBody.add(bulb);
+  ufoLights.push({ mesh: bulb, mat: lm, idx: i });
+}
+
+// Tiny adorable neon-green Martian alien sitting inside the glass dome!
+const alienGroup = new THREE.Group();
+alienGroup.position.set(0, 0.08, 0);
+ufoBody.add(alienGroup);
+
+const alienTorso = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.068, 0.09, 12), alienGreenMat);
+alienTorso.position.y = 0.04;
+alienGroup.add(alienTorso);
+
+const alienHead = new THREE.Mesh(new THREE.SphereGeometry(0.095, 18, 14), alienGreenMat);
+alienHead.scale.set(1.06, 1.15, 0.96);
+alienHead.position.y = 0.145;
+alienGroup.add(alienHead);
+
+// Two classic huge shiny jet-black almond eyes + white highlights
+[-1, 1].forEach(side => {
+  const aEye = new THREE.Mesh(new THREE.SphereGeometry(0.038, 12, 10), eyePupilMat);
+  aEye.scale.set(0.75, 1.25, 0.55);
+  aEye.position.set(side * 0.044, 0.155, 0.082);
+  aEye.rotation.z = side * -0.3;
+  alienGroup.add(aEye);
+  const aGlint = new THREE.Mesh(new THREE.SphereGeometry(0.010, 8, 8), eyeCatchMat);
+  aGlint.position.set(side * 0.048, 0.172, 0.104);
+  alienGroup.add(aGlint);
+
+  // Classic bobbing alien antennae with glowing balls!
+  const ant = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.01, 0.085, 6), alienGreenMat);
+  ant.position.set(side * 0.055, 0.26, 0);
+  ant.rotation.z = side * -0.35;
+  alienGroup.add(ant);
+  const antBall = new THREE.Mesh(new THREE.SphereGeometry(0.022, 10, 8), alienGreenMat);
+  antBall.position.set(side * 0.072, 0.30, 0);
+  alienGroup.add(antBall);
+});
+
+// Tiny polite waving alien arm!
+const alienWaveArm = new THREE.Group();
+alienWaveArm.position.set(0.068, 0.075, 0.02);
+const aArmStick = new THREE.Mesh(new THREE.CapsuleGeometry(0.016, 0.085, 6, 8), alienGreenMat);
+aArmStick.position.set(0.045, 0.045, 0.01);
+aArmStick.rotation.z = -0.65;
+const aHand = new THREE.Mesh(new THREE.SphereGeometry(0.026, 8, 8), alienGreenMat);
+aHand.position.set(0.088, 0.09, 0.02);
+alienWaveArm.add(aArmStick, aHand);
+alienGroup.add(alienWaveArm);
+
+// Crystal-clear reflective glass bubble dome enclosing the alien
+const glassDome = new THREE.Mesh(
+  new THREE.SphereGeometry(0.225, 24, 16, 0, Math.PI * 2, 0, Math.PI * 0.54),
+  glassDomeMat
+);
+glassDome.position.y = 0.075;
+ufoBody.add(glassDome);
+
+// Soft translucent glowing turquoise mini tractor-beam cone tickling his nose!
+const ufoBeamMat = new THREE.MeshBasicMaterial({
+  color: 0x56fff5,
+  transparent: true,
+  opacity: 0.26,
+  side: THREE.DoubleSide,
+  depthWrite: false
+});
+const ufoBeam = new THREE.Mesh(new THREE.ConeGeometry(0.24, 0.65, 20, 1, true), ufoBeamMat);
+ufoBeam.position.y = -0.41;
+ufoBody.add(ufoBeam);
+
+const ufoGlow = new THREE.PointLight(0x4effe8, 0.0, 4.5);
+ufoGlow.position.set(0, -0.15, 0);
+ufoGroup.add(ufoGlow);
+ufoGroup.visible = false;
+
+// ============================================================================
+// DETERMINISTIC BALLISTIC DEBRIS, CREAM SPLATTER, DUST & SHOCKWAVE SYSTEMS
+// ============================================================================
+const _m4 = new THREE.Matrix4();
+const _v3 = new THREE.Vector3();
+const _q = new THREE.Quaternion();
+const _e = new THREE.Euler();
+const _s3 = new THREE.Vector3();
+const _camTarget = new THREE.Vector3();
+const _camPos = new THREE.Vector3();
+
+function evalBallistic(p, age, gravity = 16.5, bounce = 0.34, groundY = 0.05) {
+  if (age <= 0) return null;
+  const g = gravity;
+  const y0 = Math.max(p.y0, groundY + 0.01);
+  const disc = p.vy * p.vy + 2 * g * (y0 - groundY);
+  const t1 = (p.vy + Math.sqrt(Math.max(0, disc))) / g;
+  let x, y, z, rx, ry, rz;
+  if (age < t1) {
+    x = p.x0 + p.vx * age;
+    y = y0 + p.vy * age - 0.5 * g * age * age;
+    z = p.z0 + p.vz * age;
+    rx = p.rx0 + p.avx * age;
+    ry = p.ry0 + p.avy * age;
+    rz = p.rz0 + p.avz * age;
+  } else {
+    const dt1 = age - t1;
+    const x1 = p.x0 + p.vx * t1;
+    const z1 = p.z0 + p.vz * t1;
+    const vImpact = g * t1 - p.vy;
+    const v1 = vImpact * bounce;
+    const t2 = (2 * v1) / g;
+    if (dt1 < t2 && bounce > 0.05) {
+      x = x1 + p.vx * 0.45 * dt1;
+      y = groundY + v1 * dt1 - 0.5 * g * dt1 * dt1;
+      z = z1 + p.vz * 0.45 * dt1;
+      rx = p.rx0 + p.avx * (t1 + dt1 * 0.5);
+      ry = p.ry0 + p.avy * (t1 + dt1 * 0.5);
+      rz = p.rz0 + p.avz * (t1 + dt1 * 0.5);
+    } else {
+      const slide = Math.min(age - t1 - t2, 0.35);
+      x = x1 + p.vx * 0.45 * t2 + p.vx * 0.14 * slide;
+      y = groundY;
+      z = z1 + p.vz * 0.45 * t2 + p.vz * 0.14 * slide;
+      rx = p.rx0 + p.avx * (t1 + t2 * 0.5);
+      ry = p.ry0 + p.avy * (t1 + t2 * 0.5);
+      rz = p.rz0 + p.avz * (t1 + t2 * 0.5);
+    }
+  }
+  return { x, y, z, rx, ry, rz, grounded: age >= t1 };
+}
+
+// 1. Cream Splatter & Cake Crumbs Pool (90 pieces: 60 on cake splat, 30 on laugh blast-off)
+const CREAM_COUNT = 90;
+const creamPartGeo = new THREE.IcosahedronGeometry(0.10, 1);
+const creamPartMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.32, metalness: 0.02 });
+const creamInst = new THREE.InstancedMesh(creamPartGeo, creamPartMat, CREAM_COUNT);
+creamInst.receiveShadow = true;
+scene.add(creamInst);
+
+const creamData = [];
+const cRnd = mulberry32(1111);
+for (let i = 0; i < CREAM_COUNT; i++) {
+  const isLaugh = i >= 60;
+  const ang = cRnd() * Math.PI * 2;
+  const spd = isLaugh ? (3.5 + cRnd() * 6.5) : (1.8 + cRnd() * 5.2);
+  const typeR = cRnd();
+  let col = 0xfffcf2; // whipped cream
+  let scale = 0.55 + cRnd() * 1.15;
+  if (typeR > 0.84) { col = 0xd91023; scale = 0.72; } // glossy red cherry
+  else if (typeR > 0.68) { col = 0xf0be66; scale = 0.65 + cRnd() * 0.5; } // sponge crumb
+  creamInst.setColorAt(i, new THREE.Color(col));
+  creamData.push({
+    isLaugh,
+    x0: (cRnd() - 0.5) * 0.65,
+    y0: 2.45 + (cRnd() - 0.5) * 0.45,
+    z0: 0.86 + (cRnd() - 0.5) * 0.25,
+    vx: Math.cos(ang) * spd * (isLaugh ? 1.2 : 0.9),
+    vy: isLaugh ? (3.5 + cRnd() * 6.0) : (1.4 + cRnd() * 4.5),
+    vz: Math.sin(ang) * spd * 0.7 + (isLaugh ? 2.8 : 1.6),
+    rx0: cRnd()*6, ry0: cRnd()*6, rz0: cRnd()*6,
+    avx: (cRnd()-0.5)*14, avy: (cRnd()-0.5)*14, avz: (cRnd()-0.5)*14,
+    scale,
+    isCream: typeR <= 0.68
+  });
+}
+creamInst.instanceColor.needsUpdate = true;
+
+// 2. Heavy House Debris Pool (100 pieces: shingles, yellow planks, pot shards, flowers)
+const DEBRIS_COUNT = 100;
+const debrisGeo = new THREE.BoxGeometry(0.42, 0.08, 0.24);
+const debrisMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.82 });
+const debrisInst = new THREE.InstancedMesh(debrisGeo, debrisMat, DEBRIS_COUNT);
+debrisInst.receiveShadow = true;
+scene.add(debrisInst);
+
+const debrisData = [];
+const dRnd = mulberry32(2222);
+const debrisPalette = [0xf2c94c, 0x7b4c30, 0xfaf6ec, 0xc9643a, 0x2a6b48, 0xff5a8a];
+for (let i = 0; i < DEBRIS_COUNT; i++) {
+  const isLaughStorm = i >= 55;
+  const sideX = (dRnd() - 0.5) * 10.2;
+  const zEdge = isLaughStorm ? (-2.2 + dRnd() * 4.8) : (-2.8 + dRnd() * 5.8);
+  const colHex = debrisPalette[Math.floor(dRnd() * debrisPalette.length)];
+  debrisInst.setColorAt(i, new THREE.Color(colHex));
+  const sx = 0.6 + dRnd() * 1.4;
+  const sy = 0.5 + dRnd() * 1.1;
+  const sz = 0.6 + dRnd() * 1.4;
+  debrisData.push({
+    isLaughStorm,
+    x0: sideX,
+    y0: isLaughStorm ? (0.35 + dRnd() * 1.6) : (0.28 + dRnd() * 0.5),
+    z0: zEdge,
+    vx: isLaughStorm ? (sideX * 1.1 + (dRnd()-0.5)*7.0) : (Math.sign(sideX || 1) * (1.5 + dRnd()*3.8)),
+    vy: isLaughStorm ? (9.5 + dRnd() * 13.5) : (2.6 + dRnd() * 5.8),
+    vz: isLaughStorm ? (-3.5 - dRnd() * 7.5) : ((dRnd() - 0.35) * 4.5),
+    rx0: dRnd()*6, ry0: dRnd()*6, rz0: dRnd()*6,
+    avx: (dRnd()-0.5)*15, avy: (dRnd()-0.5)*15, avz: (dRnd()-0.5)*15,
+    sx, sy, sz
+  });
+}
+debrisInst.instanceColor.needsUpdate = true;
+
+// 3. Billowing Sunlit Dust Cloud Pool (54 soft low-ground outer-ring puffs — never obscures hero face!)
+const DUST_COUNT = 54;
+const dustGeo = new THREE.IcosahedronGeometry(0.36, 1);
+const dustMat = new THREE.MeshStandardMaterial({
+  color: 0xf0e1c4,
+  roughness: 1.0,
+  metalness: 0.0,
+  transparent: true,
+  opacity: 0.44
+});
+const dustInst = new THREE.InstancedMesh(dustGeo, dustMat, DUST_COUNT);
+scene.add(dustInst);
+
+const dustData = [];
+const duRnd = mulberry32(3333);
+for (let i = 0; i < DUST_COUNT; i++) {
+  let group = 'house';
+  let x0, y0, z0, vx, vy, vz, maxS;
+  if (i < 12) {
+    group = 'rhino';
+    const a = (i / 12) * Math.PI * 2 + duRnd() * 0.3;
+    // Keep dust low at chair-leg ground level around sides!
+    x0 = Math.cos(a) * 1.25; y0 = 0.16; z0 = Math.sin(a) * 0.85;
+    vx = Math.cos(a) * (1.8 + duRnd() * 1.4);
+    vy = 0.25 + duRnd() * 0.45;
+    vz = Math.sin(a) * (1.2 + duRnd() * 1.1);
+    maxS = 0.55 + duRnd() * 0.45;
+  } else if (i < 38) {
+    group = 'house';
+    const side = (i % 2 === 0 ? 1 : -1);
+    x0 = side * (2.2 + duRnd() * 3.0);
+    y0 = 0.22;
+    z0 = -2.2 + duRnd() * 4.4;
+    vx = side * (2.0 + duRnd() * 2.5);
+    vy = 0.55 + duRnd() * 1.0;
+    vz = (duRnd() - 0.5) * 2.4;
+    maxS = 0.85 + duRnd() * 0.85;
+  } else {
+    group = 'laugh';
+    // Strictly outside armchair footprint (r >= 2.6) so dust never intersects the red chair!
+    const a = ((i - 38) / 16) * Math.PI * 2;
+    const rad = 2.6 + duRnd() * 1.1;
+    x0 = Math.cos(a) * rad; y0 = 0.28; z0 = Math.min(-0.6, Math.sin(a) * rad - 0.8);
+    vx = Math.cos(a) * (3.8 + duRnd() * 3.5);
+    vy = 0.8 + duRnd() * 1.6;
+    vz = -1.8 + Math.sin(a) * 2.2;
+    maxS = 0.78 + duRnd() * 0.68;
+  }
+  dustData.push({ group, x0, y0, z0, vx, vy, vz, maxS, rot: duRnd()*6.28 });
+}
+
+// 4. Concentric Seismic Laugh Shockwave Rings (crisp kinetic air-blast arcs!)
+const shockRings = [];
+const shockTriggers = [14.18, 14.52, 14.88, 15.22];
+for (let i = 0; i < shockTriggers.length; i++) {
+  const rm = new THREE.Mesh(
+    new THREE.TorusGeometry(1.0, 0.042, 8, 40),
+    new THREE.MeshBasicMaterial({ color: 0xfffaf0, transparent: true, opacity: 0, depthWrite: false })
+  );
+  rm.position.set(0, 2.35, -0.45);
+  scene.add(rm);
+  shockRings.push(rm);
+}
+
+// ============================================================================
+// EASING & TIMELINE HELPERS
+// ============================================================================
+const LOOP_DURATION = 18.0;
+const clamp01 = (x) => Math.max(0, Math.min(1, x));
+const invLerp = (a, b, v) => clamp01((v - a) / (b - a));
+const smooth = (a, b, v) => { const x = invLerp(a, b, v); return x * x * (3 - 2 * x); };
+const easeOutCubic = (x) => 1 - Math.pow(1 - clamp01(x), 3);
+const easeInCubic = (x) => Math.pow(clamp01(x), 3);
+const easeOutBack = (x) => {
+  const c1 = 1.70158, c3 = c1 + 1, t = clamp01(x);
+  return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+};
+const dampedSine = (dt, freq, decay) => dt <= 0 ? 0 : Math.sin(dt * freq) * Math.exp(-dt * decay);
+
+function setInstHidden(inst, idx) {
+  _m4.makeScale(0, 0, 0);
+  inst.setMatrixAt(idx, _m4);
+}
+
+// ============================================================================
+// MASTER 18-SECOND CHOREOGRAPHY FUNCTION
+// ============================================================================
+function applySceneAt(rawT) {
+  const t = ((rawT % LOOP_DURATION) + LOOP_DURATION) % LOOP_DURATION;
+
+  // --- Clouds gentle sunlit drift ---
+  cloudGroup.children.forEach((cg) => {
+    cg.position.x = cg.userData.baseX + Math.sin(t * 0.18 + cg.userData.speed * 5) * 1.6;
+  });
+
+  // --- Swaying grass tufts (wind surges strongly during house fall & belly laugh!) ---
+  const laughGust = (t >= 14.05 && t <= 16.0) ? Math.sin(invLerp(14.05, 16.0, t) * Math.PI) : 0;
+  const houseGust = (t >= 9.85 && t <= 11.2) ? Math.exp(-(t - 9.85) * 2.4) : 0;
+  for (let i = 0; i < grassCount; i++) {
+    const g = grassData[i];
+    const breeze = Math.sin(t * 2.2 + g.phase) * 0.10;
+    const radAng = Math.atan2(g.z, g.x);
+    const blastLean = (laughGust * 0.85 + houseGust * 0.55);
+    dummy.position.set(g.x, 0, g.z);
+    dummy.rotation.set(
+      g.lean + breeze + Math.sin(radAng) * blastLean,
+      g.rotY,
+      -Math.cos(radAng) * blastLean
+    );
+    dummy.scale.set(1, g.sy, 1);
+    dummy.updateMatrix();
+    grassInst.setMatrixAt(i, dummy.matrix);
+  }
+  grassInst.instanceMatrix.needsUpdate = true;
+
+  // --- Fluttering open-window white curtains ---
+  const cWave = Math.sin(t * 3.1) * 0.11 + Math.sin(t * 5.3) * 0.05;
+  leftCurtain.rotation.z = 0.08 + cWave;
+  leftCurtain.rotation.x = Math.sin(t * 2.5) * 0.08;
+  rightCurtain.rotation.z = -0.08 - cWave * 0.9;
+  rightCurtain.rotation.x = Math.cos(t * 2.7) * 0.08;
+
+  // ==========================================================================
+  // 1. ACT 1: FLYING CREAM CAKE & SPLAT! (t = 0.0 -> 1.0 -> 14.2)
+  // ==========================================================================
+  if (t < 1.02) {
+    cakeGroup.visible = true;
+    const p = invLerp(0.15, 1.0, t);
+    // Flies cleanly right inside the tall portrait frame straight into his face!
+    const arcY = Math.sin(p * Math.PI) * 0.45;
+    cakeGroup.position.set(
+      THREE.MathUtils.lerp(-0.92, 0.0, p),
+      THREE.MathUtils.lerp(1.52, 2.54, p) + arcY,
+      THREE.MathUtils.lerp(3.25, 0.88, p)
+    );
+    cakeGroup.rotation.set(0.55 + p * 0.95, p * 4.2, -0.35 + p * 0.55);
+    const squash = t > 0.94 ? (1.0 - invLerp(0.94, 1.02, t) * 0.45) : 1.0;
+    cakeGroup.scale.set(1 + (1 - squash) * 0.5, squash, 1 + (1 - squash) * 0.5);
+    looseTin.visible = false;
+  } else {
+    cakeGroup.visible = false;
+    // Empty aluminum tin clatters away to the grass on the far left!
+    const tinAge = t - 1.0;
+    if (tinAge < 13.2) {
+      looseTin.visible = true;
+      const tb = evalBallistic(
+        { x0: -0.2, y0: 2.5, z0: 0.95, vx: -2.15, vy: 1.8, vz: 1.55, rx0: 0.4, ry0: 0, rz0: 0.2, avx: 9, avy: 7, avz: -8 },
+        tinAge, 16.5, 0.36, 0.05
+      );
+      looseTin.position.set(tb.x, tb.y, tb.z);
+      looseTin.rotation.set(tb.grounded ? Math.PI * 0.02 : tb.rx, tb.ry, tb.grounded ? 0 : tb.rz);
+    } else if (t < 15.95) {
+      looseTin.visible = true;
+      const la = t - 14.22;
+      looseTin.position.set(-2.0 - la * 4.5, 0.06 + la * 10.5, 2.1 - la * 4.0);
+      looseTin.rotation.set(la * 12, la * 9, la * 10);
+    } else {
+      looseTin.visible = false;
+    }
+  }
+
+  // Sculpted cream mask on walrus face (sticks from t=1.0 until blasted off at t=14.22!)
+  if (t >= 0.98 && t < 15.6) {
+    splatMaskGroup.visible = true;
+    const splatPop = easeOutBack(invLerp(0.98, 1.14, t));
+    const blastAge = t > 14.22 ? (t - 14.22) : 0;
+    splatBlobs.forEach((b) => {
+      const u = b.userData;
+      if (blastAge <= 0) {
+        b.position.set(u.bx, u.by, u.bz);
+        b.scale.set(u.sx * splatPop, u.sy * splatPop, u.sz * splatPop);
+      } else {
+        b.position.set(
+          u.bx + u.vx * blastAge,
+          u.by + u.vy * blastAge - 4.8 * blastAge * blastAge,
+          u.bz + u.vz * blastAge
+        );
+        const fade = clamp01(1 - blastAge * 0.9);
+        b.scale.set(u.sx * fade, u.sy * fade, u.sz * fade);
+      }
+    });
+    // Slowly oozing cream drips!
+    const dripElapsed = Math.max(0, t - 1.15);
+    creamDrips.forEach((d) => {
+      const u = d.userData;
+      if (blastAge <= 0) {
+        const stretch = 1.0 + Math.min(dripElapsed * u.speed * 7.5, 1.85);
+        d.position.set(u.bx, u.by - Math.min(dripElapsed * u.speed * 0.95, 0.22), u.bz);
+        d.scale.set(1, stretch * splatPop, 1);
+      } else {
+        d.scale.set(0, 0, 0);
+      }
+    });
+    // Brow cherry stays comically perched until laugh blasts it off!
+    if (blastAge <= 0) {
+      faceCherry.position.set(-0.22, 0.49 - Math.min(dripElapsed * 0.005, 0.05), 0.58);
+      faceCherry.scale.setScalar(splatPop);
+      faceCherry.rotation.set(0, 0, Math.sin(t * 2.5) * 0.05);
+    } else {
+      faceCherry.position.set(-0.22 - blastAge * 2.5, 0.49 + blastAge * 5.0 - 5 * blastAge * blastAge, 0.58 + blastAge * 4.5);
+      faceCherry.rotation.set(blastAge * 10, blastAge * 8, 0);
+    }
+  } else {
+    splatMaskGroup.visible = false;
+  }
+
+  // ==========================================================================
+  // 2. WALRUS & RED ARMCHAIR ACTING, WEIGHT, WHISKERS & SEISMIC BELLY LAUGH
+  // ==========================================================================
+  // Chair & belly recoil from cake (t=1.0), rhino crash (t=6.9), house thud (t=9.92), laugh (t=14.1..15.8)
+  const cakeHit = t >= 1.0 ? dampedSine(t - 1.0, 22, 7.5) : 0;
+  const rhinoOnLap = smooth(6.85, 7.05, t) * (1 - smooth(14.12, 14.32, t));
+  const rhinoThud = t >= 6.9 ? dampedSine(t - 6.9, 17, 4.2) : 0;
+  const houseThud = t >= 9.92 ? dampedSine(t - 9.92, 18, 4.8) : 0;
+
+  // Belly wobble buildup (t=13.35 -> 14.1) & CATACLYSMIC SEISMIC LAUGH (t=14.1 -> 15.75)
+  const preWobble = smooth(13.35, 14.08, t) * (1 - smooth(14.08, 14.22, t));
+  const laughIntensity = smooth(14.05, 14.25, t) * (1 - smooth(15.65, 15.82, t));
+  const stopJiggle = t >= 15.8 ? dampedSine(t - 15.8, 19, 6.5) : 0;
+
+  const laughHeave = laughIntensity * Math.sin((t - 14.1) * 18.5);
+  const laughBounce = laughIntensity * Math.abs(Math.sin((t - 14.1) * 9.25));
+
+  // Red armchair squishes deeply under rhino weight & bounces wildly during laugh!
+  const chairSquish = rhinoOnLap * 0.16 + Math.max(0, -rhinoThud * 0.18) + laughBounce * 0.12;
+  chairBody.position.y = -chairSquish * 0.55 + Math.abs(houseThud) * 0.04;
+  chairBody.scale.set(1 + chairSquish * 0.35, 1 - chairSquish * 0.48, 1 + chairSquish * 0.25);
+  chairCushion.scale.set(1.04 + rhinoOnLap * 0.14, 0.28 * (1 - rhinoOnLap * 0.42), 0.92 + rhinoOnLap * 0.10);
+  chairGroup.rotation.z = laughHeave * 0.055 + rhinoThud * 0.04;
+
+  // Walrus body & MASSIVE WOBBLING BELLY!
+  walrusBody.position.y = -chairSquish * 0.65 + laughBounce * 0.18;
+  walrusBody.rotation.x = -0.02 + cakeHit * -0.06 - laughIntensity * 0.24 - laughHeave * 0.08;
+  walrusBody.rotation.z = laughHeave * 0.075 + rhinoThud * 0.03;
+
+  const breath = Math.sin(t * 1.9) * 0.015;
+  const wobbleX = preWobble * Math.sin(t * 28) * 0.095 + laughIntensity * Math.sin(t * 24) * 0.24 + stopJiggle * 0.07;
+  const wobbleY = preWobble * Math.cos(t * 28) * 0.075 + laughIntensity * Math.cos(t * 24) * 0.20 + rhinoThud * 0.16 - stopJiggle * 0.05;
+  bellyGroup.scale.set(
+    1.0 + breath + wobbleX + rhinoOnLap * 0.10,
+    1.0 - breath * 0.7 + wobbleY - rhinoOnLap * 0.12,
+    1.0 + breath + (wobbleX - wobbleY) * 0.65 + laughIntensity * 0.14
+  );
+  bellyGroup.position.y = 1.24 - rhinoOnLap * 0.08 + laughBounce * 0.12;
+
+  // Front flippers (resting lazily on armrests, slapping enthusiastically during laugh!)
+  leftFlipper.rotation.x = -laughIntensity * (0.45 + Math.sin(t * 22) * 0.42);
+  leftFlipper.rotation.z = laughIntensity * 0.35;
+  rightFlipper.rotation.x = -laughIntensity * (0.45 - Math.sin(t * 22) * 0.42);
+  rightFlipper.rotation.z = -laughIntensity * 0.35;
+
+  // Walrus head motion
+  const headTiltBack = laughIntensity * (-0.36 + Math.sin(t * 21) * 0.15);
+  const ufoLook = smooth(12.2, 12.9, t) * (1 - smooth(13.95, 14.15, t));
+  headGroup.rotation.x = cakeHit * -0.11 + headTiltBack + ufoLook * 0.09;
+  headGroup.rotation.y = laughIntensity * Math.sin(t * 14) * 0.22 + (t > 4.6 && t < 6.7 ? -0.12 * smooth(4.6, 5.2, t) * (1 - smooth(6.4, 6.8, t)) : 0);
+  headGroup.rotation.z = laughIntensity * Math.cos(t * 17) * 0.12;
+
+  // Wide-open laughing jaw & twitching smile buildup (mouth cavity hidden cleanly when shut!)
+  const preTwitch = smooth(13.45, 14.05, t) * (1 - smooth(14.05, 14.2, t));
+  const jawOpen = laughIntensity * (0.96 + Math.sin(t * 22) * 0.24) + preTwitch * 0.08;
+  jawGroup.rotation.x = jawOpen;
+  jawGroup.position.y = -0.28 - jawOpen * 0.20;
+  muzzleGroup.position.y = -0.08 + laughIntensity * 0.09;
+  mouthInnerGroup.visible = jawOpen > 0.06;
+  tongue.position.set(0, -0.08 + Math.sin(t * 26) * 0.03 * laughIntensity, 0.36);
+
+  // WHISKERS TREMBLE WILDLY when the tiny UFO hovers right up to his nose!
+  const trembleAmt = smooth(12.80, 13.30, t) * (1 - smooth(14.15, 14.45, t)) + laughIntensity * 0.85;
+  for (let i = 0; i < whiskers.length; i++) {
+    const w = whiskers[i];
+    const u = w.userData;
+    const shiver = trembleAmt * Math.sin(t * u.freq + u.phase);
+    const shiver2 = trembleAmt * Math.cos(t * (u.freq * 1.31) + u.phase);
+    w.rotation.x = u.baseRotX + shiver * 0.25 + laughIntensity * 0.14;
+    w.rotation.y = u.baseRotY + shiver2 * 0.28;
+  }
+
+  // EXPRESSIVE EYES: Bright white sclera, amber iris, flat heavy upper eyelid for deadpan grumpy stare!
+  function blinkAt(center, dur = 0.22) {
+    const d = Math.abs(t - center);
+    return d < dur * 0.5 ? Math.cos((d / (dur * 0.5)) * Math.PI * 0.5) : 0;
+  }
+  const blink = Math.max(blinkAt(1.88, 0.26), blinkAt(7.95, 0.26), blinkAt(11.15, 0.26), blinkAt(16.95, 0.24));
+  // rotX = -0.02 puts upper lid flat across top third of iris = ICONIC GRUMPY GLARE!
+  // rotX = +0.92 blinks fully shut; rotX = -0.36 opens wide in surprise at tiny UFO!
+  const grumpyLid = -0.04;
+  const upperClose = THREE.MathUtils.lerp(grumpyLid, 0.92, blink);
+  const laughSquint = laughIntensity * 0.85 + preWobble * 0.22;
+  const ufoWide = ufoLook * 0.34;
+
+  [leftEye, rightEye].forEach((eye) => {
+    eye.upperLidPivot.rotation.x = upperClose - ufoWide + laughSquint * 0.36;
+    eye.lowerLidPivot.rotation.x = 0.24 - laughSquint * 0.72;
+    // Furrowed heavy grumpy brows for deadpan, arched high for laugh!
+    eye.brow.rotation.z = Math.PI / 2 + eye.side * (0.16 * (1 - laughIntensity) - 0.24 * laughIntensity - 0.14 * ufoLook);
+    eye.brow.position.y = 0.165 + laughIntensity * 0.055 + ufoLook * 0.04;
+    // Eyeball gaze: straight deadpan at camera, briefly tracks rhino left, crosses inward at UFO on nose!
+    const crossIn = ufoLook * (-eye.side * 0.32);
+    const lookDownNose = ufoLook * 0.22;
+    const lookRhino = (t > 4.6 && t < 6.8) ? (-0.28 * smooth(4.6, 5.1, t) * (1 - smooth(6.5, 6.85, t))) : 0;
+    const lookUpHouse = (t > 9.0 && t < 9.95) ? (-0.24 * smooth(9.0, 9.45, t) * (1 - smooth(9.8, 9.95, t))) : 0;
+    eye.eyeball.rotation.y = crossIn + lookRhino;
+    eye.eyeball.rotation.x = lookDownNose + lookUpHouse;
+  });
+
+  // ==========================================================================
+  // 3. LITTLE TUXEDO PENGUIN (ACTS 1–4 + LAUNCHED SKY-HIGH IN ACT 4!)
+  // ==========================================================================
+  penguinGroup.visible = true;
+  let px = 1.62, py = 0, pz = 0.92, pRotY = -0.52, pRotX = 0, pRotZ = 0;
+  let lwZ = 0.2, rwZ = -0.2, lwX = 0, rwX = 0, pHeadX = 0, pHeadY = 0, pBeakOpen = 0;
+
+  if (t < 1.35) {
+    // Runs in from left just after tossing the cream cake, landing on right side eagerly!
+    const p = smooth(0.45, 1.35, t);
+    px = THREE.MathUtils.lerp(-2.5, 1.55, p);
+    pz = THREE.MathUtils.lerp(2.4, 1.12, p);
+    py = Math.abs(Math.sin(p * Math.PI * 5)) * 0.16;
+    pRotY = p < 0.7 ? 1.1 : THREE.MathUtils.lerp(1.1, -0.55, (p - 0.7) / 0.3);
+    lwZ = 0.8 + Math.sin(t * 22) * 0.4;
+    rwZ = -0.8 - Math.sin(t * 22) * 0.4;
+  } else if (t < 3.1) {
+    // Hops eagerly presenting the cake gag ("Ta-da!"), then deflates seeing walrus unamused!
+    const hope = 1 - smooth(2.15, 2.55, t);
+    px = 1.55; pz = 1.12; pRotY = -0.58;
+    py = hope * Math.abs(Math.sin((t - 1.35) * 9.5)) * 0.22;
+    lwZ = hope * 2.1 + (1 - hope) * 0.15;
+    rwZ = -hope * 2.1 - (1 - hope) * 0.15;
+    pHeadX = (1 - hope) * 0.32;
+    pBeakOpen = hope * 0.35;
+  } else if (t < 4.5) {
+    // Snaps upright with theatrical flourish pointing stage left to cue the Rhino!
+    const cue = smooth(3.2, 3.65, t);
+    px = 1.58; pz = 1.18; pRotY = THREE.MathUtils.lerp(-0.58, -0.95, cue);
+    py = Math.abs(Math.sin(t * 7)) * 0.08 * cue;
+    lwZ = 0.35 + cue * 1.95; // pointing dramatically toward left!
+    rwZ = -0.45 - cue * 0.4;
+    pBeakOpen = cue * 0.45;
+  } else if (t < 8.5) {
+    // Watches rhino pirouette, gasps at crash, leans in hopefully -> slumps in panic!
+    px = 1.65; pz = 1.15; pRotY = -0.78;
+    if (t < 6.85) {
+      py = Math.abs(Math.sin(t * 8)) * 0.07;
+      lwZ = 0.5 + Math.sin(t * 14) * 0.25;
+      rwZ = -0.5 - Math.sin(t * 14) * 0.25;
+    } else if (t < 7.6) {
+      // Shocked jump at rhino crash!
+      const j = Math.sin(invLerp(6.88, 7.35, t) * Math.PI);
+      py = j * 0.48;
+      lwZ = 2.4; rwZ = -2.4;
+      pBeakOpen = 0.6;
+    } else {
+      // Frantic flipper-flapping despair seeing walrus STILL grumpy!
+      py = Math.abs(Math.sin(t * 16)) * 0.1;
+      lwZ = 1.4 + Math.sin(t * 24) * 0.65;
+      rwZ = -1.4 - Math.sin(t * 24) * 0.65;
+      pHeadX = 0.15;
+    }
+  } else if (t < 10.3) {
+    // Sees yellow house facade creaking & tilting -> scrambles/dives aside out of the drop zone!
+    const run = smooth(8.7, 9.65, t);
+    px = THREE.MathUtils.lerp(1.65, 2.38, run);
+    pz = THREE.MathUtils.lerp(1.15, 2.25, run);
+    pRotY = THREE.MathUtils.lerp(-0.78, 0.35, run);
+    const dive = Math.sin(invLerp(9.35, 10.05, t) * Math.PI);
+    py = Math.abs(Math.sin(run * Math.PI * 6)) * 0.15 + dive * 0.35;
+    pRotZ = -dive * 0.65;
+    lwZ = 2.2; rwZ = -2.2;
+    pBeakOpen = 0.55;
+  } else if (t < 12.4) {
+    // Defeated slump right beside the fallen open window! Head down, flippers drooping.
+    const hopBack = smooth(10.3, 10.9, t);
+    px = THREE.MathUtils.lerp(2.38, 1.88, hopBack);
+    pz = THREE.MathUtils.lerp(2.25, 1.65, hopBack);
+    py = 0.32; // perched right atop the fallen yellow facade edge!
+    pRotY = -0.68;
+    const slump = smooth(11.1, 11.6, t);
+    pRotX = slump * 0.25;
+    pHeadX = slump * 0.45;
+    lwZ = slump * 1.1; lwX = slump * -0.9; // flippers to head in defeat!
+    rwZ = -slump * 1.1; rwX = slump * -0.9;
+  } else if (t < 14.18) {
+    // Peeks up in sheer bewilderment at the glowing chrome UFO hovering at the walrus's nose!
+    px = 1.88; py = 0.32; pz = 1.65; pRotY = -0.85;
+    const baffle = smooth(12.4, 12.85, t);
+    pHeadX = THREE.MathUtils.lerp(0.45, -0.35, baffle);
+    lwZ = 0.45 + Math.sin(t * 9) * 0.15;
+    rwZ = -0.45 - Math.sin(t * 9) * 0.15;
+    pBeakOpen = baffle * 0.55;
+    // Trembles slightly as walrus belly starts rumbling
+    px += preWobble * Math.sin(t * 40) * 0.05;
+  } else if (t < 16.05) {
+    // BLASTED SKY-HIGH BY THE SEISMIC BELLY LAUGH! Stays in visible upper sky frame before vanishing!
+    const la = t - 14.18;
+    px = 1.88 - la * 0.65;
+    py = 0.32 + la * 9.8 + la * la * 2.2;
+    pz = 1.65 - la * 3.8;
+    pRotX = la * 10.5;
+    pRotY = -0.85 + la * 8.0;
+    pRotZ = la * -11.5;
+    lwZ = 1.9 + Math.sin(t * 36) * 0.9;
+    rwZ = -1.9 - Math.sin(t * 36) * 0.9;
+    pBeakOpen = 0.7;
+  } else {
+    penguinGroup.visible = false;
+  }
+
+  penguinGroup.position.set(px, py, pz);
+  penguinGroup.rotation.set(pRotX, pRotY, pRotZ);
+  pengLeftWing.rotation.set(lwX, 0, lwZ);
+  pengRightWing.rotation.set(rwX, 0, rwZ);
+  pengHead.rotation.set(pHeadX, pHeadY, 0);
+  pengLowerBeak.rotation.x = Math.PI / 2 + 0.25 + pBeakOpen * 0.55;
+  pengLeftFoot.rotation.x = Math.sin(t * 16) * (py > 0.02 && t < 10.5 ? 0.35 : 0);
+  pengRightFoot.rotation.x = -Math.sin(t * 16) * (py > 0.02 && t < 10.5 ? 0.35 : 0);
+
+  // ==========================================================================
+  // 4. RHINO IN PINK TUTU: PIROUETTE -> TRIP -> CRASH ON LAP -> BLASTED AWAY!
+  // ==========================================================================
+  if (t < 4.15 || t >= 16.05) {
+    rhinoGroup.visible = false;
+  } else {
+    rhinoGroup.visible = true;
+    let rx = -4.2, ry = 0, rz = 2.1, rRotX = 0, rRotY = 0.6, rRotZ = 0;
+    let tutuWobble = 0;
+    if (t < 5.95) {
+      // Glorious comical ballerina pirouette grounded on hind tippy-toes! Faces 3/4 forward at t=5.2s!
+      const p = invLerp(4.15, 5.95, t);
+      rx = THREE.MathUtils.lerp(-4.0, -1.35, easeOutCubic(p));
+      rz = THREE.MathUtils.lerp(2.45, 2.25, p);
+      const hop = Math.abs(Math.sin(p * Math.PI * 3.0)) * 0.22;
+      ry = 0.30 + hop;
+      rRotX = -0.88; // reared gracefully upright in ballerina pirouette!
+      // Calibrated phase so at p = 0.583 (t = 5.2s), rRotY ≈ 0.35 (3/4 front face + horn + tutu!)
+      rRotY = -Math.PI * 2.22 + p * Math.PI * 4.0;
+      rRotZ = Math.sin(p * Math.PI * 6) * 0.10;
+      tutuWobble = Math.sin(t * 18) * 0.14;
+      rhinoLegs[0].rotation.set(-1.35, 0, -0.55);
+      rhinoLegs[1].rotation.set(-1.35, 0, 0.55);
+      rhinoLegs[2].rotation.set(0.88, 0, 0);
+      rhinoLegs[3].rotation.set(0.88 + Math.sin(p * 18) * 0.28, 0, 0);
+    } else if (t < 6.92) {
+      // THE TRIP! Launches comically through the air straight onto the walrus's LOWER LAP!
+      const p = invLerp(5.95, 6.92, t);
+      rx = THREE.MathUtils.lerp(-1.35, 0.08, p);
+      rz = THREE.MathUtils.lerp(2.25, 1.12, p);
+      ry = THREE.MathUtils.lerp(0.45, 0.80, p) + Math.sin(p * Math.PI) * 1.45;
+      rRotX = THREE.MathUtils.lerp(-0.88, 0.12, p) + Math.sin(p * Math.PI) * 0.9;
+      rRotY = THREE.MathUtils.lerp(Math.PI * 1.78, Math.PI * 2.0 + 1.28, p);
+      rRotZ = THREE.MathUtils.lerp(0, -0.18, p) + Math.sin(p * Math.PI * 2) * 0.35;
+      tutuWobble = Math.sin(t * 28) * 0.32;
+      rhinoLegs.forEach((leg, idx) => {
+        leg.rotation.set(Math.sin(t * 32 + idx * 1.7) * 0.85, 0, (idx % 2 ? 0.35 : -0.35));
+      });
+    } else if (t < 14.15) {
+      // SPRAWLED LOW ON WALRUS'S LAP — leaves walrus's entire grumpy face 100% VISIBLE ABOVE!
+      const settle = t >= 6.92 ? dampedSine(t - 6.92, 16, 4.5) : 0;
+      rx = 0.08;
+      ry = 0.78 - chairSquish * 0.55 + settle * 0.14 + preWobble * Math.sin(t * 28) * 0.07;
+      rz = 1.14 + preWobble * 0.04;
+      rRotX = 0.10 + settle * 0.09;
+      rRotY = 1.28; // sideways across his lap: pink tutu centered, horn & eyes poking right!
+      rRotZ = -0.14 + settle * 0.08;
+      tutuWobble = settle * 0.18 + preWobble * Math.sin(t * 30) * 0.10;
+      const houseFear = smooth(9.0, 9.45, t) * (1 - smooth(10.3, 10.8, t));
+      rhinoLegs[0].rotation.set(-0.35 - houseFear * 1.0 + Math.sin(t * 4.5) * 0.16, 0, -0.25);
+      rhinoLegs[1].rotation.set(-0.28 - houseFear * 1.0 - Math.sin(t * 4.5) * 0.16, 0, 0.30);
+      rhinoLegs[2].rotation.set(0.45 + Math.sin(t * 3.8) * 0.14, 0, -0.15);
+      rhinoLegs[3].rotation.set(0.52 - Math.sin(t * 3.8) * 0.14, 0, 0.20);
+      rhinoHead.rotation.x = -houseFear * 0.45;
+      rhinoHead.rotation.y = smooth(12.4, 13.0, t) * 0.35;
+    } else {
+      // CATAPULTED SKY-HIGH OFF HIS WOBBLING BELLY! Tumbling wildly into blue sky!
+      const la = t - 14.15;
+      rx = 0.08 - la * 1.75;
+      ry = 0.78 + la * 11.2 + la * la * 2.5;
+      rz = 1.14 - la * 4.2;
+      rRotX = 0.10 - la * 8.5;
+      rRotY = 1.28 + la * 6.5;
+      rRotZ = -0.14 + la * 9.5;
+      tutuWobble = Math.sin(t * 35) * 0.32;
+      rhinoLegs.forEach((leg, idx) => {
+        leg.rotation.set(Math.sin(t * 34 + idx * 1.4) * 1.0, 0, (idx % 2 ? 0.45 : -0.45));
+      });
+    }
+    rhinoGroup.position.set(rx, ry, rz);
+    rhinoGroup.rotation.set(rRotX, rRotY, rRotZ);
+    tutuGroup.rotation.x = tutuWobble;
+    tutuGroup.rotation.y = tutuWobble * 0.6;
+  }
+
+  // ==========================================================================
+  // 5. YELLOW HOUSE FRONT FALLS ON HIM (BUSTER KEATON WINDOW!) -> FLIES AWAY!
+  // ==========================================================================
+  if (t < 8.65) {
+    houseRoot.visible = true;
+    houseFrontPivot.position.set(0, 0, -3.8);
+    houseFrontPivot.rotation.set(0, 0, 0);
+    houseBackShell.position.set(0, 0, -3.85);
+    houseBackShell.rotation.set(0, 0, 0);
+    houseLaunchParts.forEach((p) => {
+      p.position.set(p.userData.bx, p.userData.by, p.userData.bz);
+      p.rotation.set(0, 0, 0);
+    });
+  } else if (t < 14.22) {
+    houseRoot.visible = true;
+    houseBackShell.position.set(0, 0, -3.85);
+    houseBackShell.rotation.set(0, 0, 0);
+    houseLaunchParts.forEach((p) => {
+      p.position.set(p.userData.bx, p.userData.by, p.userData.bz);
+      p.rotation.set(0, 0, 0);
+    });
+    if (t < 8.98) {
+      // Ominous creak & lean start!
+      const w = invLerp(8.65, 8.98, t);
+      houseFrontPivot.rotation.x = w * 0.14 + Math.sin(w * Math.PI * 4) * 0.025;
+      houseFrontPivot.position.set(0, 0, -3.8);
+    } else if (t < 9.95) {
+      // Dramatic accelerating gravitational topple (hits ~48° dramatic loom right at t=9.55s!)
+      const f = invLerp(8.98, 9.95, t);
+      const ang = THREE.MathUtils.lerp(0.14, Math.PI / 2, Math.pow(f, 1.85));
+      houseFrontPivot.rotation.x = ang;
+      houseFrontPivot.position.set(0, 0.18 * f, -3.8);
+    } else {
+      // SLAMMED FLAT ON THE LAWN! Big open window frames walrus + armchair cleanly!
+      const bounce = Math.abs(dampedSine(t - 9.95, 16, 6.2)) * 0.045;
+      houseFrontPivot.rotation.x = Math.PI / 2 - bounce;
+      houseFrontPivot.position.set(0, 0.18 + bounce * 0.4, -3.8);
+    }
+  } else if (t < 16.05) {
+    // SEISMIC BELLY LAUGH BLASTS THE ENTIRE YELLOW HOUSE FLYING AWAY! Clears sky by t=16.05!
+    houseRoot.visible = true;
+    const la = t - 14.22;
+    const lift = la * la * 5.2 + la * 10.2;
+    houseFrontPivot.position.set(0, 0.18 + lift * 0.9, -3.8 - la * 4.8);
+    houseFrontPivot.rotation.x = Math.PI / 2 - la * 1.55;
+
+    const chunkVels = [
+      [-3.2, 4.4, -2.5, 2.2, -1.9, 2.8],
+      [3.4, 5.0, -2.0, -2.4, 2.1, -2.6],
+      [0.4, 3.6, -3.2, 3.0, 1.5, -1.8],
+      [-0.6, 6.4, -1.8, -2.8, -2.2, 3.2]
+    ];
+    houseLaunchParts.forEach((p, idx) => {
+      const [vx, vy, vz, ax, ay, az] = chunkVels[idx];
+      p.position.set(
+        p.userData.bx + vx * la,
+        p.userData.by + vy * la,
+        p.userData.bz + vz * la
+      );
+      p.rotation.set(ax * la, ay * la, az * la);
+    });
+
+    const backLa = Math.max(0, la - 0.08);
+    houseBackShell.position.set(
+      backLa * -1.4,
+      backLa * 11.5 + backLa * backLa * 5.2,
+      -3.85 - backLa * 7.2
+    );
+    houseBackShell.rotation.set(-backLa * 1.35, backLa * 0.9, backLa * 1.15);
+  } else {
+    houseRoot.visible = false;
+  }
+
+  // ==========================================================================
+  // 6. THE SURPRISE (NEVER PART OF THE SHOW): TINY CHROME UFO + WAVING ALIEN!
+  // ==========================================================================
+  if (t >= 11.85 && t < 15.95) {
+    ufoGroup.visible = true;
+    // Chasing neon rim lights
+    const step = Math.floor(t * 14);
+    ufoLights.forEach((l) => {
+      const active = (l.idx + step) % 3 === 0;
+      l.mesh.scale.setScalar(active ? 1.35 : 0.78);
+    });
+
+    if (t < 12.85) {
+      // Smooth playful swoop down from high sunlit sky straight up to his whiskered nose tip!
+      const p = easeOutCubic(invLerp(11.85, 12.85, t));
+      ufoGroup.position.set(
+        THREE.MathUtils.lerp(2.4, 0.18, p) + Math.sin(p * Math.PI * 2) * 0.22,
+        THREE.MathUtils.lerp(5.2, 2.38, p) + Math.sin(p * Math.PI) * 0.22,
+        THREE.MathUtils.lerp(0.6, 1.62, p)
+      );
+      ufoBody.rotation.set(0.18 * (1 - p), t * 2.2, Math.sin(p * Math.PI * 2) * 0.22);
+      ufoBeam.visible = p > 0.75;
+      ufoBeamMat.opacity = clamp01((p - 0.75) * 4) * 0.26;
+      ufoGlow.intensity = p * 1.4;
+      alienWaveArm.rotation.z = 0;
+    } else if (t < 14.22) {
+      // Hovers right at nose-tip height (both crossed grumpy eyes stay 100% clear above it!)
+      const hoverT = t - 12.85;
+      const boop = Math.sin(invLerp(13.15, 13.55, t) * Math.PI) * 0.16;
+      ufoGroup.position.set(
+        0.18 + Math.sin(hoverT * 3.8) * 0.04,
+        2.38 + Math.sin(hoverT * 5.2) * 0.035,
+        1.62 - boop
+      );
+      ufoBody.rotation.set(0.16 + Math.sin(hoverT * 4) * 0.06, 0, Math.sin(hoverT * 3.2) * 0.16);
+      alienGroup.rotation.y = 0.28 + Math.sin(hoverT * 4.5) * 0.15;
+      alienWaveArm.rotation.z = 0.35 + Math.sin(t * 18.0) * 0.52;
+      ufoBeam.visible = true;
+      ufoBeamMat.opacity = 0.22 + Math.sin(t * 16) * 0.08;
+      ufoGlow.intensity = 1.65;
+    } else {
+      // Laugh shockwave spins the tiny saucer like a happy frisbee zooming up into the sky!
+      const la = t - 14.22;
+      ufoGroup.position.set(
+        0.18 + Math.sin(la * 7.5) * (0.4 + la * 1.6),
+        2.38 + la * 8.6 + la * la * 3.2,
+        1.62 - la * 2.5
+      );
+      ufoBody.rotation.set(la * 3.2, la * 14.0, Math.cos(la * 6) * 0.65);
+      ufoBeam.visible = false;
+      ufoGlow.intensity = Math.max(0, 1.5 - la * 1.2);
+    }
+  } else {
+    ufoGroup.visible = false;
+    ufoGlow.intensity = 0;
+  }
+
+  // ==========================================================================
+  // 7. UPDATE PARTICLE & DEBRIS POOLS (CREAM, HOUSE SHINGLES, DUST, SHOCKWAVES)
+  // ==========================================================================
+  // Cream splatter & crumbs
+  for (let i = 0; i < CREAM_COUNT; i++) {
+    const p = creamData[i];
+    const age = p.isLaugh ? (t - 14.22) : (t - 1.0);
+    const maxAge = p.isLaugh ? 2.2 : 13.1;
+    if (age <= 0 || age > maxAge) {
+      setInstHidden(creamInst, i);
+      continue;
+    }
+    const st = evalBallistic(p, age, 16.5, p.isCream ? 0.12 : 0.42, 0.06);
+    _v3.set(st.x, st.y, st.z);
+    _e.set(st.rx, st.ry, st.rz);
+    _q.setFromEuler(_e);
+    const fade = age > maxAge - 0.5 ? clamp01((maxAge - age) / 0.5) : 1;
+    const flatY = (p.isCream && st.grounded) ? 0.34 : 1.0;
+    const spreadXZ = (p.isCream && st.grounded) ? 1.45 : 1.0;
+    _s3.set(p.scale * spreadXZ * fade, p.scale * flatY * fade, p.scale * spreadXZ * fade);
+    _m4.compose(_v3, _q, _s3);
+    creamInst.setMatrixAt(i, _m4);
+  }
+  creamInst.instanceMatrix.needsUpdate = true;
+
+  // House slam & laugh blast debris (shingles, yellow planks, pot shards, flowers)
+  for (let i = 0; i < DEBRIS_COUNT; i++) {
+    const p = debrisData[i];
+    const age = p.isLaughStorm ? (t - 14.22) : (t - 9.95);
+    const maxAge = p.isLaughStorm ? 1.85 : 4.25;
+    if (age <= 0 || age > maxAge) {
+      setInstHidden(debrisInst, i);
+      continue;
+    }
+    const st = evalBallistic(p, age, p.isLaughStorm ? 6.0 : 17.5, 0.36, 0.08);
+    _v3.set(st.x, st.y, st.z);
+    _e.set(st.rx, st.ry, st.rz);
+    _q.setFromEuler(_e);
+    const fade = age > maxAge - 0.45 ? clamp01((maxAge - age) / 0.45) : 1;
+    _s3.set(p.sx * fade, p.sy * fade, p.sz * fade);
+    _m4.compose(_v3, _q, _s3);
+    debrisInst.setMatrixAt(i, _m4);
+  }
+  debrisInst.instanceMatrix.needsUpdate = true;
+
+  // Volumetric sunlit dust clouds (rhino thud, house slam, seismic laugh)
+  for (let i = 0; i < DUST_COUNT; i++) {
+    const d = dustData[i];
+    let trigger = 9.95, dur = 1.35;
+    if (d.group === 'rhino') { trigger = 6.90; dur = 1.15; }
+    else if (d.group === 'laugh') { trigger = 14.20; dur = 1.25; }
+    const age = t - trigger;
+    if (age <= 0 || age > dur) {
+      setInstHidden(dustInst, i);
+      continue;
+    }
+    const f = age / dur;
+    const grow = Math.sin(Math.pow(f, 0.5) * Math.PI);
+    const drag = 1 - Math.exp(-age * 2.5);
+    _v3.set(d.x0 + d.vx * drag * 0.85, d.y0 + d.vy * age * 0.55, d.z0 + d.vz * drag * 0.85);
+    _e.set(d.rot + age * 0.8, d.rot * 0.7, age * 0.6);
+    _q.setFromEuler(_e);
+    const sc = d.maxS * grow;
+    _s3.set(sc * 1.15, sc * 0.72, sc * 1.15);
+    _m4.compose(_v3, _q, _s3);
+    dustInst.setMatrixAt(i, _m4);
+  }
+  dustInst.instanceMatrix.needsUpdate = true;
+
+  // Seismic laugh shockwave rings!
+  for (let i = 0; i < shockRings.length; i++) {
+    const rm = shockRings[i];
+    const age = t - shockTriggers[i];
+    if (age <= 0 || age > 0.68) {
+      rm.visible = false;
+    } else {
+      rm.visible = true;
+      const f = age / 0.68;
+      rm.scale.setScalar(1.2 + f * 9.5);
+      rm.material.opacity = (1 - f) * (1 - f) * 0.42;
+      rm.rotation.x = Math.PI * 0.36;
+    }
+  }
+
+  // ==========================================================================
+  // 8. PORTRAIT CAMERA CHOREOGRAPHY (MAIN SUBJECT FILLS MOST OF THE SCREEN!)
+  // ==========================================================================
+  const camKeys = [
+    // [time, px, py, pz, lx, ly, lz]
+    [0.00,  0.00, 2.54,  4.45,  0.00, 2.40,  0.22], // Hero face fills phone screen! Cake zooms in!
+    [1.00,  0.00, 2.54,  4.20,  0.00, 2.44,  0.24], // SPLAT! Tight on cream-covered face!
+    [2.35,  0.05, 2.56,  4.35,  0.00, 2.44,  0.22], // Hold deadpan grumpy eyes glaring out of cream!
+    [3.85,  0.28, 2.68,  8.35,  0.22, 1.98, -0.25], // Pullback reveal: sun, yellow house, chair, penguin!
+    [5.20, -1.15, 2.45,  8.85, -0.68, 1.65,  0.45], // Track tutu-rhino twirling gracefully on grass!
+    [6.65, -0.45, 2.45,  8.35, -0.15, 1.82,  0.30], // Rhino trips & launches onto walrus's lap!
+    [7.55,  0.12, 2.38,  6.75,  0.04, 1.88,  0.30], // Punch in on squished chair + deadpan walrus above rhino!
+    [8.60,  0.22, 2.85,  8.45,  0.08, 2.15, -0.25], // Pull back as yellow house starts leaning
+    [9.55,  0.95, 4.15, 11.40,  0.00, 2.85, -0.95], // Dramatic 3/4 view of entire yellow house front falling!
+    [10.55, 0.30, 3.80,  8.90,  0.06, 1.92, -0.10], // Settle on walrus framed inside fallen open window!
+    [11.75, 0.20, 3.05,  7.40,  0.14, 1.95,  0.15], // Defeated penguin + grumpy walrus in open window
+    [12.75, 1.32, 2.94,  4.85,  0.02, 2.48,  0.65], // Crisp 3/4 close-up: both crossed eyes clear above nose UFO!
+    [13.90, 1.08, 2.86,  4.70,  0.02, 2.46,  0.68], // Whiskers trembling, eyes crossed, belly starting to wobble!
+    [14.48, 0.00, 2.75, 10.30,  0.00, 3.15, -0.35], // BIGGEST MOMENT: seismic laugh blasts EVERYTHING into sky!
+    [15.65, 0.00, 2.68,  9.50,  0.00, 2.65, -0.25], // Watch rhino, penguin & house soar away!
+    [16.05, 0.00, 2.52,  6.70,  0.00, 2.15,  0.10], // HARD STOP: deadpan alone on empty sunny lawn!
+    [17.35, 0.00, 2.54,  4.65,  0.00, 2.40,  0.20], // Push back tight on flat grumpy walrus face ("Not funny")
+    [18.00, 0.00, 2.54,  4.45,  0.00, 2.40,  0.22]  // Exact match to t=0 for seamless loop!
+  ];
+
+  let k0 = camKeys[0], k1 = camKeys[camKeys.length - 1];
+  for (let i = 0; i < camKeys.length - 1; i++) {
+    if (t >= camKeys[i][0] && t <= camKeys[i + 1][0]) {
+      k0 = camKeys[i];
+      k1 = camKeys[i + 1];
+      break;
+    }
+  }
+  const f = smooth(k0[0], k1[0], t);
+  _camPos.set(
+    THREE.MathUtils.lerp(k0[1], k1[1], f),
+    THREE.MathUtils.lerp(k0[2], k1[2], f),
+    THREE.MathUtils.lerp(k0[3], k1[3], f)
+  );
+  _camTarget.set(
+    THREE.MathUtils.lerp(k0[4], k1[4], f),
+    THREE.MathUtils.lerp(k0[5], k1[5], f),
+    THREE.MathUtils.lerp(k0[6], k1[6], f)
+  );
+
+  // Subtle living handheld breathing + punchy impact & seismic laugh camera shakes!
+  let shake = 0;
+  if (t >= 1.0 && t < 1.45) shake += Math.exp(-(t - 1.0) * 10) * 0.16;
+  if (t >= 6.9 && t < 7.65) shake += Math.exp(-(t - 6.9) * 6.5) * 0.28;
+  if (t >= 9.92 && t < 10.95) shake += Math.exp(-(t - 9.92) * 5.0) * 0.42;
+  if (t >= 14.12 && t < 15.8) shake += laughIntensity * (0.24 + Math.abs(Math.sin(t * 20)) * 0.22);
+
+  _camPos.x += Math.sin(t * 1.1) * 0.03 + Math.sin(t * 53) * shake;
+  _camPos.y += Math.cos(t * 0.9) * 0.025 + Math.cos(t * 47) * shake * 1.15;
+
+  camera.position.copy(_camPos);
+  camera.lookAt(_camTarget);
+}
+
+// ============================================================================
+// AUTO-PLAYING 60FPS ANIMATION LOOP (NEVER WAITS FOR A CLICK!)
+// ============================================================================
+let manualTime = null;
+window.__setTime = (t) => {
+  manualTime = t;
+  applySceneAt(t);
+  renderer.render(scene, camera);
+};
+
+// Optional URL hash/query support for headless frame inspection without altering default autoplay
+const urlParams = new URLSearchParams(window.location.search);
+if (urlParams.has('t')) {
+  manualTime = parseFloat(urlParams.get('t')) || 0;
+}
+
+const startPerf = performance.now();
+let prevRender = startPerf;
+
+// Render first frame synchronously right away so there is zero blank flash or loading state!
+applySceneAt(manualTime !== null ? manualTime : 0);
+renderer.render(scene, camera);
+
+function animate(now) {
+  requestAnimationFrame(animate);
+  if (manualTime !== null) {
+    applySceneAt(manualTime);
+  } else {
+    const elapsed = (now - startPerf) * 0.001;
+    applySceneAt(elapsed);
+  }
+  renderer.render(scene, camera);
+  prevRender = now;
+}
+requestAnimationFrame(animate);
+</script>
+</body>
+</html>
