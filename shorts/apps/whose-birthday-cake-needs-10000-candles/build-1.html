@@ -1,0 +1,794 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>&#8203;</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:linear-gradient(#2f7fd8,#6fb4f2 55%,#a9d6fb)}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;opacity:0;transition:opacity .2s}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(()=>{'use strict';
+const cv=document.getElementById('c');
+const gl=cv.getContext('webgl2',{antialias:false,alpha:false,depth:false,stencil:false,powerPreference:'high-performance'});
+if(!gl)return;
+const HDR=!!(gl.getExtension('EXT_color_buffer_float')||gl.getExtension('EXT_color_buffer_half_float'));
+const extAn=gl.getExtension('EXT_texture_filter_anisotropic'),extPar=gl.getExtension('KHR_parallel_shader_compile');
+const BAKE=2048,TILE=512,SHADOW=2048,LOOP=18;
+
+/* ---------- maths ---------- */
+const {sin,cos,sqrt,abs,min,max,PI,floor,exp,atan2,hypot,pow}=Math;
+const cl=(x,a=0,b=1)=>x<a?a:x>b?b:x,mix=(a,b,t)=>a+(b-a)*t,sm=x=>x<=0?0:x>=1?1:x*x*(3-2*x),ss=(a,b,x)=>sm((x-a)/(b-a));
+const add=(a,b)=>[a[0]+b[0],a[1]+b[1],a[2]+b[2]],sub=(a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]],mul=(a,k)=>[a[0]*k,a[1]*k,a[2]*k],dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]],nor=a=>mul(a,1/(hypot(a[0],a[1],a[2])||1)),mix3=(a,b,t)=>[mix(a[0],b[0],t),mix(a[1],b[1],t),mix(a[2],b[2],t)];
+const mm=(a,b)=>{const o=new Float32Array(16);for(let c=0;c<4;c++)for(let r=0;r<4;r++){let s=0;for(let k=0;k<4;k++)s+=a[k*4+r]*b[c*4+k];o[c*4+r]=s}return o};
+const persp=(f,a,n,z)=>{const t=1/Math.tan(f/2);return new Float32Array([t/a,0,0,0,0,t,0,0,0,0,(z+n)/(n-z),-1,0,0,2*z*n/(n-z),0])};
+const ortho=(w,h,n,z)=>new Float32Array([1/w,0,0,0,0,1/h,0,0,0,0,-2/(z-n),0,0,0,-(z+n)/(z-n),1]);
+const look=(e,c,u)=>{const z=nor(sub(e,c)),x=nor(cross(u,z)),y=cross(z,x);return new Float32Array([x[0],y[0],z[0],0,x[1],y[1],z[1],0,x[2],y[2],z[2],0,-dot(x,e),-dot(y,e),-dot(z,e),1])};
+const eul=(x,y,z)=>{const a=cos(x),b=sin(x),c=cos(y),d=sin(y),e=cos(z),f=sin(z);return new Float32Array([c*e+d*b*f,a*f,-d*e+c*b*f,0,-c*f+d*b*e,a*e,d*f+c*b*e,0,d*a,-b,c*a,0,0,0,0,1])};
+const trs=(p,r,s)=>{const m=eul(r[0],r[1],r[2]),k=s.length?s:[s,s,s];for(let i=0;i<3;i++){m[i]*=k[0];m[4+i]*=k[1];m[8+i]*=k[2]}m[12]=p[0];m[13]=p[1];m[14]=p[2];return m};
+const xf=(m,p)=>[m[0]*p[0]+m[4]*p[1]+m[8]*p[2]+m[12],m[1]*p[0]+m[5]*p[1]+m[9]*p[2]+m[13],m[2]*p[0]+m[6]*p[1]+m[10]*p[2]+m[14]];
+let seed=7;const rnd=()=>{seed=seed+0x6D2B79F5|0;let t=Math.imul(seed^seed>>>15,1|seed);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296},rr=(a,b)=>a+(b-a)*rnd();
+const lin=h=>[1,3,5].map(i=>pow(parseInt(h.slice(i,i+2),16)/255,2.2));
+const K=(t,k)=>{const n=k.length;if(t<=k[0])return k[1];if(t>=k[n-2])return k[n-1];let i=2;while(k[i]<t)i+=2;return k[i-1]+(k[i+1]-k[i-1])*sm((t-k[i-2])/(k[i]-k[i-2]))};
+const boing=(t,t0,a,f,d)=>t>t0?a*exp(-d*(t-t0))*sin(f*(t-t0)):0;
+
+/* ---------- shared GLSL ---------- */
+const HEAD=`#version 300 es
+precision highp float;precision highp int;precision highp sampler2D;precision highp sampler2DShadow;
+const float PI=3.14159265;
+float sat(float x){return clamp(x,0.,1.);}
+float sq(float x){return x*x;}
+float smax(float a,float b,float k){float h=max(k-abs(a-b),0.)/k;return max(a,b)+h*h*k*.25;}
+float smin(float a,float b,float k){float h=max(k-abs(a-b),0.)/k;return min(a,b)-h*h*k*.25;}
+`;
+const GEOP=`uniform sampler2D uGeoP;vec3 geoP(vec2 u){float a=(u.x-.5)*2.*PI,b=(u.y-.5)*PI;return vec3(sin(a)*cos(b),sin(b),cos(a)*cos(b))*(textureLod(uGeoP,u,0.).x+1.4);}`;
+const DEFORM=`
+uniform vec4 uDf,uDf2;
+void deform(inout vec3 p,inout vec3 n){
+  float h=max(p.y,0.)/2.3,k=1.+(uDf.y-1.)*(1.2-.4*h),tw=uDf2.w*h,c=cos(tw),s=sin(tw);
+  p.xz*=k;p.y*=uDf.x;n=normalize(vec3(n.x/k,n.y/uDf.x,n.z/k));
+  p.xz=vec2(c*p.x+s*p.z,c*p.z-s*p.x);n.xz=vec2(c*n.x+s*n.z,c*n.z-s*n.x);
+  float ax=uDf.z*h,az=uDf.w*h;
+  vec3 X=normalize(vec3(1.,-ax,0.)),Z=normalize(vec3(0.,-az,1.)),Y=normalize(cross(Z,X));
+  p=vec3(.5*ax*p.y,p.y,.5*az*p.y)+X*p.x+Z*p.z+uDf2.xyz;n=X*n.x+Y*n.y+Z*n.z;
+}`;
+/* clear sky, sun high on the left behind the camera; glossy things also see a few soft white clouds that never enter the picture */
+const LIGHT=`
+uniform vec3 uCam;uniform mat4 uSVP;uniform vec4 uFire;uniform float uShS;uniform sampler2DShadow uShadow;
+const vec3 SUN=normalize(vec3(-.74,.86,.62));
+const vec3 SUNC=vec3(1.78,1.58,1.31);
+vec3 skyCol(vec3 d){
+  float h=smoothstep(-.55,.62,d.y);
+  vec3 c=mix(vec3(.36,.63,.93),vec3(.045,.20,.62),h);
+  float s=max(dot(d,normalize(vec3(-.72,.62,-.55))),0.);
+  return c+vec3(.13,.20,.25)*pow(s,4.)+vec3(.20,.20,.18)*pow(s,22.);
+}
+vec3 envSpec(vec3 r,float ro){
+  float w=.04+ro*.7,g=smoothstep(-w,w,r.y+.03);
+  vec3 s=mix(vec3(.56,.74,.95),vec3(.10,.27,.68),smoothstep(-.1,.9,r.y));
+  float b=.10+ro*.5;
+  s+=vec3(1.7,1.65,1.55)*smoothstep(.93-b,.93+b*.3,dot(r,normalize(vec3(.55,.62,.62))))*(1.-ro*.6);
+  s+=vec3(1.1,1.08,1.02)*smoothstep(.90-b,.90+b*.3,dot(r,normalize(vec3(-.75,.38,.35))))*(1.-ro*.6);
+  return mix(vec3(.60,.52,.49)*(.75+.25*r.y),s,g);
+}
+vec3 ambient(vec3 n){
+  vec3 s=mix(vec3(.25,.205,.20),vec3(.21,.30,.47),smoothstep(-1.,.8,n.y));
+  return s+vec3(.07,.062,.055)*max(n.z,0.);
+}
+float shadow(vec3 P,vec3 N){
+  vec3 q=P+N*.012+SUN*.006;vec3 c=(uSVP*vec4(q,1.)).xyz*.5+.5;
+  if(c.x<.01||c.y<.01||c.x>.99||c.y>.99||c.z>1.)return 1.;
+  float r=0.;
+  for(int i=0;i<12;i++){float k=sqrt((float(i)+.5)/12.)*uShS,a=float(i)*2.3999632;r+=textureLod(uShadow,vec3(c.xy+k*vec2(cos(a),sin(a)),c.z),0.);}
+  return r/12.;
+}
+float ggx(float nh,float a){float d=(nh*a-nh)*nh+1.;return a/(PI*d*d);}
+/* mt: metal, subsurface, clear coat, occlusion */
+vec3 shade(vec3 P,vec3 N,vec3 V,vec3 alb,float ro,vec4 mt,vec3 bleed,float sh){
+  vec3 L=SUN,H=normalize(L+V);
+  float nv=clamp(dot(N,V),.03,1.),nl=dot(N,L),nh=sat(dot(N,H)),vh=sat(dot(V,H)),w=mt.y;sh=sat(sh);
+  vec3 wr=bleed*w*.36,df=clamp((vec3(nl)+wr)/(1.+wr),0.,1.);
+  vec3 shc=mix(vec3(sh),vec3(1.)-pow(vec3(1.-sh),vec3(1.)+bleed*w*.38),step(.001,w));
+  vec3 F0=mix(vec3(.04),alb,mt.x),dc=alb*(1.-mt.x);
+  float a=max(ro*ro,.004),a2=a*a,np=max(nl,0.),vis=.5/max(mix(2.*np*nv,np+nv,a),.02);
+  vec3 F=F0+(1.-F0)*pow(1.-vh,5.);
+  vec3 col=dc*df*shc*SUNC+F*min(ggx(nh,a2)*vis,24.)*max(nl,0.)*sh*SUNC;
+  vec3 R=reflect(-V,N),es=envSpec(R,ro);es=mix(es,vec3(dot(es,vec3(.35,.5,.15)))*vec3(1.22,1.02,.74),mt.x*.8);
+  vec4 r=ro*vec4(-1.,-.0275,-.572,.022)+vec4(1.,.0425,1.04,-.04);
+  float a4=min(r.x*r.x,exp2(-9.28*nv))*r.x+r.y;vec2 AB=vec2(-1.04,1.04)*a4+r.zw;
+  float so=sat(mt.w*1.25-.12);
+  col+=dc*ambient(N)*mt.w+(F0*AB.x+AB.y)*es*so;
+  col+=bleed*alb*w*.10*pow(sat(1.-nv),2.)*mt.w;
+  if(mt.z>.01){float fc=(.04+.96*pow(1.-nv,5.))*mt.z;col=col*(1.-fc)+envSpec(R,.06)*fc*so+min(ggx(nh,.00045),60.)*.25*(.04+.96*pow(1.-vh,5.))*mt.z*max(nl,0.)*sh*SUNC*3.;}
+  vec3 fd=uFire.xyz-P;float f2=dot(fd,fd);fd*=inversesqrt(f2);
+  col+=(dc+.04)*vec3(1.,.40,.10)*uFire.w*sat((dot(N,fd)+.35+w*.3)/(1.35+w*.3))/(.55+f2*.55)*(.4+.6*mt.w);
+  return col;
+}`;
+
+/* ---------- programs: all compiled at once, polled so the page never blocks ---------- */
+const P={},UNIT={uShadow:0,uTile:1,uSkin:2,uSponge:3,uGeoP:4,uGeoN:5,uDet:6,uA:7,uB:8};
+const prog=(name,vs,fs)=>{const p=gl.createProgram(),l=[[gl.VERTEX_SHADER,vs],[gl.FRAGMENT_SHADER,fs]].map(([t,s])=>{const o=gl.createShader(t);gl.shaderSource(o,HEAD+s);gl.compileShader(o);gl.attachShader(p,o);return o});gl.linkProgram(p);p.name=name;P[name]={p,l,u:{}}};
+const finish=q=>{
+  if(!gl.getProgramParameter(q.p,gl.LINK_STATUS)){console.error(q.p.name,gl.getProgramInfoLog(q.p),q.l.map(s=>gl.getShaderInfoLog(s)).join('\n'));return}
+  q.ok=true;
+  gl.useProgram(q.p);const n=gl.getProgramParameter(q.p,gl.ACTIVE_UNIFORMS);
+  for(let i=0;i<n;i++){const a=gl.getActiveUniform(q.p,i),nm=a.name.replace('[0]',''),l=gl.getUniformLocation(q.p,a.name);
+    if(nm in UNIT)gl.uniform1i(l,UNIT[nm]);else q.u[nm]=[l,{5126:a.size>1?'uniform1fv':'uniform1f',35664:'uniform2fv',35665:'uniform3fv',35666:'uniform4fv',35676:'M4',5124:'uniform1i'}[a.type]]}
+};
+/* a program that failed to build only costs its own object */
+const G={};let cur=null;
+const put=(o)=>{for(const k in o){const u=cur.u[k];if(!u)continue;if(u[1]==='M4')gl.uniformMatrix4fv(u[0],false,o[k]);else gl[u[1]](u[0],o[k])}};
+const use=(q,o)=>{cur=q;if(!q.ok)return;gl.useProgram(q.p);put(G);if(o)put(o)};
+const bindT=(u,t)=>{gl.activeTexture(gl.TEXTURE0+u);gl.bindTexture(gl.TEXTURE_2D,t)};
+const tex=(w,h,f,o={})=>{const t=gl.createTexture();bindT(15,t);gl.texStorage2D(gl.TEXTURE_2D,o.mip?floor(Math.log2(max(w,h)))+1:1,f,w,h);const q=(a,b)=>gl.texParameteri(gl.TEXTURE_2D,a,b);
+  q(gl.TEXTURE_MIN_FILTER,o.mip?gl.LINEAR_MIPMAP_LINEAR:o.near?gl.NEAREST:gl.LINEAR);q(gl.TEXTURE_MAG_FILTER,o.near?gl.NEAREST:gl.LINEAR);q(gl.TEXTURE_WRAP_S,o.rs?gl.REPEAT:gl.CLAMP_TO_EDGE);q(gl.TEXTURE_WRAP_T,o.rt?gl.REPEAT:gl.CLAMP_TO_EDGE);
+  if(o.mip&&extAn)gl.texParameterf(gl.TEXTURE_2D,extAn.TEXTURE_MAX_ANISOTROPY_EXT,min(8,gl.getParameter(extAn.MAX_TEXTURE_MAX_ANISOTROPY_EXT)));
+  if(o.cmp){q(gl.TEXTURE_COMPARE_MODE,gl.COMPARE_REF_TO_TEXTURE);q(gl.TEXTURE_COMPARE_FUNC,gl.LEQUAL)}return t};
+const fbo=(t,z)=>{const f=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,f);if(t)gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,t,0);else{gl.drawBuffers([gl.NONE]);gl.readBuffer(gl.NONE)}if(z)gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.TEXTURE_2D,z,0);return f};
+const FSQ='void main(){vec2 p=vec2(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.);uv=p*.5+.5;gl_Position=vec4(p,PZ,1.);}';
+const quadVS=z=>`out vec2 uv;\n#define PZ ${z}\n`+FSQ;
+
+/* ---------- the cake: one skin whose relief (lids, lips, cheeks, brows, running icing) is a height function H(p),
+   p = (angle round the cake, height up the side and over the dome) ---------- */
+const LENS=`
+/* approximate signed distance to a bent lens: half width w, upper/lower half heights, b bends the corners up */
+float lens2(vec2 q,float w,float hu,float hl,float b){
+  float t=min(abs(q.x)/w,1.);q.y-=b*(t*t-.4);
+  vec2 r=vec2(w,q.y>0.?hu:hl);float k0=length(q/r),k1=length(q/(r*r));
+  return k0<1.?-min(min(r.x,r.y),k0*(1.-k0)/max(k1,1e-4)+(k0<1e-3?1.:0.)):max(k0*(k0-1.)/max(k1,1e-4),length(max(abs(q)-r,0.)));
+}
+float lens(vec2 q,float w,float hu,float hl,float b,float n){
+  float t=min(abs(q.x)/w,1.);q.y-=b*(t*t-.4);
+  vec2 r=vec2(w,q.y>0.?hu:hl),k=abs(q)/r+1e-4;float f=pow(pow(k.x,n)+pow(k.y,n),1./n);
+  vec2 g=vec2(pow(k.x,n-1.),pow(k.y,n-1.))/r;float d=(f-1.)/(length(g)*pow(f,1.-n)+1e-4);return d<0.?d:max(d,length(max(abs(q)-r,0.)));
+}
+float rim(float d,float r){float t=max(d,0.);return d<r?r-sqrt(max(r*r-sq(r-t),0.)):0.;}
+vec2 rot2(vec2 q,float a){float c=cos(a),s=sin(a);return vec2(c*q.x+s*q.y,c*q.y-s*q.x);}
+`;
+const CAKEFN=LENS+`
+uniform vec4 uEye[4],uMo[2],uBr[2],uCh,uBd[10],uDr[26];
+const float RL=.30,CE=.83;
+float mouthD(vec2 p){return lens(p-uMo[0].xy,uMo[0].z,uMo[1].x,uMo[1].y,uMo[1].z,uMo[0].w);}
+float glazeD(vec2 p,out float bulb){
+  const float CW=.24166097;float i=floor((p.x+PI)/CW),d=2.0+.035*sin(p.x*5.+1.)+.02*sin(p.x*11.)-p.y;bulb=0.;
+  if(p.y>2.2)return d;
+  for(int k=-1;k<=1;k++){
+    float c=i+float(k);vec4 u=uDr[int(c+26.5)%26];float w=u.z,dx=p.x+PI-(c+.5+u.x)*CW,e=p.y-u.y-w;
+    w*=.76+.36*exp(-sq(e/.09));
+    d=smin(d,length(vec2(dx,min(e,0.)))-w,.085);bulb=max(bulb,exp(-(dx*dx+e*e)/.005));
+  }
+  if(abs(p.x)<1.2)for(int k=0;k<10;k++){vec4 b=uBd[k];if(b.z>0.){
+    vec2 q=p-b.xy;float s=sat(q.y/b.w);bulb=max(bulb,.8*exp(-dot(q,q)/(b.z*b.z)));
+    q.y-=clamp(q.y,0.,b.w);d=smin(d,length(q)-b.z*(1.-.62*s),.02);}}
+  return d;
+}
+/* m: mouth distance, lid distance, icing distance, brow height */
+float cakeH(vec2 p,out vec4 m){
+  float D=0.,bw=-1.;m=vec4(1.,1.,1.,-1.);
+  if(abs(p.x)<1.4&&p.y<2.05){
+    int e=p.x<0.?0:1;vec4 E=uEye[e],F=uEye[e+2],B=uBr[e];
+    vec3 N=vec3(sin(p.x),0.,cos(p.x)),pc=vec3(N.x-sin(E.x)*CE,p.y-E.y,N.z-cos(E.x)*CE);
+    float b=dot(pc,N),s=b*b-dot(pc,pc)+RL*RL;D=smax(0.,(s>0.?sqrt(s):0.)-b,.09);
+    vec2 q=rot2(p-E.xy,E.w);float d=lens2(q,E.z,F.x,F.y,F.z),up=smoothstep(-.03,.05,q.y);
+    D-=rim(d,.022)+.013*exp(-sq((d-.062)/.013))*up;D+=.007*exp(-sq((d-.024)/.014))+F.w*.022*exp(-sq((d-.052)/.024))*(1.-up)-F.w*.012*exp(-sq((d-.092)/.012))*(1.-up);
+    m.y=d;
+    vec2 c=vec2(abs(p.x)-.62,p.y-uCh.x);D+=uCh.y*exp(-dot(c,c)/.040);
+    d=mouthD(p);m.x=d;D+=uMo[1].w*exp(-sq((d-.052)/.040))-rim(d,.05);
+    vec2 k=vec2(abs(p.x-uMo[0].x)-uMo[0].z-.045,p.y-uMo[0].y-uMo[1].z*.75);D-=uCh.z*exp(-dot(k,k)/.0016);
+    q=rot2(p-B.xy,B.z);q.y+=B.w*q.x*q.x;float r=.043*(1.-.45*sq(q.x/.2)),l=length(vec2(max(abs(q.x)-.15,0.),q.y));
+    if(l<r)bw=1.15*sqrt(r*r-l*l)+.005*sin(q.x*70.+q.y*55.);
+  }
+  float bu,g=glazeD(p,bu),t=sat(-g/.05),T=(.030+.034*bu)*sqrt(max(t*(2.-t),0.));
+  m.z=g;m.w=bw>T?bw:-1.;return D+max(T,bw);
+}`;
+const cakeVS=`
+layout(location=0) in vec4 aP;layout(location=1) in vec4 aN;uniform mat4 uVP;out vec3 vW,vL,vN;out vec2 vP;`+DEFORM+CAKEFN+`
+void main(){vec4 m;vP=vec2(aP.w,aN.w);vN=aN.xyz;vL=aP.xyz+aN.xyz*cakeH(vP,m);vec3 p=vL,n=vN;deform(p,n);vW=p;gl_Position=uVP*vec4(p,1.);}`;
+prog('cake',cakeVS,`in vec3 vW,vL,vN;in vec2 vP;out vec4 o;uniform sampler2D uTile;uniform float uDense;`+DEFORM+CAKEFN+LIGHT+`
+void main(){
+  vec4 m,z,t=texture(uTile,vP*.8),t2=texture(uTile,vP*2.7+.3);float H=cakeH(vP,m);vec4 lid=uEye[vP.x<0.?2:3];if(m.x<0.||m.y<0.&&lid.x+lid.y>.03)discard;
+  const float e=.0035;float r=max(length(vL.xz),.05);
+  vec2 g=vec2((cakeH(vP+vec2(e,0.),z)-H)/(e*r),(cakeH(vP+vec2(0.,e),z)-H)/e);
+  vec3 N=normalize(vN),T=vec3(cos(vP.x),0.,-sin(vP.x)),B=cross(N,T);
+  vec3 alb=vec3(.83,.215,.375)*(.90+.2*t.a);float ro=.50+.12*t.b,ao=1.;vec4 mt=vec4(0.,.8,0.,1.);
+  vec2 dg=(t.rg-.5)*.34+(t2.rg-.5)*.16;
+  vec2 c=vec2(abs(vP.x)-.62,vP.y-uCh.x);float bl=exp(-dot(c,c)/.045);
+  alb=mix(alb,vec3(.84,.075,.17),bl*.62);
+  alb=mix(alb,vec3(.78,.07,.16),.75*(1.-smoothstep(.03,.09,m.x)));
+  ao*=mix(.35,1.,smoothstep(-.01,.05,m.x))*mix(.45,1.,smoothstep(0.,.035,m.y));
+  float lw=uCh.w,ll=1.-smoothstep(lw*.55,lw,m.y);alb=mix(alb,vec3(.030,.010,.008),ll);ro=mix(ro,.35,ll);
+  if(m.w>0.){alb=vec3(.105,.030,.012)*(.8+.5*t.b);ro=.30;mt=vec4(0.,.35,.55,1.);dg*=.35;}
+  else if(m.z<0.){alb=mix(vec3(.80,.075,.21),vec3(.62,.022,.10),smoothstep(0.,.06,-m.z));ro=.24;mt=vec4(0.,.85,1.,1.);dg=(t.rg-.5)*.05;}
+  else ao*=1.-.42*exp(-m.z/.022);
+  float top=smoothstep(2.0,2.2,vP.y);ao*=mix(.45,1.,smoothstep(0.,.22,vP.y))*(1.-.5*uDense*top);
+  N=normalize(N-T*(g.x+dg.x)-B*(g.y+dg.y));vec3 q=vL;deform(q,N);
+  mt.w=ao;vec3 V=normalize(uCam-vW);
+  o=vec4(shade(vW,N,V,alb,ro,mt,vec3(1.,.30,.34),shadow(vW,N)),1.);
+}`);
+prog('cakeZ',cakeVS,`in vec2 vP;uniform vec4 uMo[2];`+LENS+`void main(){if(lens(vP-uMo[0].xy,uMo[0].z,uMo[1].x,uMo[1].y,uMo[1].z,uMo[0].w)<0.)discard;}`);
+/* inside of the mouth: red velvet sponge with cream layers (uKind 0) or a frog's gullet (uKind 1) */
+prog('cavity',`layout(location=0) in vec2 aQ;uniform mat4 uVP,uM;uniform vec4 uMo[2];uniform float uKind;out vec3 vW,vC,vN;out float vZ;`+GEOP+DEFORM+`
+void main(){
+  float a=aQ.x*2.*PI,z=aQ.y*PI*.5,s=sin(a);vec2 q=vec2(cos(a),s)*cos(z);vZ=sin(z);
+  vec2 p=uMo[0].xy+vec2(q.x*(uMo[0].z+.07+.05*uKind),q.y*((s>0.?uMo[1].x:uMo[1].y)+.07+.05*uKind));p.y+=uMo[1].z*(q.x*q.x-.4);
+  vec3 P,n=normalize(vec3(-q,.25+vZ));
+  if(uKind<.5){float R=.945-.60*vZ;P=vec3(sin(p.x)*R,p.y,cos(p.x)*R);vC=P;deform(P,n);}
+  else{vec2 u=p/1.6;P=geoP(vec2(u.x/(2.*PI)+.5,u.y/PI+.5))*(.955-.50*vZ);vC=P;P=(uM*vec4(P,1.)).xyz;n=normalize(mat3(uM)*n);}
+  vW=P;vN=n;gl_Position=uVP*vec4(P,1.);
+}`,`in vec3 vW,vC,vN;in float vZ;out vec4 o;uniform float uKind;uniform sampler2D uSponge;`+LIGHT+`
+void main(){
+  vec3 N=normalize(vN),V=normalize(uCam-vW),alb;vec2 u=vec2(vC.x+vC.z*.7,vC.y);vec4 t=texture(uSponge,u*1.4);float ro=.8,co=0.;
+  if(uKind<.5){alb=vec3(.40,.030,.028)*(.35+1.1*t.b);float l=abs(fract(vC.y/.22+.1*(t.a-.5)+.2)-.5);alb=mix(vec3(.80,.66,.52),alb,smoothstep(.045,.075,l));N=normalize(N+vec3(t.rg-.5,0.)*.9);}
+  else{alb=vec3(.30,.045,.040)*(.6+.6*t.a);ro=.35;co=.4;}
+  o=vec4(shade(vW,N,V,alb,ro,vec4(0.,.6,co,mix(.75,.05,smoothstep(.0,.85,vZ))),vec3(1.,.3,.25),shadow(vW,N)),1.);
+}`);
+/* wet eyeball: iris sits on a plane behind a refracting cornea */
+const eyeVS=`layout(location=0) in vec3 aP;uniform mat4 uVP,uM;uniform float uAtt;out vec3 vW,vL,vN;`+DEFORM+`
+void main(){vL=aP;vec3 p=(uM*vec4(aP,1.)).xyz,n=normalize(mat3(uM)*aP);if(uAtt>.5)deform(p,n);vW=p;vN=n;gl_Position=uVP*vec4(p,1.);}`;
+prog('eye',eyeVS,`in vec3 vW,vL,vN;out vec4 o;uniform mat4 uM;uniform vec4 uE0,uE1,uE2;uniform vec3 uI0,uI1;uniform sampler2D uTile;`+LENS+LIGHT+`
+void main(){
+  vec3 n=normalize(vL),N=normalize(vN),V=normalize(uCam-vW),Vl=normalize(transpose(mat3(uM))*V),g=normalize(vec3(uE2.xy,1.));
+  float R=uE2.z,hp=sqrt(1.-R*R),h=dot(n,g)-hp;vec3 r=n;
+  if(h>0.){vec3 d=refract(-Vl,n,.75);r=n+d*h/max(-dot(d,g),.2);}
+  r-=g*dot(r,g);vec3 u=normalize(cross(vec3(0.,1.,0.),g)),v=cross(g,u);vec2 q=vec2(dot(r,u),dot(r,v))/R;
+  float rho=length(q),a=atan(q.y,q.x+1e-5),im=1.-smoothstep(.94,1.03,rho),frog=uE1.w;
+  float fib=texture(uTile,vec2(a*.95,rho*.22)).a,fi2=texture(uTile,vec2(a*2.6,rho*.12+.4)).b;
+  float ps=uE2.w,pd=frog>.5?length(q*vec2(.62,1.25)):rho,pu=1.-smoothstep(ps-.035,ps+.035,pd);
+  vec3 ir=mix(uI1,uI0,smoothstep(ps,.95,rho))*(.45+.7*fib+.5*fi2);
+  ir*=1.+1.5*sat(dot(normalize(q+1e-4),normalize(vec2(.5,-.7))))*smoothstep(.25,.8,rho);
+  ir*=1.-.85*smoothstep(.72,1.,rho);ir=mix(ir,vec3(.004,.003,.004),pu);
+  float ve=smoothstep(.62,.72,texture(uTile,n.xy*vec2(.5,1.1)+.1).b)*smoothstep(.8,1.6,rho);
+  vec3 sc=mix(vec3(.80,.79,.78),vec3(.78,.70,.44),frog);sc=mix(sc,vec3(.62,.12,.08),ve*(.18+.4*frog));
+  vec3 alb=mix(sc,ir,im);
+  vec2 k=vec2(atan(n.x*uE1.z,uE1.y+n.z*uE1.z)*(uE1.y>0.?1.:uE1.z),n.y*uE1.z);
+  float d=lens2(rot2(k,uE1.x),uE0.x,uE0.y,uE0.z,uE0.w),up=step(0.,k.y);
+  float ao=mix(.30,1.,smoothstep(0.,mix(.05,.11,up)*(1.+frog),-d));
+  o=vec4(shade(vW,N,V,alb,.32,vec4(0.,.25*(1.-im),1.,ao),vec3(1.,.4,.35),shadow(vW,N))+smoothstep(0.,.02,-d)*(vec3(3.6,3.5,3.3)*smoothstep(.9885+.0040*frog,.9915+.0035*frog,dot(N,normalize(vec3(-.30,.36,.86))))+vec3(.20,.22,.26)*smoothstep(.990,.998,dot(N,normalize(vec3(.26,-.20,.90))))),1.);
+}`);
+/* tiling material textures: butter cream strokes, frog skin cells, sponge crumb. rg = slope, b = height, a = soft variation */
+prog('tile',quadVS('0.'),`in vec2 uv;out vec4 o;uniform float uKind;
+float h2(vec2 p){vec3 q=fract(vec3(p.xyx)*.1031);q+=dot(q,q.yzx+33.33);return fract((q.x+q.y)*q.z);}
+float vn(vec2 p,vec2 r){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return mix(mix(h2(mod(i,r)),h2(mod(i+vec2(1.,0.),r)),f.x),mix(h2(mod(i+vec2(0.,1.),r)),h2(mod(i+vec2(1.,1.),r)),f.x),f.y);}
+float fbm(vec2 p,vec2 r){float s=0.,a=.5;for(int i=0;i<5;i++){s+=a*vn(p,r);p=p*2.+vec2(3.,7.);r*=2.;a*=.5;}return s;}
+vec2 wor(vec2 p,vec2 r){vec2 i=floor(p),f=fract(p),d=vec2(9.);for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){vec2 c=vec2(float(x),float(y)),k=mod(i+c,r),w=c+vec2(h2(k+.5),h2(k+7.7))*.9+.05-f;float l=dot(w,w);if(l<d.x){d.y=d.x;d.x=l;}else if(l<d.y)d.y=l;}return sqrt(d);}
+float ht(vec2 p){
+  if(uKind<.5){float w=fbm(p*3.,vec2(3.))*.06;float s=fbm((p+vec2(0.,w))*vec2(3.,15.),vec2(3.,15.));vec2 c=wor(p*22.,vec2(22.));float k=smoothstep(.0,.16,c.x+.45*step(.13,h2(mod(floor(p*22.),vec2(22.)))));return s*.8+.25*fbm(p*9.,vec2(9.))+.12*k;}
+  if(uKind<1.5){vec2 q=p+.02*vec2(vn(p*8.,vec2(8.)),vn(p*8.+3.7,vec2(8.)));vec2 a=wor(q*13.,vec2(13.)),b=wor(q*31.,vec2(31.));return .62*smoothstep(0.,.42,a.y-a.x)+.30*smoothstep(0.,.4,b.y-b.x)+.12*fbm(p*20.,vec2(20.));}
+  vec2 a=wor(p*7.,vec2(7.)),b=wor(p*17.,vec2(17.)),c=wor(p*37.,vec2(37.));return .45*smoothstep(.08,.5,a.x)+.33*smoothstep(.1,.5,b.x)+.22*smoothstep(.1,.5,c.x);
+}
+void main(){float e=1./512.,h=ht(uv);vec2 g=vec2(ht(uv+vec2(e,0.))-h,ht(uv+vec2(0.,e))-h)/e;o=vec4(clamp(g*(uKind<.5?.045:uKind<1.5?.032:.05)+.5,0.,1.),sat(h),fbm(uv*4.+5.,vec2(4.)));}`);
+
+/* ---------- ten thousand candles, and their flames ---------- */
+const POP=`uniform float uT;
+float popF(float t,float f){return t<=0.?0.:1.-exp(-f*t)*cos(f*1.9*t);}
+float grow(float b,float gone){return popF(uT-b,7.)*(1.-smoothstep(0.,.24,uT-gone));}
+`;
+const candleVS=`
+layout(location=0) in vec4 aV;layout(location=1) in vec2 aK;layout(location=2) in vec4 iA;layout(location=3) in vec4 iB;layout(location=4) in vec4 iC;layout(location=5) in vec4 iD;
+uniform mat4 uVP;out vec3 vW,vN,vC;out vec4 vK;out vec3 vS;`+POP+DEFORM+`
+void main(){
+  float g=grow(iB.w,iD.z),L=iA.w;
+  if(g<=0.){gl_Position=vec4(3.,3.,3.,1.);vW=vN=vC=vS=vec3(0.);vK=vec4(0.);return;}
+  vec3 d=normalize(iB.xyz+vec3(sin(uT*31.+iD.x*40.),0.,cos(uT*27.+iD.x*60.))*.22*exp(-5.*(uT-iB.w))),a=normalize(cross(d,vec3(0.,.02,1.))),b=cross(d,a),q=a*aV.x+b*aV.z;
+  vec3 p=iA.xyz+d*(aV.y*L+aV.w+(g-1.)*(L+.10))+q*iC.w,n=normalize(q*(1.-aK.x)+d*(aK.x+.001));
+  deform(p,n);vW=p;vN=n;vC=iC.rgb*iC.rgb;vK=vec4(aV.x,aV.z,aV.y*L,aV.y);vS=vec3(iD.y,aK.y,L);gl_Position=uVP*vec4(p,1.);
+}`;
+prog('candle',candleVS,`in vec3 vW,vN,vC,vS;in vec4 vK;out vec4 o;uniform float uMerge;`+LIGHT+`
+void main(){
+  vec3 N=normalize(vN),V=normalize(uCam-vW),alb=vC;
+  if(vS.x<1.5){float s=abs(fract(atan(vK.y,vK.x+1e-5)/(2.*PI)+vK.z*(vS.x<.5?6.5:9.))-.5)*2.;alb=mix(vC,vec3(.86,.83,.78),smoothstep(.44,.54,s));}
+  float tp=exp(-(1.-vK.w)*vS.z/.055),ao=vS.x>1.5?mix(.22,1.,smoothstep(0.,.75,vK.w)):mix(.5,1.,smoothstep(0.,.07,vK.z));
+  if(vS.y>.5){alb=mix(vec3(.02),vec3(.8,.22,.03),smoothstep(.9,1.,vS.y-1.));tp=0.;}
+  vec3 c=shade(vW,N,V,alb,.36,vec4(0.,.9,.25,ao),vec3(1.,.55,.4),shadow(vW,N));
+  o=vec4(c+alb*vec3(1.,.50,.16)*tp*(.75+1.6*uMerge*step(1.5,vS.x)),1.);
+}`);
+prog('candleZ',candleVS,`void main(){}`);
+/* one strip per flame, bent along a curve: root, control point, tip */
+prog('flame',`
+layout(location=0) in vec2 aS;layout(location=1) in vec4 iA;layout(location=2) in vec4 iB;layout(location=3) in vec4 iC;layout(location=4) in vec4 iD;
+uniform mat4 uVP;uniform vec3 uCam,uMouth;uniform vec4 uFl;/* merge, hair height, pulled, blown */
+out vec4 vF,vG;`+POP+DEFORM+`
+void main(){
+  float s=aS.x,c=iD.y,q=iD.x,r=iD.w,g=grow(iB.w,iD.z),t=uT-iB.w-.09,M=uFl.x,on=smoothstep(0.,.16,t)*(1.-smoothstep(-.14,0.,uT-iD.z))*(1.+1.1*exp(-6.*max(t,0.)));
+  if(on<=0.){gl_Position=vec4(3.,3.,3.,1.);vF=vG=vec4(0.);return;}
+  vec3 d=normalize(iB.xyz),R=iA.xyz+d*(iA.w+(g-1.)*(iA.w+.10)+(c<1.5?.022:0.)),n=d,cd=normalize(iC.xyz-vec3(0.,.75,0.)),cb=iC.xyz,cn=cd;
+  deform(R,n);deform(cb,cn);
+  float f=.55*sin(uT*11.+q*43.)+.45*sin(uT*17.3+q*97.),L=(c<.5?.215:c<1.5?.135:.062)*(1.+.14*f)*on;
+  vec3 tO=R+vec3(.05*sin(uT*7.+q*31.),1.,.05*cos(uT*6.+q*57.))*L;
+  float k=iC.w*6.2831853,w=.5+.5*sin(uT*5.2+k*3.)*sin(uT*3.1+k*7.),ce=1.-.42*dot(iC.xz,iC.xz);
+  float H=uFl.y*ce*(.58+.62*w);vec3 cT=cb+cn*H+vec3(sin(uT*2.3+k),.0,cos(uT*2.7+k*2.))*.09*H;
+  vec3 tM=mix(R,cT,mix(.34,1.,r))+n*.10*(1.-r);
+  vec3 tip=mix(tO,tM,M),ct=mix(R+(tO-R)*.5,R+n*length(tM-R)*.55,M);
+  vec3 goal=uMouth+.22*vec3(sin(q*91.),cos(q*57.),sin(q*33.)),way=goal-R;
+  float pu=uFl.z*mix(.62,1.,r);tip=mix(tip,R+way*mix(.45,1.02,r)*mix(.55,1.,M),pu);ct=mix(ct,R+n*.18*(1.+M)+way*.16+.05*sin(uT*21.+q*60.),uFl.z);
+  vec3 ou=normalize(vec3(R.x*1.25,.05,R.z+.62));float fl=sin(uT*47.+q*40.+R.x*9.);
+  float fw=smoothstep(-.35,.75,R.z);vec3 tB=R+ou*mix(.28,.95,r)*(.45+.55*M)*(1.-.25*fw)+vec3(.05*fl,-.10-(.30+.85*fw)*r*M+.05*fl,.10+.30*fw*M);
+  tip=mix(tip,tB,uFl.w);ct=mix(ct,R+ou*(.26+.26*fw)*(.4+.6*M)+vec3(0.,.09,.12*fw*M),uFl.w);
+  float u=1.-s;vec3 p=u*u*R+2.*u*s*ct+s*s*tip,T=2.*u*(ct-R)+2.*s*(tip-ct)+vec3(0.,1e-4,0.);
+  float wd=(c<.5?.050:c<1.5?.034:.014)*(1.+.08*f)*on,wM=mix(.030,.052,q)*(1.-.25*uFl.z);
+  float pr=1.95*sqrt(s+.004)*pow(u+.0001,.85)*(1.+.25*u),pM=pow(u+.0001,.62)*(.30+.70*smoothstep(0.,.22,s));
+  vec3 sd=normalize(cross(T,uCam-p)+vec3(1e-5,0.,0.));
+  p+=sd*aS.y*mix(wd*pr,wM*pM,M);
+  vF=vec4(s,aS.y,q,M);vG=vec4(length(p-cb)/max(uFl.y*1.15,.2),r,c,uFl.z+uFl.w);gl_Position=uVP*vec4(p,1.);
+}`,`in vec4 vF,vG;out vec4 o;uniform sampler2D uTile;uniform float uT;
+void main(){
+  float s=vF.x,e=1.-vF.y*vF.y,M=vF.w;
+  vec3 c=mix(vec3(1.9,.36,.03),vec3(3.1,1.30,.20),smoothstep(.12,.70,e));
+  c=mix(c,vec3(3.5,2.55,1.15),smoothstep(.35,.95,e)*(1.-smoothstep(.45,.95,s))*smoothstep(.05,.3,s));
+  c=mix(vec3(.10,.24,1.1),c,smoothstep(.02,.24,s+.06*e));
+  float a=smoothstep(0.,.42,e)*smoothstep(0.,.07,s)*(.62+.33*smoothstep(.1,.35,s));
+  float n=texture(uTile,vec2(vF.z*7.,s*.55-uT*1.25+vF.z*3.)).b,h=sat(mix(s,vG.x,.6)+.45*(n-.5));
+  vec3 m=mix(vec3(3.4,2.05,.62),vec3(3.0,1.02,.12),smoothstep(.04,.36,h));
+  m=mix(m,vec3(2.1,.36,.022),smoothstep(.36,.72,h));m=mix(m,vec3(1.05,.10,.01),smoothstep(.72,1.05,h));
+  m*=.55+.9*fract(vF.z*17.3);
+  float b=smoothstep(0.,.55,e)*smoothstep(0.,.10,s)*(1.-smoothstep(.55,1.,s))*mix(.20,.62,smoothstep(.25,.75,n+.25*(1.-s)));
+  float A=mix(a,b,M);o=vec4(mix(c,m,M)*A,A*mix(.88,.94,M));
+}`);
+
+/* ---------- the birthday guest: the Frog Prince, ten thousand years without a kiss.
+   His head is a distance field, traced once into a position and a normal texture; wrinkles are baked on top ---------- */
+const FROGFN=`
+const vec3 EY=vec3(.98,.80,.42);const float FL=.60;
+const vec3 EZ=normalize(vec3(.20,-.08,1.)),EX=normalize(cross(vec3(0.,1.,0.),EZ)),EYU=cross(EZ,EX);
+`;
+const NOISE3=`
+float h3(vec3 p){p=fract(p*.1031);p+=dot(p,p.zyx+31.32);return fract((p.x+p.y)*p.z);}
+float n3(vec3 p){vec3 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);
+  return mix(mix(mix(h3(i),h3(i+vec3(1.,0.,0.)),f.x),mix(h3(i+vec3(0.,1.,0.)),h3(i+vec3(1.,1.,0.)),f.x),f.y),mix(mix(h3(i+vec3(0.,0.,1.)),h3(i+vec3(1.,0.,1.)),f.x),mix(h3(i+vec3(0.,1.,1.)),h3(i+vec3(1.,1.,1.)),f.x),f.y),f.z);}
+float f3(vec3 p){return .5*n3(p)+.27*n3(p*2.1+3.)+.15*n3(p*4.3+7.)+.08*n3(p*8.7+1.);}
+`;
+const HEADSDF=FROGFN+NOISE3+`
+float ell(vec3 p,vec3 c,vec3 r){p=(p-c)/r;float a=length(p),b=length(p/r);return a*(a-1.)/max(b,1e-4);}
+float headD(vec3 w){
+  vec3 p=vec3(abs(w.x),w.yz);
+  float d=ell(p,vec3(0.),vec3(1.66,.93,1.32));
+  d=smin(d,ell(p,vec3(0.,-.15,.62),vec3(1.34,.60,1.06)),.34);
+  d=smin(d,ell(p,vec3(1.10,-.60,.36),vec3(.58,.44,.74)),.30);
+  d=smin(d,ell(p,vec3(0.,-.72,.60),vec3(1.0,.34,.86)),.24);
+  d=smin(d,length(p-EY)-FL,.13);
+  vec3 q=p-EY;float r=length(q.xy*vec2(1.,1.08)),lo=1.-smoothstep(-.34,.10,q.y+.35*q.x),fr=smoothstep(-.15,.35,q.z);
+  d-=lo*fr*(.105*exp(-sq((r-.755)/.075))+.085*exp(-sq((r-.955)/.072))+.055*exp(-sq((r-1.14)/.07)));
+  d-=.05*exp(-sq((length((p-vec3(.20,.27,1.45))*vec3(1.,1.3,.8)))/.12));
+  d+=.045*exp(-sq(length((p-vec3(.205,.265,1.60))*vec3(1.,1.6,.5))/.055));
+  return d+.035*(f3(w*1.7+4.)-.5);
+}`;
+prog('geo',quadVS('0.'),`in vec2 uv;out vec4 o;uniform float uKind;`+GEOP+HEADSDF+`
+void main(){
+  if(uKind<.5){float a=(uv.x-.5)*2.*PI,b=(uv.y-.5)*PI;vec3 d=vec3(sin(a)*cos(b),sin(b),cos(a)*cos(b));float t=2.9;for(int i=0;i<44;i++)t=max(t-headD(d*t)*.85,.3);o=vec4(t-1.4,0.,0.,1.);}
+  else{vec3 p=geoP(uv);const vec2 e=vec2(.012,-.012);o=vec4(normalize(e.xyy*headD(p+e.xyy)+e.yyx*headD(p+e.yyx)+e.yxy*headD(p+e.yxy)+e.xxx*headD(p+e.xxx)),1.);}
+}`);
+/* old skin: creases follow the contour lines round eyes and mouth, plus forehead lines, pleats, fine criss-cross and warts */
+prog('skinBake',quadVS('0.'),`in vec2 uv;out vec4 o;uniform sampler2D uGeoN;`+GEOP+FROGFN+NOISE3+LENS+`
+float fold(float x){float s=abs(fract(x)-.5)*2.;return 1.-pow(s+1e-4,3.2)*(1.-.35*smoothstep(.86,1.,s));}
+float wart(vec3 p,float s,float th){vec3 i=floor(p*s),f=fract(p*s);float r=0.;for(int z=-1;z<=1;z++)for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){vec3 c=vec3(float(x),float(y),float(z)),g=i+c;float h=h3(g+.7);if(h>th){vec3 k=c+vec3(h3(g+3.1),h3(g+5.7),h3(g+9.2))*.7+.15-f;r=max(r,1.-smoothstep(0.,.30+.25*h,length(k)));}}return r;}
+float ht(vec3 w,out float cv,out float ms){
+  vec3 p=vec3(abs(w.x),w.yz);vec2 q=vec2(atan(w.x,w.z),asin(clamp(w.y/length(w),-1.,1.)))*1.6;
+  float n=f3(w*2.3),n2=f3(w*5.1+9.),e=length(p-EY)-FL,m=lens2(q-vec2(0.,-.21),1.30,.05,.05,.13);
+  float fd=smin(e*1.02,m*.95,.30)+.17*(n-.5)+.05*(n2-.5),fr=smoothstep(-.9,.2,w.z);
+  float cr=fold(fd*5.0)*.72+fold(fd*11.5+n*2.)*.28;
+  float wC=fr*(1.-.75*exp(-sq(w.x/.55))*smoothstep(-.1,.25,w.y))*(1.-smoothstep(.75,1.15,fd));
+  float fo=fold(w.y*7.5+.35*sin(w.x*4.)+1.6*(n-.5)),wF=(1.-smoothstep(.30,.62,p.x))*smoothstep(.36,.62,w.y)*smoothstep(-.2,.5,w.z);
+  float pl=fold(q.x*4.6+1.2*(n-.5)+.4*q.y),wP=(1.-smoothstep(-.72,-.46,q.y))*fr;
+  float x1=abs(sin(q.x*47.+q.y*39.+n*9.)),x2=abs(sin(q.x*43.-q.y*45.+n2*11.));
+  float wa=wart(w+.03*n2,3.2,.66)*smoothstep(-.05,.35,w.y+.35*n)+.55*wart(w*1.0+4.,7.,.80)*smoothstep(-.5,.1,w.y);
+  wa*=smoothstep(.03,.16,e);
+  float h=.036*cr*wC+.032*fo*wF+.034*pl*wP+.0022*(x1+x2)*(.4+.6*fr)+.050*wa*wa*(3.-2.*wa)+.010*n2;
+  cv=mix(1.,cr,wC*.85)*mix(1.,fo,wF*.8)*mix(1.,pl,wP*.7);ms=clamp(smoothstep(.50,.66,f3(w*3.1+11.))*.8+wa*.45,0.,1.);
+  return h;
+}
+void main(){
+  vec3 P=geoP(uv),N=normalize(texture(uGeoN,uv).xyz),T=normalize(cross(vec3(0.,1.,0.001),N)),B=cross(N,T);float c,m,c2,m2;const float e=.007;
+  float h=ht(P,c,m);vec2 g=vec2(ht(P+T*e,c2,m2)-h,ht(P+B*e,c2,m2)-h)/e;o=vec4(clamp(g*.4+.5,0.,1.),c,m);
+}`);
+/* moving parts of the face. uFM mouth, uFE lids, uFX: pucker, cheeks, push, tremble */
+const FROGD=FROGFN+LENS+`
+uniform vec4 uFM[2],uFE[2],uFX;
+float frogD(vec3 P,vec2 p,out vec2 m){
+  float D=0.;m=vec2(1.);
+  float s=P.x<0.?-1.:1.;vec4 E=uFE[P.x<0.?0:1];vec3 q=vec3(P.x*s,P.yz)-EY,l=vec3(dot(q,EX)*s,dot(q,EYU),dot(q,EZ));
+  if(l.z>.02&&dot(q,q)<1.2){
+    vec2 k=rot2(vec2(atan(l.x,l.z)*FL,l.y),E.w);float d=lens2(k,.455,E.x,E.y,E.z),up=smoothstep(-.06,.10,k.y),w=smoothstep(.02,.2,l.z)*(1.-smoothstep(.62,.80,length(q)));
+    D+=w*(.020*exp(-sq((d-.05)/.030))-rim(d,.045)-.030*exp(-sq((d-.125)/.022))*up-.022*exp(-sq((d-.215)/.020))*up-.014*exp(-sq((d-.30)/.018))*up-.020*exp(-sq((d-.12)/.018))*(1.-up));
+    if(d<0.)m.y=d;else m.y=max(d,1.-w);
+  }
+  vec2 c=p-uFM[0].xy;float d=lens(c,uFM[0].z,uFM[1].x,uFM[1].y,uFM[1].z,uFM[0].w);m.x=d;
+  if(abs(p.x)<2.2){
+    float a=atan(c.y/((c.y>0.?uFM[1].x:uFM[1].y)+.24),c.x/(uFM[0].z+.06)+1e-4);
+    D+=uFX.z*exp(-dot(c,c)/.30)+uFM[1].w*exp(-sq((d-.075)/.062))-rim(d,.065);
+    D-=uFX.x*(.030*abs(sin(a*13.+.9*sin(a*5.)))+.016*abs(sin(a*23.+2.)))*exp(-sq((d-.13)/.13));
+    vec2 k=vec2(abs(p.x)-1.12,p.y+.26);D+=uFX.y*exp(-dot(k,k)/.17);
+  }
+  return D;
+}`;
+const frogVS=`layout(location=0) in vec2 aQ;uniform mat4 uVP,uM;uniform sampler2D uGeoN;out vec3 vW,vL,vN,vA,vB;out vec2 vP,vU;`+GEOP+FROGD+`
+void main(){
+  vec2 m,u=aQ,e=vec2(1./512.,1./256.);vU=u;vP=vec2((u.x-.5)*2.*PI,(u.y-.5)*PI)*1.6;
+  vec3 P=geoP(u),N=normalize(textureLod(uGeoN,u,0.).xyz);
+  vec3 Ta=(geoP(u+vec2(e.x,0.))-geoP(u-vec2(e.x,0.)))/(4.*PI*e.x*1.6),Tb=(geoP(u+vec2(0.,e.y))-geoP(u-vec2(0.,e.y)))/(2.*PI*e.y*1.6);
+  vec3 a=cross(Tb,N),b=cross(N,Ta);vA=a/(dot(Ta,a)+1e-4);vB=b/(dot(Tb,b)+1e-4);
+  vL=P;vN=N;vec3 p=(uM*vec4(P+N*frogD(P,vP,m),1.)).xyz;vW=p;gl_Position=uVP*vec4(p,1.);
+}`;
+prog('frog',frogVS,`in vec3 vW,vL,vN,vA,vB;in vec2 vP,vU;out vec4 o;uniform mat4 uM;uniform sampler2D uDet,uSkin;`+FROGD+LIGHT+`
+void main(){
+  vec2 m,z;vec4 d=texture(uDet,vU),t=texture(uSkin,vP*vec2(1.5,1.6)*1.15);float H=frogD(vL,vP,m);vec4 lid=uFE[vL.x<0.?0:1];if(m.x<0.||m.y<0.&&lid.x+lid.y>.05)discard;
+  vec3 N=normalize(vN),T=normalize(cross(vec3(0.,1.,.001),N)),B=cross(N,T);const float e=.006;
+  vec2 g=vec2(frogD(vL+T*e,vP+e*vec2(dot(vA,T),dot(vB,T)),z)-H,frogD(vL+B*e,vP+e*vec2(dot(vA,B),dot(vB,B)),z)-H)/e;
+  g+=(d.rg-.5)*2.5+(t.rg-.5)*.20;
+  float y=vL.y+.25*(t.a-.5),lp=1.-smoothstep(.05,.17,m.x),pale=1.-smoothstep(-.62,-.24,vP.y+.12*(t.a-.5));
+  vec3 alb=mix(vec3(.225,.345,.040),vec3(.072,.185,.026),smoothstep(-.25,.85,y));
+  alb=mix(alb,vec3(.045,.070,.014),d.a*.72);alb=mix(alb,vec3(.56,.50,.20),pale*.92);
+  alb=mix(alb,vec3(.46,.34,.13),lp*.7);
+  float ed=1.-smoothstep(.02,.07,m.y);alb=mix(alb,vec3(.10,.050,.022),ed*.8);
+  alb*=mix(vec3(.34,.27,.20),vec3(1.10),smoothstep(.05,.80,d.b))*(.84+.26*t.b);
+  float ao=mix(.30,1.,smoothstep(0.,.55,d.b))*mix(.45,1.,smoothstep(-.01,.06,m.x))*mix(.5,1.,smoothstep(0.,.06,m.y))*mix(.62,1.,t.b);
+  N=normalize(mat3(uM)*normalize(N-T*g.x-B*g.y));vec3 V=normalize(uCam-vW);
+  o=vec4(shade(vW,N,V,alb,.46-.12*t.b,vec4(0.,.62,.42,ao),vec3(.95,.55,.16),shadow(vW,N)),1.);
+}`);
+prog('frogZ',frogVS,`in vec2 vP;uniform vec4 uFM[2];`+LENS+`void main(){if(lens(vP-uFM[0].xy,uFM[0].z,uFM[1].x,uFM[1].y,uFM[1].z,uFM[0].w)<0.)discard;}`);
+/* body, arms and the balloon of a throat. aP.w: 0 back .. 1 belly. uSk: wrinkle depth, stretch, 0, 0 */
+const hideVS=`layout(location=0) in vec4 aP;layout(location=1) in vec3 aN;uniform mat4 uVP,uM;uniform vec4 uSk;out vec3 vW,vL,vN;out float vK;
+void main(){vL=aP.xyz;vK=aP.w;vec3 n=aN,s=vec3(length(uM[0].xyz),length(uM[1].xyz),length(uM[2].xyz));vec3 p=(uM*vec4(aP.xyz,1.)).xyz;vN=normalize(mat3(uM)*(n/(s*s)));vW=p;gl_Position=uVP*vec4(p,1.);}`;
+prog('hide',hideVS,`in vec3 vW,vL,vN;in float vK;out vec4 o;uniform vec4 uSk;uniform sampler2D uSkin;`+LIGHT+`
+void main(){
+  vec3 N=normalize(vN),w=abs(N);w=w*w*w;w/=w.x+w.y+w.z;float f=uSk.z;
+  vec4 a=texture(uSkin,vW.zy*f),b=texture(uSkin,vW.xz*f+.3),c=texture(uSkin,vW.xy*f+.6),t=a*w.x+b*w.y+c*w.z,l=texture(uSkin,vW.xy*f*.31+.2);
+  vec3 g=vec3(0.,a.g-.5,a.r-.5)*w.x+vec3(b.r-.5,0.,b.g-.5)*w.y+vec3(c.r-.5,c.g-.5,0.)*w.z;
+  float fo=sin(vL.y*uSk.w+4.*l.a);N=normalize(N-g*uSk.x-vec3(0.,cos(vL.y*uSk.w+4.*l.a)*uSk.x*.55,0.));
+  float k=smoothstep(.35,.65,vK+.35*(l.a-.5));
+  vec3 alb=mix(mix(vec3(.17,.29,.035),vec3(.06,.15,.022),l.a),vec3(.55,.53,.215),k);alb=mix(alb,vec3(.05,.07,.015),smoothstep(.56,.70,l.b)*(1.-k)*.6);
+  alb*=.72+.40*t.b;alb=mix(alb,vec3(.78,.60,.30),uSk.y*.55);
+  vec3 V=normalize(uCam-vW);float ao=mix(.6,1.,t.b)*(1.-.25*uSk.x*(.5+.5*fo));
+  vec3 q=shade(vW,N,V,alb,.42,vec4(0.,.6+.3*uSk.y,.45+.4*uSk.y,ao),vec3(1.,.55,.2),shadow(vW,N));
+  o=vec4(q+alb*vec3(.55,.42,.20)*uSk.y*pow(1.-max(dot(N,V),0.),2.)*.8,1.);
+}`);
+prog('hideZ',hideVS,`void main(){}`);
+
+/* ---------- everything else: gold, teeth, cream, cloth, sprinkles, eyebrows, breath ---------- */
+const genFS=`in vec3 vW,vN,vL;in vec4 vC,vM;out vec4 o;uniform sampler2D uTile;`+LIGHT+`
+void main(){
+  vec3 N=normalize(vN),V=normalize(uCam-vW);vec4 t=texture(uTile,vL.xy*1.3+vL.z*.9);
+  N=normalize(N+vec3(t.rg-.5,t.b-.5)*(.03+.16*vM.x));vec3 b=vC.rgb/max(max(vC.r,vC.g),max(vC.b,.02));
+  o=vec4(shade(vW,N,V,vC.rgb*(.92+.16*t.a),vC.a+.10*vM.x*(t.b-.4),vM,b,shadow(vW,N)),1.);
+}`;
+const genVS=`layout(location=0) in vec3 aP;layout(location=1) in vec3 aN;layout(location=2) in vec4 aC;layout(location=3) in vec4 aM;
+uniform mat4 uVP,uM;uniform float uAtt;out vec3 vW,vN,vL;out vec4 vC,vM;`+DEFORM+`
+void main(){vL=aP;vC=vec4(aC.rgb*aC.rgb,aC.a);vM=aM;vec3 p=(uM*vec4(aP,1.)).xyz,n=normalize(mat3(uM)*aN);if(uAtt>.5)deform(p,n);vW=p;vN=n;gl_Position=uVP*vec4(p,1.);}`;
+prog('gen',genVS,genFS);prog('genZ',genVS,`void main(){}`);
+prog('cloth',genVS,`in vec3 vW,vN,vL;in vec4 vC,vM;out vec4 o;uniform sampler2D uTile;`+LIGHT+`
+void main(){
+  vec3 N=normalize(vN),V=normalize(uCam-vW);vec4 t=texture(uTile,vL.xz*.45),w=texture(uTile,vL.zx*2.2);
+  vec2 q=vL.xz*vec2(58.,58.);float fl=1.-vM.x;N=normalize(N+fl*vec3((t.r-.5)*.30+(w.g-.5)*.16+.05*sin(q.x),0.,(t.g-.5)*.30+(w.r-.5)*.16+.05*sin(q.y)));
+  float r=length(vW.xz),ao=mix(1.,.30,fl*exp(-max(r-1.18,0.)*4.2))*vM.w;
+  vec2 gg=smoothstep(vec2(-.12),vec2(.12),sin(vL.xz*PI/.19));vec3 a=vC.rgb*mix(vec3(1.),vec3(.16,.42,.80),.5*(gg.x+gg.y)*step(.5,fl)+.35*(1.-fl)*(gg.x))*(.95+.05*sin(q.x)*sin(q.y))*mix(vec3(1.),vec3(1.,.90,.93),fl*exp(-max(r-1.2,0.)*1.4));
+  o=vec4(shade(vW,N,V,a,.78,vec4(0.,.25,0.,ao),vec3(1.,.9,.85),shadow(vW,N)),1.);
+}`);
+/* sprinkles, crumbs, drops. iA place+kind, iB velocity+start, iC axis+length, iD colour+radius, iE seed, life, spin, floor
+   kind 0 lies on the icing until candles push it off, 1 lies on the table and hops, 2 appears when it is thrown, 3 lies on the table and is breathed in */
+const bitVS=`layout(location=0) in vec3 aP;layout(location=1) in vec3 aN;layout(location=2) in vec4 iA;layout(location=3) in vec4 iB;layout(location=4) in vec4 iC;layout(location=5) in vec4 iD;layout(location=6) in vec4 iE;
+uniform mat4 uVP;uniform float uT;uniform vec3 uMouth,uTh;out vec3 vW,vN,vL;out vec4 vC,vM;`+DEFORM+`
+void main(){
+  float k=iA.w,t=uT-iB.w,z=1.,sp=0.;vec3 p=iA.xyz,ax=iC.xyz,no=vec3(0.,1.,0.);
+  if(k<.5||k>1.5&&k<2.5)deform(p,ax);ax=normalize(ax+vec3(1e-4));
+  if(k>1.5&&k<2.5&&t<=0.)z=0.;
+  if(uT>17.4&&(k<.5||k>2.5)){t=-1.;z=smoothstep(17.45+.25*iE.x,17.7+.25*iE.x,uT);}
+  if(k>.5&&(k<1.5||k>2.5))for(int i=0;i<3;i++){float th=i==0?uTh.x:i==1?uTh.y:uTh.z,d=.20+.20*iE.x+.05*float(i),u=(uT-th-.05*iE.x)/d;if(u>0.&&u<1.){float h=4.*u*(1.-u);p.y+=h*(.10+.30*fract(iE.x*7.3))*(.6+.35*float(i));sp+=u*6.2831853*floor(1.+2.*iE.x);}}
+  if(t>0.&&k<2.5&&abs(k-1.)>.4){
+    float g=8.5,y0=p.y-iE.w,tl=(iB.y+sqrt(max(iB.y*iB.y+2.*g*y0,0.)))/g,u=min(t,tl),b=max(t-tl,0.),q=min(b/.30,1.);
+    p+=vec3(iB.x,0.,iB.z)*(u+.30*q*.4)+vec3(0.,iB.y*u-.5*g*u*u+.10*sin(q*PI),0.);sp=iE.z*(u+.1*q);z=1.-smoothstep(iE.y-.25,iE.y,t);}
+  if(k>2.5&&t>0.){float u=sat(t/iE.y),e=u*u;vec3 m=uMouth;p=mix(p,m,e)+vec3(sin(u*9.+iE.x*6.)*.30,.9*sin(u*PI)*(.3+iE.x),cos(u*8.+iE.x*9.)*.25)*(1.-e)*u;sp=iE.z*t;z=u<1.?1.-.5*e:0.;}
+  vec3 h=normalize(cross(ax,vec3(.31,.90,.27))+vec3(1e-5)),a1=normalize(ax*cos(sp)+cross(h,ax)*sin(sp)),a2=h,a3=cross(a1,a2);
+  vec3 v=(a2*aP.x+a3*aP.y)*iD.w+a1*aP.z*iC.w;vN=normalize(a2*aN.x+a3*aN.y+a1*aN.z*iD.w/iC.w);p+=v*z;vW=p;vL=aP;vC=vec4(iD.rgb,.42);vM=vec4(0.,.6,.16,.9);
+  gl_Position=z>0.?uVP*vec4(p,1.):vec4(3.,3.,3.,1.);
+}`;
+prog('bit',bitVS,genFS);prog('bitZ',bitVS,`void main(){}`);
+/* eyebrow hairs */
+prog('hair',`layout(location=0) in vec2 aS;layout(location=1) in vec4 iA;layout(location=2) in vec4 iB;uniform mat4 uVP,uM;uniform vec3 uCam;uniform float uT;uniform vec4 uWd;out vec3 vW,vN;out float vS,vR;
+void main(){float s=aS.x,q=iB.w;vec3 R=(uM*vec4(iA.xyz,1.)).xyz,d=normalize(mat3(uM)*iB.xyz),g=vec3(0.,-.42,.10)+uWd.xyz*(.6+.8*q)+uWd.w*vec3(sin(uT*53.+q*30.),cos(uT*47.+q*50.),0.);
+  float L=iA.w;vec3 p=R+d*L*s*(1.-.25*s)+g*L*s*s,T=normalize(d*(1.-.5*s)+2.*g*s),sd=normalize(cross(T,uCam-p));p+=sd*aS.y*.0105*(1.-.85*s*s);
+  vW=p;vN=normalize(mix(d,normalize(uCam-p),.45));vS=s;vR=q;gl_Position=uVP*vec4(p,1.);}`,`in vec3 vW,vN;in float vS,vR;out vec4 o;`+LIGHT+`
+void main(){vec3 N=normalize(vN),V=normalize(uCam-vW);o=vec4(shade(vW,N,V,vec3(.80,.79,.76)*(.62+.45*vR),.5,vec4(0.,.7,.1,mix(.45,1.,vS)),vec3(1.,.95,.9),shadow(vW,N)),1.);}`);
+/* soft things. iA random, kind: 0 embers, 1 breath, 2 air drawn in, 3 spittle, 4 glint */
+prog('soft',`layout(location=0) in vec2 aS;layout(location=1) in vec4 iA;layout(location=2) in float iK;uniform mat4 uVP;uniform vec3 uCam,uMouth,uGl;uniform float uT;uniform vec4 uFl,uSo;out vec2 vS;out vec4 vC;flat out float vK;
+void main(){
+  vec3 p=vec3(0.),v=vec3(0.,1.,0.);float r=.02,a=0.,st=1.;vec4 q=iA;vK=iK;vC=vec4(1.);
+  if(iK<.5){float f=fract(uT*(.36+.3*q.w)+q.x),an=q.y*6.2831853,ra=sqrt(q.z)*.9;p=vec3(sin(an)*ra,2.35+uFl.y*.8*fract(q.x*7.1)+f*1.9,cos(an)*ra);
+    p.xz+=vec2(sin(uT*2.1+q.x*40.+f*7.),cos(uT*1.7+q.y*50.+f*6.))*.22*f;v=vec3(0.,.35,0.);
+    float pu=uFl.z*smoothstep(0.,.7,f);p=mix(p,uMouth,pu*.95);v=mix(v,normalize(uMouth-p+vec3(1e-3))*1.6,uFl.z);
+    p+=uFl.w*vec3((q.y-.5)*3.4,-1.1*f-.2,2.6*f);v=mix(v,vec3((q.y-.5),-.4,1.),uFl.w);
+    r=.0085+.011*q.w;st=1.5;a=uFl.x*(1.-smoothstep(.55,1.,f))*smoothstep(0.,.08,f)*(.55+.45*sin(uT*30.+q.x*90.));vC=vec4(4.4,1.45*(1.-.5*f),.10,2.4);}
+  else if(iK<1.5){float t=uT-12.34-q.x*.72;if(t>0.&&t<1.25){float u=t/1.25;p=uMouth+vec3((q.y-.5)*2.1,-1.35-.8*q.z,1.0+1.5*q.w)*(1.-exp(-2.6*t))*1.25;r=.12+.75*sqrt(u);a=.20*smoothstep(0.,.08,u)*(1.-u)*(1.-u);v=vec3(sin(q.x*50.),cos(q.x*50.),0.);vC=vec4(.95,.98,1.05,1.);}}
+  else if(iK<2.5){float t=(uT-10.55-q.x*1.15)/.62;if(t>0.&&t<1.){float an=q.y*6.2831853;vec3 s=uMouth+vec3(cos(an)*2.3,sin(an)*2.3-.5,.5+1.7*q.z);p=mix(s,uMouth,t*t);v=normalize(uMouth-s);r=.0075;st=10.+16.*t;a=.30*smoothstep(0.,.3,t)*(1.-smoothstep(.85,1.,t));vC=vec4(1.2,1.25,1.3,.4);}}
+  else if(iK<3.5){float t=uT-uSo.x-q.x*.22;if(t>0.&&t<1.0){vec3 w=vec3((q.y-.5)*3.6,1.7*q.z+.4,3.2+3.6*q.w);p=uMouth+w*t+vec3(0.,-3.6*t*t,0.);v=w+vec3(0.,-7.2*t,0.);v=normalize(v);r=.010+.016*q.z*q.z;st=1.9;a=.75*(1.-smoothstep(.7,1.,t));vC=vec4(1.25,1.32,1.4,.35);}}
+  else{p=uGl;v=vec3(sin(uT*.8),cos(uT*.8),0.);r=.34*uSo.y;a=uSo.y;vC=vec4(4.,3.7,2.9,0.);}
+  vec3 z=normalize(uCam-p),x=normalize(cross(v,z)+vec3(1e-5)),y=iK>.5&&iK<1.5||iK>3.5?normalize(cross(z,x)):normalize(v+1e-5);vS=aS;vC.rgb*=a;vC.a*=a;
+  if(iK>3.5)p+=z*.12;gl_Position=a>.002?uVP*vec4(p+x*aS.x*r+y*aS.y*r*st,1.):vec4(3.,3.,3.,1.);
+}`,`in vec2 vS;in vec4 vC;flat in float vK;out vec4 o;uniform sampler2D uTile;
+void main(){float d=length(vS),a=1.-smoothstep(.25,1.,d),n=texture(uTile,vS*.23+vC.a*3.).b;if(vK>.5&&vK<1.5)a*=a*(.35+.9*n);
+  if(vK>3.5){vec2 q=abs(vS);a=exp(-d*d*22.)*1.2+exp(-q.x*46.)*exp(-q.y*4.5)+exp(-q.y*46.)*exp(-q.x*4.5);a*=1.-smoothstep(.75,1.,d);}
+  o=vec4(vC.rgb*a,min(vC.a*a,1.));}`);
+
+/* ---------- sky, bloom and the final picture ---------- */
+prog('sky',quadVS('.99999'),`in vec2 uv;out vec4 o;uniform mat4 uRay;`+LIGHT+`void main(){vec2 p=uv*2.-1.;o=vec4(skyCol(normalize(uRay[2].xyz+uRay[0].xyz*p.x+uRay[1].xyz*p.y)),1.);}`);
+prog('down',quadVS('0.'),`in vec2 uv;out vec4 o;uniform sampler2D uA;uniform vec4 uPx;
+vec3 s(float x,float y){vec3 c=texture(uA,uv+vec2(x,y)*uPx.xy).rgb;if(uPx.z>.5){c=clamp(c,0.,9.);float l=max(c.r,max(c.g,c.b));c*=max(l-1.05,0.)/((l+.01)*(1.+.12*l));}return c;}
+void main(){o=vec4((s(0.,0.)*4.+s(-1.,-1.)+s(1.,-1.)+s(-1.,1.)+s(1.,1.))/8.,1.);}`);
+prog('up',quadVS('0.'),`in vec2 uv;out vec4 o;uniform sampler2D uA;uniform vec4 uPx;
+vec3 s(float x,float y){return texture(uA,uv+vec2(x,y)*uPx.xy*.5).rgb;}
+void main(){o=vec4((s(-2.,0.)+s(2.,0.)+s(0.,2.)+s(0.,-2.)+2.*(s(-1.,1.)+s(1.,1.)+s(1.,-1.)+s(-1.,-1.)))/12.*uPx.w,1.);}`);
+prog('comp',quadVS('0.'),`in vec2 uv;out vec4 o;uniform sampler2D uA,uB,uTile;uniform vec4 uHz,uPx;uniform float uT;
+vec3 film(vec3 x){return clamp((x*(2.51*x+.03))/(x*(2.43*x+.59)+.14),0.,1.);}
+void main(){
+  vec2 q=(uv-uHz.xy)*vec2(uPx.z,1.);float k=uHz.w*exp(-dot(q,q)/(uHz.z*uHz.z));
+  vec2 w=texture(uTile,vec2(uv.x*uPx.z*1.6,uv.y*1.1-uT*.55)).rg-.5;
+  vec3 c=texture(uA,uv+w*k*.011).rgb+texture(uB,uv).rgb*.50;
+  q=uv-.5;c*=(1.-.34*dot(q,q))*.86;
+  float l=dot(c,vec3(.2126,.7152,.0722));vec3 a=film(c),b=clamp(c*(film(vec3(l)).x/max(l,1e-4)),0.,1.);
+  c=pow(mix(a,b,.30),vec3(1./2.2));
+  float n=fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(.06711056,.00583715))));
+  o=vec4(c+(n-.5)/200.,1.);
+}`);
+
+/* ---------- geometry ---------- */
+const buf=(d,t=gl.ARRAY_BUFFER)=>{const b=gl.createBuffer();gl.bindBuffer(t,b);gl.bufferData(t,d,gl.STATIC_DRAW);return b};
+const attr=(d,st,l,div)=>{buf(d);let o=0;for(const [i,n,ty] of l){gl.enableVertexAttribArray(i);gl.vertexAttribPointer(i,n,ty||gl.FLOAT,!!ty,st,o);if(div)gl.vertexAttribDivisor(i,div);o+=ty?n:n*4}};
+const geo=(streams,ix,inst)=>{const v=gl.createVertexArray();gl.bindVertexArray(v);for(const s of streams)attr(...s);if(ix)buf(new Uint32Array(ix),gl.ELEMENT_ARRAY_BUFFER);gl.bindVertexArray(null);const g={v,n:ix?ix.length:streams[0][0].byteLength/streams[0][1],ix:!!ix,inst};return g};
+const draw=(g,mode=gl.TRIANGLES,n=g.inst)=>{if(!cur.ok)return;gl.bindVertexArray(g.v);if(g.ix)n?gl.drawElementsInstanced(mode,g.n,gl.UNSIGNED_INT,0,n):gl.drawElements(mode,g.n,gl.UNSIGNED_INT,0);else n?gl.drawArraysInstanced(mode,0,g.n,n):gl.drawArrays(mode,0,g.n)};
+const gridI=(nu,nv,b=0,ix=[])=>{for(let j=0;j<nv;j++)for(let i=0;i<nu;i++){const a=b+j*(nu+1)+i,c=a+nu+1;ix.push(a,a+1,c+1,a,c+1,c)}return ix};
+const WALL=1.8,SHA=PI/3,YM=WALL+.34*SHA+1.66*(PI/2-SHA);
+const prof=y=>{if(y<WALL){const q=max(0,1-y/.16);return[1-.04*q*q,y,1,0]}let a=(y-WALL)/.34;if(a<SHA)return[.66+.34*cos(a),WALL+.34*sin(a),cos(a),sin(a)];a=SHA+(y-WALL-.34*SHA)/1.66;return[1.66*cos(a),WALL+.34*sin(SHA)-1.66*sin(SHA)+1.66*sin(a),cos(a),sin(a)]};
+const dome=(a,th)=>{const q=prof(YM-a),s=sin(th),c=cos(th);return{p:[q[0]*s,q[1],q[0]*c],n:[q[2]*s,q[3],q[2]*c]}};
+const gCake=(()=>{const nx=340,ny=220,d=new Float32Array((nx+1)*(ny+1)*8);let k=0;for(let j=0;j<=ny;j++){const y=j/ny*YM,q=prof(y);for(let i=0;i<=nx;i++){const u=i/nx*2-1,x=PI*(.42*u+.58*u*u*u),s=sin(x),c=cos(x);d.set([q[0]*s,q[1],max(q[0],0)*c,x,q[2]*s,q[3],q[2]*c,y],k);k+=8}}return geo([[d,32,[[0,4],[1,4]]]],gridI(nx,ny))})();
+const gCav=(()=>{const d=[];for(let j=0;j<=14;j++)for(let i=0;i<=44;i++)d.push(i/44,j/14);return geo([[new Float32Array(d),8,[[0,2]]]],gridI(44,14))})();
+const gEye=(()=>{const d=[];for(let j=0;j<=36;j++)for(let i=0;i<=52;i++){const a=i/52*2*PI,b=(j/36-.5)*PI;d.push(cos(b)*sin(a),sin(b),cos(b)*cos(a))}return geo([[new Float32Array(d),12,[[0,3]]]],gridI(52,36))})();
+/* 10 + 90 + 9900 candles */
+const PAL=['#ff3f7f','#35b6ff','#ffd23c','#5fd66b','#ff8a2b','#a46bff','#ffffff','#ff6fb5'].map(h=>lin(h).map(sqrt));
+const candles=[];
+for(let i=0;i<10;i++){const th=(9+36*i)*PI/180,q=dome(.68,th),x=[8,3,5,0,9,2,7,4,6,1];candles.push({...q,dir:nor(mix3(q.n,[0,1,0],.62)),len:.46,r:.031,c:PAL[i%6],cls:0,rk:q.p[0],gone:17.36+rnd()*.2})}
+candles.slice().sort((a,b)=>a.rk-b.rk).forEach((c,i)=>c.birth=.26+i*.095);
+for(let i=0,n=0;n<90;i++){const a=.95*sqrt((i+.5)/118),th=i*2.399963,q=dome(a,th);if(i>=118){const z=dome(rr(.1,.95),rr(0,7));Object.assign(q,z)}if(candles.slice(0,10).some(c=>hypot(...sub(c.p,q.p))<.075))continue;n++;candles.push({...q,dir:nor(mix3(q.n,[0,1,0],.5)),len:rr(.27,.35),r:.019,c:PAL[i%8],cls:1,birth:2.02+.48*a+rnd()*.14,gone:17.2+rnd()*.3})}
+for(let i=0;i<9900;i++){const a=min(1.0,1.0*sqrt((i+.5)/9900)+rr(-.004,.004)),th=i*2.399963,q=dome(max(a,.004),th);candles.push({...q,dir:nor(add(mix3(q.n,[0,1,0],.42),[rr(-.07,.07),0,rr(-.07,.07)])),len:rr(.17,.27),r:rr(.0072,.0092),c:PAL[floor(rnd()*8)],cls:2,birth:3.88+.95*(.5-.5*q.p[2])+rnd()*.24,gone:17.0+rnd()*.42})}
+const clumps=[];for(let i=0;i<104;i++){const q=dome(.97*sqrt((i+.5)/104),i*2.399963+.4);clumps.push({p:q.p,s:rnd()})}
+const candleMesh=(N,full)=>{const v=[],ix=[],ring=(r,h,e,u,k)=>{const b=v.length/6;for(let i=0;i<=N;i++){const a=i/N*2*PI;v.push(sin(a)*r,h,cos(a)*r,e,u,k)}return b},R=l=>{let p=-1;for(const q of l){const b=ring(...q);if(p>=0)for(let i=0;i<N;i++)ix.push(p+i,p+i+1,b+i+1,p+i,b+i+1,b+i);p=b}};
+  R([[1,0,0,0,0],[1,1,-.008,0,0]]);R(full?[[1,1,-.008,.35,0],[.82,1,0,1,0],[.3,1,-.006,1,0],[.02,1,-.008,1,0]]:[[1,1,-.008,.6,0],[.02,1,0,1,0]]);if(full)R([[.17,1,-.01,0,1],[.14,1,.024,0,1.9],[.13,1,.034,0,2],[.01,1,.036,1,2]]);return[new Float32Array(v),ix]};
+const cInst=l=>{const d=new Float32Array(l.length*16);l.forEach((c,i)=>d.set([...c.p,c.len,...c.dir,c.birth,...c.c,c.r,rnd(),c.cls,c.gone,rnd()],i*16));return d},cAt=[[2,4],[3,4],[4,4],[5,4]];
+const gCan=[[16,1,0,100],[5,0,100,10000]].map(([n,f,a,b])=>{const[m,ix]=candleMesh(n,f),l=candles.slice(a,b);return geo([[m,24,[[0,4],[1,2]]],[cInst(l),64,cAt,1]],ix,l.length)});
+const gFlame=(()=>{const s=[];for(let i=0;i<=9;i++)s.push(i/9,-1,i/9,1);const l=candles.filter((c,i)=>i<100||i%2===0),d=new Float32Array(l.length*16);l.forEach((c,i)=>{let b=0,bd=9;clumps.forEach((q,j)=>{const e=hypot(q.p[0]-c.p[0],q.p[2]-c.p[2]);if(e<bd){bd=e;b=j}});d.set([...c.p,c.len,...c.dir,c.birth,...clumps[b].p,clumps[b].s,rnd(),c.cls,c.gone,rnd()],i*16)});return geo([[new Float32Array(s),8,[[0,2]]],[d,64,[[1,4],[2,4],[3,4],[4,4]],1]],null,l.length)})();
+const gNone=gl.createVertexArray();const fsq=()=>{if(!cur.ok)return;gl.bindVertexArray(gNone);gl.drawArrays(gl.TRIANGLES,0,3)};
+/* surfaces from formulas: position 3f, normal 3f, colour+roughness 4b, metal/subsurface/coat/occlusion 4b */
+const Mesh=()=>({f:[],b:[],ix:[],n:0});
+const surf=(m,nu,nv,f,col,mat,o={})=>{
+  const base=m.n,T=o.m,c=q=>T?xf(T,q):q;
+  for(let j=0;j<=nv;j++)for(let i=0;i<=nu;i++){
+    const u=i/nu,v=j/nv,w=cl(v,.004,.996),p=c(f(u,v)),a=c(f(u-.0015,w)),b=c(f(u+.0015,w)),d=c(f(u,w-.003)),e=c(f(u,w+.003));let n=nor(cross(sub(b,a),sub(e,d)));if(o.rev)n=mul(n,-1);
+    const C=typeof col==='function'?col(u,v,p):col,Q=typeof mat==='function'?mat(u,v,p):mat;m.f.push(...p,...n);m.b.push(...[0,1,2].map(k=>Math.round(sqrt(cl(C[k]))*255)),Math.round(C[3]*255),...Q.map(x=>Math.round(cl(x)*255)));m.n++}
+  const ix=gridI(nu,nv,base,[]);if(o.rev)for(let i=0;i<ix.length;i+=3){const t=ix[i];ix[i]=ix[i+1];ix[i+1]=t}for(const i of ix)m.ix.push(i);return m};
+const bake2=m=>{const d=new ArrayBuffer(m.n*32),f=new Float32Array(d),b=new Uint8Array(d);for(let i=0;i<m.n;i++){for(let k=0;k<6;k++)f[i*8+k]=m.f[i*6+k];for(let k=0;k<8;k++)b[i*32+24+k]=m.b[i*8+k]}return geo([[d,32,[[0,3],[1,3],[2,4,gl.UNSIGNED_BYTE],[3,4,gl.UNSIGNED_BYTE]]]],m.ix)};
+const TAU=2*PI,ball=(c,r)=>{const R=r.length?r:[r,r,r];return(u,v)=>{const a=u*TAU,b=(v-.5)*PI;return[c[0]+R[0]*sin(a)*cos(b),c[1]+R[1]*sin(b),c[2]+R[2]*cos(a)*cos(b)]}};
+const lathe=pts=>(u,v)=>{const s=v*(pts.length-1),i=min(floor(s),pts.length-2),t=s-i,a=u*TAU,r=mix(pts[i][0],pts[i+1][0],t),y=mix(pts[i][1],pts[i+1][1],t);return[r*sin(a),y,r*cos(a)]};
+const smooth=(p,n)=>{const o=[];for(let i=0;i<=n;i++){const s=i/n*(p.length-1),k=min(floor(s),p.length-2),t=s-k,g=j=>p[cl(j,0,p.length-1)],a=g(k-1),b=g(k),c=g(k+1),d=g(k+2);o.push(b.map((_,q)=>.5*(2*b[q]+(c[q]-a[q])*t+(2*a[q]-5*b[q]+4*c[q]-d[q])*t*t+(3*b[q]-a[q]-3*c[q]+d[q])*t*t*t)))}return o};
+const tube=(path,up=[0,1,0])=>{const n=path.length-1,fr=[];path.forEach((p,i)=>{const t=nor(sub(path[min(n,i+1)],path[max(0,i-1)])),q=i?fr[i-1][0]:cross(up,t),x=nor(sub(q,mul(t,dot(q,t))));fr.push([x,cross(t,x)])});return(u,v)=>{const s=v*n,i=min(floor(s),n-1),t=s-i,a=-u*TAU,p=path[i].map((q,k)=>mix(q,path[i+1][k],t)),x=mix3(fr[i][0],fr[i+1][0],t),y=mix3(fr[i][1],fr[i+1][1],t);return add(p,add(mul(x,cos(a)*p[3]),mul(y,sin(a)*p[3])))}};
+const GOLD=[.98,.60,.17],gold=(r,k=1)=>[...mul(GOLD,k),r],MET=[1,0,0,1];
+/* golden plate and golden ball, as in the tale */
+const gPlate=bake2(surf(Mesh(),110,46,lathe(smooth([[1.02,-.10],[1.16,-.092],[1.30,-.03],[1.455,.052],[1.475,.066],[1.462,.078],[1.40,.060],[1.26,.012],[1.12,-.006],[.90,-.008],[.02,-.008]],46)),gold(.20),MET));
+const gBall=bake2(surf(Mesh(),44,30,ball([0,0,0],1),gold(.13),MET));
+/* piped cream round the foot */
+const gCream=(()=>{const m=Mesh();for(let i=0;i<25;i++){const a=(i+.5)/25*TAU,s=1+.08*sin(i*3.7),T=trs([1.035*sin(a),.0,1.035*cos(a)],[.30,a,.0],s);surf(m,40,12,(u,v)=>{const t=u*TAU,r=.142*pow(cos(v*PI/2),.72)*(.86+.17*abs(cos(t*3.5+v*2.6)))+.001,y=-.012+.185*pow(v,.9);return[r*sin(t),y,r*cos(t)]},(u,v)=>[.70,.64,.56,.42],(u,v)=>[0,.9,.18,.55+.45*v],{m:T})}return bake2(m)})();
+const gCloth=(()=>{const m=Mesh(),R=2.95,w=(a,k)=>1+k*(.045*sin(a*17)+.03*sin(a*29+1)),c=[.70,.69,.67,.8];surf(m,120,22,(u,v)=>{const a=u*TAU,r=R*(1-v)*1.0+.001;return[r*sin(a),-.105,r*cos(a)]},c,[0,0,0,1]);surf(m,240,16,(u,v)=>{const a=u*TAU,k=1-v,b=min(k*6,1),r=(R+.07*sin(b*PI/2)+.16*k)*w(a,k*k);return[r*sin(a),-.105-.07*(1-cos(b*PI/2))-2.4*k*k*.9-k*.3,r*cos(a)]},c,(u,v)=>[1,0,0,.35+.65*v]);return bake2(m)})();
+/* false teeth: upper and lower half, one gold canine */
+const teeth=up=>{
+  const m=Mesh(),A=.52,B=.43,s=up?1:-1,W=[.108,.088,.094,.088,.088,.108,.100],H=up?[.172,.158,.170,.152,.146,.138,.128]:[.142,.140,.150,.142,.138,.130,.122];
+  const at=l=>{let a=0,q=0;while(q<l&&a<1.6){q+=hypot(A*cos(a),B*sin(a))*.004;a+=.004}return a};
+  for(const g of[-1,1]){let l=0;W.forEach((w0,i)=>{const w=w0*(up?1:.93),a=g*at(l+w/2);l+=w;const y=atan2(sin(a)/A,cos(a)/B),h=H[i],mo=i>4?1.5:1,go=up&&g<0&&i===2,T=trs([A*sin(a),s*(h*.62+.003)+.07*sin(a)*sin(a),B*cos(a)-.004*i],[-.05*s,y,.02*g*s],1),P=(x,e)=>Math.sign(x)*pow(abs(x)+1e-6,e);
+    surf(m,20,14,(u,v)=>{const p=u*TAU,q=(v-.5)*PI,c=P(cos(q),.42),k=(v-.5)*2*s,n=1-.10*max(k,0)-.06*max(-k,0);return[w*.497*c*P(sin(p),.62)*n,h*.62*P(sin(q),.55),.050*mo*c*P(cos(p),.75)*(1+.25*k)]},
+      go?gold(.12):(u,v)=>{const k=s>0?v:1-v;return[...mix3([.73,.69,.59],[.60,.46,.25],ss(.35,.95,k)*.85),.22]},go?MET:(u,v)=>[0,.5,.75,mix(1,.45,ss(.45,.95,s>0?v:1-v))],{m:T})})}
+  surf(m,150,18,(u,v)=>{const a=(u*2-1)*1.50,p=-v*TAU,sc=.012*cos(a*20.4),c=cos(p),q=sin(p),E=sqrt(max(1-pow(max((abs(a)-1.36)/.14,0),2),.0004)),y=.205+(q<0?.075+sc:.085)*q*E,r=.074*c*E,n=nor([sin(a)/A,0,cos(a)/B]);return[A*sin(a)*.985+n[0]*r,s*y+.07*sin(a)*sin(a),B*cos(a)-.005+n[2]*r]},[.72,.115,.135,.24],[0,.8,.9,.95],{rev:up});
+  return bake2(m)};
+const gUp=teeth(true),gLo=teeth(false);
+/* a dented crown */
+const gCrown=(()=>{const m=Mesh(),R=.47,h=a=>{const t=abs(((a/TAU*5)%1+1)%1-.5)*2;return .19+.27*pow(t,1.25)},r=(a,y)=>R*(1+.20*y+.012*sin(a*3+1));
+  const f=k=>(u,v)=>{const a=u*TAU,y=v*h(a),q=r(a,y)-k;return[q*sin(a),y,q*cos(a)*.92]};surf(m,150,12,f(0),gold(.22),MET);surf(m,150,12,f(.028),gold(.30,.8),[1,0,0,.6],{rev:1});
+  const ring=(y,b)=>surf(m,90,8,(u,v)=>{const a=u*TAU,q=v*TAU,d=r(a,y)+.004+b*cos(q);return[d*sin(a),y+b*sin(q),d*cos(a)*.92]},gold(.16),MET);ring(.012,.030);ring(.165,.022);
+  for(let i=0;i<5;i++){const a=(i)/5*TAU,y=h(a),q=r(a,y)-.012;surf(m,16,12,ball([q*sin(a),y+.035,q*cos(a)*.92],.054),gold(.12),MET);const d=r(a,.09)+.012,g=i%2?[.03,.09,.62]:[.66,.012,.03];surf(m,18,12,ball([d*sin(a),.088,d*cos(a)*.92],[.050,.056,.050]),[...g,.08],[0,.9,1,1]);const e=a+TAU/10,d2=r(e,.09)+.006;surf(m,12,8,ball([d2*sin(e),.088,d2*cos(e)*.92],.026),[.82,.80,.76,.15],[0,.6,1,1])}
+  return bake2(m)})();
+/* tongue */
+const gTongue=bake2(surf(Mesh(),36,24,(u,v)=>{const p=ball([0,0,0],[.25,.105,.34])(u,v);p[1]-=.045*exp(-p[0]*p[0]/.004)*(p[1]>0?1:0)*ss(-.3,.1,p[2]);return p},[.74,.085,.12,.30],[0,.9,.9,.8]));
+/* frog: head grid, throat, body, arms */
+const gHead=(()=>{const d=[],nx=300,ny=210;for(let j=0;j<=ny;j++)for(let i=0;i<=nx;i++){const s=i/nx*2-1,q=j/ny*2-1;d.push(.5+.5*(.38*s+.62*s*s*s),.5+.5*(.72*q+.28*q*q*q))}return geo([[new Float32Array(d),8,[[0,2]]]],gridI(nx,ny))})();
+const hide=(l)=>{const d=[],ix=[];let b=0;for(const[nu,nv,f,k]of l){for(let j=0;j<=nv;j++)for(let i=0;i<=nu;i++){const u=i/nu,v=j/nv,w=cl(v,.004,.996),p=f(u,v),n=nor(cross(sub(f(u+.002,w),f(u-.002,w)),sub(f(u,w+.003),f(u,w-.003))));d.push(...p,typeof k==='function'?k(p,n):k,...n)}gridI(nu,nv,b,ix);b+=(nu+1)*(nv+1)}return geo([[new Float32Array(d),28,[[0,4],[1,3]]]],ix)};
+const gSac=hide([[64,44,ball([0,0,0],1),p=>.9]]);
+const gBody=hide([[70,50,(u,v)=>{const p=ball([0,0,0],[2.25,2.75,1.6])(u,v),k=1+.10*exp(-pow((p[1]+1.2)/.5,2))+.05*exp(-pow((p[1]+.1)/.4,2));return[p[0]*k,p[1],p[2]*k]},(p,n)=>ss(-.1,.75,n[2])*(1-ss(1.0,1.9,abs(p[0])))]]);
+const hand=s=>{const S=q=>[q[0]*s,q[1],q[2],q[3]],T=(p,n)=>tube(smooth(p.map(S),n),[0,1,0]),l=[[26,34,T([[1.58,.08,.16,.10],[1.62,.14,.0,.20],[1.76,.36,-.36,.215],[1.98,.80,-.92,.25],[1.95,1.42,-1.62,.36],[1.62,1.98,-2.35,.46],[1.05,2.25,-3.0,.36],[.6,2.2,-3.3,.05]],34),.15],[36,24,ball([1.60*s,.07,.10],[.29,.165,.32]),.1]];
+  for(const[x,z,b]of[[.98,.42,.06],[1.22,.80,.12],[1.60,.93,.14],[1.98,.72,.10]])l.push([18,22,T([[1.60,.07,.06,.10],[mix(1.60,x,.4),.10+b,mix(.1,z,.42),.088],[mix(1.60,x,.75),.04+b*.6,mix(.1,z,.78),.072],[x,-.025,z,.078]],22),.1],[24,18,ball([x*s,-.032,z],[.125,.080,.125]),.45]);return hide(l)};
+const gHandL=hand(-1),gHandR=hand(1);
+const gBrow=(()=>{const s=[],d=[];for(let i=0;i<=6;i++)s.push(i/6,-1,i/6,1);const Z=nor([.20,-.08,1]),X=nor(cross([0,1,0],Z)),Y=cross(Z,X);for(const g of[-1,1])for(let i=0;i<95;i++){const a=rr(-1.0,1.05),e=rr(.80,1.16)-.13*a*a,l=nor([sin(a)*cos(e),sin(e),cos(a)*cos(e)]),n=add(add(mul(X,l[0]),mul(Y,l[1])),mul(Z,l[2])),r=add([.98,.80,.42],mul(n,.595)),dr=nor(add(mul(n,.95),[a*.55+rr(-.25,.35),rr(.05,.55),rr(.1,.6)]));d.push(g*r[0],r[1],r[2],rr(.26,.60)*(1+.35*a),g*dr[0],dr[1],dr[2],rnd())}return geo([[new Float32Array(s),8,[[0,2]]],[new Float32Array(d),32,[[1,4],[2,4]],1]],null,190)})();
+/* sprinkles, crumbs and drops */
+const gBit=(()=>{
+  const v=[],ix=[],N=7,R=[[0,-1],[.62,-.90],[1,-.68],[1,.68],[.62,.90],[0,1]];R.forEach(([r,z])=>{for(let i=0;i<=N;i++){const a=-i/N*TAU,n=nor([r*cos(a),r*sin(a),abs(z)>.7?z*1.6:0]);v.push(r*cos(a),r*sin(a),z,...n)}});gridI(N,5,0,ix);
+  const l=[],put=(p,k,vel,t,ax,len,c,rad,life,spin,fl)=>l.push(...p,k,...vel,t,...ax,len,...c,rad,rnd(),life,spin,fl),SP=['#ff2f6d','#ffcf2e','#27a7ff','#56d364','#ff7a1f','#9a5cff','#ffffff'].map(lin),any=()=>SP[floor(rnd()*7)],ICE=[.68,.045,.15],CR=[.84,.78,.66],tan=n=>nor(cross(n,nor([rr(-1,1),rr(-1,1),rr(-1,1)])));
+  for(let i=0;i<230;i++){const a=.99*sqrt(rnd()),th=rnd()*TAU,q=dome(a,th),o=add(mul(q.n,1),[0,.6,0]);put(add(q.p,mul(q.n,.038)),0,[o[0]*rr(.5,1.7)+rr(-.3,.3),rr(1.6,3.6),o[2]*rr(.5,1.7)+rr(-.1,.5)],3.90+.95*(.5-.5*q.p[2])+rnd()*.10,tan(q.n),rr(.040,.056),any(),.0155,2.4,rr(6,16),-.085)}
+  for(let i=0;i<250;i++){const s=i%5===0,a=rnd()*TAU,r=s?rr(1.17,1.36):rr(1.55,2.6),y=s?.03+.10*max(0,r-1.2):-.088,k=i%4===1?3:1,an=rnd()*TAU;put([r*sin(a),y,r*cos(a)],k,[0,0,0],k===3?10.55+rnd()*1.1:999,[sin(an),0,cos(an)],rr(.040,.060),any(),.0165,rr(.7,1.1),rr(8,20),0)}
+  candles.slice(0,100).forEach((c,i)=>{for(let k=0;k<(i<10?9:3);k++){const a=rnd()*TAU,s=i<10?1:.7;put(add(c.p,mul(c.n,.03)),2,[sin(a)*rr(.3,1.1)*s,rr(1.2,3.0)*s,cos(a)*rr(.3,1.1)*s+.2],c.birth-.02+rnd()*.05,nor([rr(-1,1),rr(-1,1),rr(-1,1)]),rr(.022,.044),k%3?any():CR,rr(.0125,.0165),rr(.8,1.2),rr(5,15),-.09)}});
+  for(let i=0;i<300;i++){const c=candles[100+floor(rnd()*9900)],a=rnd()*TAU;put(add(c.p,mul(c.n,.03)),2,[c.n[0]*1.2+sin(a)*rr(.2,1.2),rr(1.4,3.8),c.n[2]*1.2+cos(a)*rr(.2,1.2)],c.birth,nor([rr(-1,1),rr(-1,1),rr(-1,1)]),rr(.020,.044),i%4?any():CR,rr(.012,.016),rr(.9,1.4),rr(5,18),-.09)}
+  for(let i=0;i<190;i++){const a=rr(-1.3,1.3),q=dome(rr(.55,1.05),a);put(add(q.p,mul(q.n,.05)),2,[sin(a)*rr(.8,2.8),rr(-.3,2.3),cos(a)*rr(1.4,5.6)],12.40+rnd()*.75,nor([rr(-1,1),rr(-1,1),rr(-1,1)]),rr(.016,.044),i%3?any():ICE,rr(.012,.022),rr(1.0,1.6),rr(5,18),-.09)}
+  for(let i=0;i<60;i++){const a=rr(-1.2,1.2);put([.52*sin(a),.66+rr(-.1,.1),1.02],2,[sin(a)*rr(.7,2.2),rr(.4,2.6),rr(.6,2.4)],13.86+rnd()*.04,nor([rr(-1,1),rr(-1,1),rr(-1,1)]),rr(.010,.028),i%2?CR:[.40,.030,.028],rr(.010,.022),rr(.8,1.3),rr(5,18),-.09)}
+  return geo([[new Float32Array(v),24,[[0,3],[1,3]]],[new Float32Array(l),80,[[2,4],[3,4],[4,4],[5,4],[6,4]],1]],ix,l.length/20)})();
+const gSoft=(()=>{const d=[],add4=(k,n)=>{for(let i=0;i<n;i++)d.push(rnd(),rnd(),rnd(),rnd(),k)};add4(1,30);add4(2,70);add4(0,170);add4(3,46);add4(4,1);return geo([[new Float32Array([-1,-1,1,-1,-1,1,1,1]),8,[[0,2]]],[new Float32Array(d),20,[[1,4],[2,1]],1]],null,d.length/5)})();
+
+
+/* ---------- the story: every pose is a pure function of the loop time ---------- */
+const CW=2*PI/26;
+const dripJ=[...Array(26).keys()].map(()=>rr(-.25,.25)),dripW=dripJ.map(()=>rr(.040,.068)),dripX=dripJ.map((o,j)=>(j+.5+o)*CW-PI),dripR=dripX.map(()=>[rnd(),rnd(),rnd()]);
+const BEADS=[[.03,5.5,1.0,.040],[-.62,5.65,.60,.043],[.66,5.85,.66,.041],[-.12,6.25,1.05,.032],[.84,6.3,.52,.036],[-.82,6.6,.56,.038],[.10,6.95,1.0,.036],[-.68,7.5,.70,.034],[.64,8.3,.62,.038],[-.02,9.0,1.0,.038]];
+const POPS=[...Array(10).keys()].map(i=>.26+i*.095),THUD=[7.3,7.95,8.62];
+const bump=(t,a,b,e=.18)=>ss(a,a+e,t)*(1-ss(b-e,b,t));
+const cake=t=>{
+  const S={},melt=ss(5.35,8.0,t)*(1-ss(16.9,17.8,t));
+  let eu=K(t,[0,.150,1.02,.155,1.24,.009,1.78,.009,1.95,.195,2.36,.205,2.62,.082,3.8,.078,4.08,.215,4.75,.215,5.35,.070,7.2,.078,7.36,.215,10.3,.205,10.9,.10,12.2,.085,12.45,.012,13.0,.012,13.14,.215,13.84,.215,13.92,.012,14.12,.200,14.55,.195,14.78,.009,15.75,.009,15.95,.165,17,.150,18,.150]);
+  let el=K(t,[0,.135,1.02,.135,1.24,.009,1.78,.009,1.95,.16,2.36,.16,2.62,.052,3.8,.05,4.08,.17,4.75,.17,5.35,.040,7.2,.05,7.36,.17,10.3,.165,10.9,.06,12.2,.05,12.45,.012,13.0,.012,13.14,.17,13.84,.17,13.92,.012,14.12,.16,14.55,.15,14.78,.009,15.75,.009,15.95,.14,18,.135]);
+  const bk=1-max(bump(t,.02,.16,.06),bump(t,8.95,9.12,.07),bump(t,16.35,16.52,.07))*.94;eu=max(eu*bk,.009);el=max(el*bk,.009);
+  const hap=bump(t,1.04,1.95,.2)+bump(t,14.58,15.95,.2),sq=bump(t,2.4,4.05,.25)+bump(t,5.0,7.35,.3)+bump(t,10.6,12.5,.3),shut=bump(t,12.3,13.12,.14)+bump(t,13.82,14.1,.08);
+  const eb=-.115*hap+.02*sq+.05*shut,pf=cl(hap+sq*.9+shut),wor=K(t,[0,0,2.3,0,2.7,.10,3.8,.14,4.1,.05,4.9,.1,5.4,.34,7.2,.38,7.4,.12,8.6,.18,10.4,.16,11,.34,12.4,.42,13.1,.05,14,0,18,0]),up=K(t,[0,0,1.05,0,1.25,.055,1.9,.02,2.1,.085,2.6,.02,3.8,.02,4.1,.115,4.8,.10,5.4,-.015,7.2,-.01,7.38,.12,10.3,.09,10.9,-.02,12.4,-.05,13.1,.12,13.9,.03,14.2,.10,14.8,.05,16,.03,18,0]);
+  S.eye=[];S.br=[];
+  for(const s of[-1,1]){S.eye.push([s*.37,1.265,.205,s*(.10*hap-.08*wor)]);S.br.push([s*(.385-.03*wor),1.632+up+(s>0?.012:0)*sq,-s*(wor*.95+.05-.25*hap),1.3-.9*cl(wor*2)])}
+  for(let i=0;i<2;i++)S.eye.push([eu*(i?1:1-.12*sq),el,eb,pf]);
+  const trem=(bump(t,5.4,7.3)+.8*bump(t,2.6,3.9))*.006*sin(t*38);
+  S.mo=[[trem*2,K(t,[0,.66,13,.66,13.8,.70,14.1,.655,18,.66]),K(t,[0,.27,1.02,.27,1.22,.38,1.8,.37,2.0,.20,2.22,.11,2.5,.12,2.72,.19,3.85,.19,4.1,.135,4.8,.15,5.3,.25,6.2,.22,7.25,.22,7.4,.10,8.5,.13,9.2,.17,10.4,.17,10.9,.125,12.2,.12,12.45,.29,12.95,.27,13.2,.30,13.7,.47,13.86,.48,13.93,.50,14.2,.55,16.65,.55,16.95,.36,17.6,.27]),K(t,[0,2,13.7,2.1,14.2,2.7,16.7,2.7,17,2])],
+    [K(t,[0,.009,1.02,.009,1.22,.04,1.8,.04,2.0,.009,2.22,.06,2.5,.06,2.72,.022,3.85,.024,4.1,.10,4.8,.11,5.3,.055,6.2,.022,7.25,.022,7.4,.07,8.5,.08,9.2,.11,10.4,.10,10.9,.13,12.2,.14,12.45,.018,12.95,.016,13.2,.13,13.7,.235,13.86,.24,13.93,.09,14.2,.155,16.65,.155,16.95,.010,18,.009]),
+     K(t,[0,.009,1.02,.009,1.22,.235,1.8,.215,2.0,.012,2.22,.09,2.5,.09,2.72,.03,3.85,.034,4.1,.15,4.8,.16,5.3,.10,6.2,.030,7.25,.028,7.4,.08,8.5,.13,9.2,.20,10.4,.18,10.9,.11,12.2,.12,12.45,.018,12.95,.016,13.2,.20,13.7,.33,13.86,.34,13.93,.10,14.2,.185,16.65,.185,16.95,.010,18,.009]),
+     K(t,[0,.085,1.02,.085,1.22,.115,1.8,.11,2.0,.05,2.22,0,2.5,0,2.72,-.03,3.85,-.035,4.1,0,4.8,-.01,5.3,-.06,7.25,-.065,7.4,-.01,9,0,12.2,0,12.45,-.055,12.95,-.06,13.2,.02,13.86,.03,14.2,.135,16.65,.135,17,.10,18,.085]),K(t,[0,.030,5.3,.034,7,.034,12.3,.03,12.5,.045,13.1,.03,18,.030])]];
+  const smile=bump(t,1.05,1.95,.2)*.9+ss(13.95,14.25,t)*(1-ss(16.7,17.5,t));
+  S.ch=[.88+.055*smile+.03*sq,.038+.055*smile+.03*sq+.03*shut,.030*smile+.012,mix(.017,.034,cl(hap*1.15+shut*.6))];
+  S.look=[K(t,[0,0,2.3,0,5.9,0,6.2,-1.3,6.7,-1.3,6.95,1.4,7.2,1.4,7.42,-1.6,7.8,-1.6,8.05,1.7,8.4,1.6,8.7,0,18,0]),K(t,[0,1.75,2.0,1.75,2.2,3.6,3.9,4.3,4.2,4.9,5.6,4.6,7.2,4.3,7.4,2.0,8.3,2.4,8.8,5.6,10.4,5.2,12.4,5.2,13.05,4.6,13.35,3.6,13.8,1.9,14.1,1.7,18,1.75])];
+  S.dr=dripX.map((x,j)=>{const[a,b,c]=dripR[j],ax=abs(x),base=1.985-mix(.10,.30,a),far=ax<.13?1.10:ax<.64?1.70:mix(1.0,1.36,b),m=sm(cl(melt*1.35-c*.35));return[dripJ[j],ax<1.3?(ax>.13&&ax<.64?max(base,1.75):base)*(1-m)+far*m:base-.10*m,dripW[j],0]});
+  S.bd=BEADS.map(([x,t0,end,r],i)=>{const q=(t-t0)/2.6;if(q<=0||q>=1.08)return[0,-9,0,.1];const s=q+.035*sin(q*21+i),y=mix(1.93,end,cl(s));return[x+.018*sin(y*9+i*2),y,r*ss(0,.12,q)*(1-ss(.98,1.08,q)),.07+.13*abs(cos(q*10+i))]});
+  /* weight: pops, thuds, the pull of the breath, the blast, the catch */
+  let y=0,lx=0,lz=0,tw=0,lift=0;
+  POPS.forEach((p,i)=>{y+=boing(t,p,-.018,24,7);lx+=boing(t,p,(i-4.5)*.004,20,6)});
+  y+=boing(t,2.05,-.075,17,4.5)+boing(t,4.0,-.05,15,3)+boing(t,5.35,-.09,14,3.2)+boing(t,12.32,-.13,13,3)+boing(t,13.87,-.24,17,4.6)+boing(t,16.95,-.05,16,5)+.008*sin(t*TAU/3);
+  THUD.forEach((p,i)=>{y+=boing(t,p,-.09-.05*i,18,4.2);lx+=boing(t,p,(i%2?-1:1)*.09,15,3.2);lift+=.05*(1+i*.4)*max(0,sin(cl((t-p-.02)/.24)*PI))});
+  const suck=ss(10.5,11.9,t)*(1-ss(12.28,12.42,t)),blow=ss(12.30,12.44,t)*(1-ss(13.15,13.75,t));
+  y+=.075*suck+.012*suck*sin(t*33)-.05*blow;lz+=-.10*suck+.16*blow+.015*blow*sin(t*41)-.13*bump(t,13.2,13.95,.3)-.03*bump(t,8.6,10.6,.5);lx+=.02*sin(t*TAU/4.5)+.012*blow*sin(t*37);tw+=.05*sin(t*1.1)*bump(t,14.3,16.8,.5)+boing(t,14.3,.12,9,2.6);
+  S.df=[1+y,1/sqrt(1+y),lx,lz];S.df2=[0,lift,0,tw];S.suck=suck;S.blow=blow;
+  S.dense=ss(4.1,5.1,t)*(1-ss(17,17.4,t));S.merge=ss(5.0,5.75,t)*(1-ss(16.75,17.1,t));
+  S.hair=.45+K(t,[0,0,5.0,0,5.62,1.02,6.1,.72,12.4,.72,13.2,.5,13.9,.86,14.3,1.0,15,.78,18,.7]);
+  const fk=1+.10*sin(t*23)+.07*sin(t*37.7);
+  S.fire=(.10*ss(.3,1.2,t)+.22*ss(2.1,2.6,t)+.5*S.dense+2.3*S.merge)*(1-ss(16.8,17.3,t))*fk;S.melt=melt;
+  return S};
+
+/* ---------- render loop ---------- */
+let W=0,H=0,ms=null,res=null,bl=[],scale=1;
+const smp=HDR?min(4,(gl.getInternalformatParameter(gl.RENDERBUFFER,gl.RGBA16F,gl.SAMPLES)||[4])[0]||0):4,CF=HDR?gl.RGBA16F:gl.RGBA8;
+const resize=()=>{
+  const d=min(window.devicePixelRatio||1,2,sqrt(2.3e6/max(1,cv.clientWidth*cv.clientHeight)))*scale,w=max(2,Math.round(cv.clientWidth*d)),h=max(2,Math.round(cv.clientHeight*d));if(w===W&&h===H)return;W=w;H=h;cv.width=w;cv.height=h;
+  if(ms){gl.deleteFramebuffer(ms.f);gl.deleteRenderbuffer(ms.c);gl.deleteRenderbuffer(ms.z);gl.deleteFramebuffer(res.f);gl.deleteTexture(res.t);bl.forEach(b=>{gl.deleteFramebuffer(b.f);gl.deleteTexture(b.t)})}
+  const rb=f=>{const r=gl.createRenderbuffer();gl.bindRenderbuffer(gl.RENDERBUFFER,r);gl.renderbufferStorageMultisample(gl.RENDERBUFFER,smp,f,w,h);return r};
+  ms={f:gl.createFramebuffer(),c:rb(CF),z:rb(gl.DEPTH_COMPONENT24)};gl.bindFramebuffer(gl.FRAMEBUFFER,ms.f);gl.framebufferRenderbuffer(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.RENDERBUFFER,ms.c);gl.framebufferRenderbuffer(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.RENDERBUFFER,ms.z);
+  const t=tex(w,h,CF);res={t,f:fbo(t)};bl=[];let a=w,b=h;for(let i=0;i<6;i++){a=max(2,a>>1);b=max(2,b>>1);const q=tex(a,b,CF);bl.push({t:q,f:fbo(q),w:a,h:b})}
+};
+const shT=tex(SHADOW,SHADOW,gl.DEPTH_COMPONENT24,{cmp:1}),shF=fbo(null,shT);
+const FOV=46*PI/180;let T=0,last=0,sum=0,cnt=-25,first=0,fix=false;
+const frame=now=>{
+  requestAnimationFrame(frame);
+  const ms=last?now-last:0,dt=min(ms/1000,.05);last=now;T=(T+dt)%LOOP;
+  if(ms<250&&!fix&&++cnt>0){sum+=ms;if(cnt===50){const a=sum/cnt;sum=cnt=0;if(a>19.5){first=first||a;if(scale>.46)scale*=a>32?.72:.86;else{fix=true;if(a>first*.9)scale=1}}}}
+  picture();
+};
+const picture=()=>{
+  resize();const S=cake(T),asp=W/H,C=camera(T),d=max(C.w/2/(Math.tan(FOV/2)*asp),C.h/2/Math.tan(FOV/2));
+  const eye=add(C.c,mul([sin(C.az)*cos(C.el),sin(C.el),cos(C.az)*cos(C.el)],d)),VM=look(eye,C.c,nor([C.roll,1,0]));
+  const SD=nor([-.74,.86,.62]),sc=C.sz,sv=mm(ortho(sc,sc,1,24),look(add(C.sc,mul(SD,12)),C.sc,[0,1,0]));
+  const tf=Math.tan(FOV/2),R=new Float32Array(16);for(let i=0;i<3;i++){R[i]=VM[i*4]*tf*asp;R[4+i]=VM[i*4+1]*tf;R[8+i]=-VM[i*4+2]}
+  Object.assign(G,{uVP:mm(persp(FOV,asp,.3,60),VM),uRay:R,uCam:eye,uSVP:sv,uShS:.013/(2*sc),uT:T,uFire:[0,2.62+.35*S.merge,.12,S.fire],uDf:S.df,uDf2:S.df2,uEye:S.eye.flat(),uMo:S.mo.flat(),uBr:S.br.flat(),uCh:S.ch,uBd:S.bd.flat(),uDr:S.dr.flat(),uDense:S.dense,uMerge:S.merge,uFl:[S.merge,S.hair,S.suck,S.blow],uMouth:[0,4.2,-.2]});
+  /* sun's view */
+  gl.bindFramebuffer(gl.FRAMEBUFFER,shF);gl.viewport(0,0,SHADOW,SHADOW);gl.disable(gl.BLEND);gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LEQUAL);gl.depthMask(true);gl.clear(gl.DEPTH_BUFFER_BIT);gl.disable(gl.CULL_FACE);gl.enable(gl.POLYGON_OFFSET_FILL);gl.polygonOffset(1.5,2);
+  scene(S,true);gl.disable(gl.POLYGON_OFFSET_FILL);
+  /* camera's view */
+  gl.bindFramebuffer(gl.FRAMEBUFFER,ms.f);gl.viewport(0,0,W,H);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);bindT(0,shT);
+  scene(S,false);use(P.sky);fsq();
+  gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);
+  if(T>.2&&T<17.9){use(P.flame);draw(gFlame,gl.TRIANGLE_STRIP,T<2?10:T<3.9?100:gFlame.inst)}
+  soft(S);gl.depthMask(true);gl.disable(gl.BLEND);gl.disable(gl.DEPTH_TEST);
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER,ms.f);gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,res.f);gl.blitFramebuffer(0,0,W,H,0,0,W,H,gl.COLOR_BUFFER_BIT,gl.NEAREST);
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER,ms.f);gl.invalidateFramebuffer(gl.READ_FRAMEBUFFER,[gl.COLOR_ATTACHMENT0,gl.DEPTH_ATTACHMENT]);
+  /* glow */
+  let src=res.t,sw=W,sh=H;for(let i=0;i<bl.length;i++){const b=bl[i];gl.bindFramebuffer(gl.FRAMEBUFFER,b.f);gl.viewport(0,0,b.w,b.h);bindT(UNIT.uA,src);use(P.down,{uPx:[1/sw,1/sh,i?0:1,0]});fsq();src=b.t;sw=b.w;sh=b.h}
+  gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE);for(let i=bl.length-1;i>0;i--){const b=bl[i-1];gl.bindFramebuffer(gl.FRAMEBUFFER,b.f);gl.viewport(0,0,b.w,b.h);bindT(UNIT.uA,bl[i].t);use(P.up,{uPx:[1/bl[i].w,1/bl[i].h,0,.8]});fsq()}gl.disable(gl.BLEND);
+  gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.viewport(0,0,W,H);bindT(UNIT.uA,res.t);bindT(UNIT.uB,bl[0].t);
+  const hz=mm(G.uVP,new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,0,3.0+.3*S.merge,0,1]));use(P.comp,{uHz:[hz[12]/hz[15]*.5+.5,hz[13]/hz[15]*.5+.5,.55/(d*tf*2)*2.2,S.dense*.4+S.merge],uPx:[0,0,asp,0]});fsq();
+};
+const scene=(S,z)=>{
+  if(!z)gl.enable(gl.CULL_FACE);
+  use(z?P.cakeZ:P.cake);draw(gCake);
+  if(T>.2&&T<17.95){use(z?P.candleZ:P.candle);draw(gCan[0],gl.TRIANGLES,T<2?10:100);if(T>3.9&&T<17.8)draw(gCan[1])}
+  things(S,z);if(z)return;gl.disable(gl.CULL_FACE);
+  use(P.cavity,{uKind:0,uM:ID});draw(gCav);
+  gl.enable(gl.CULL_FACE);
+  use(P.eye,{uAtt:1,uI0:[.115,.036,.010],uI1:[.36,.130,.028]});
+  for(let i=0;i<2;i++){const E=S.eye[i],F=S.eye[i+2],M=trs([sin(E[0])*.83,E[1],cos(E[0])*.83],[0,E[0],0],.272),c=xf(M,[0,0,0]),v=sub([S.look[0]*2+(i?1.95:-1.95),mix(1.4,S.look[1],1.7),6],c),l=[dot(v,[M[0],M[1],M[2]]),dot(v,[M[4],M[5],M[6]]),dot(v,[M[8],M[9],M[10]])];put({uM:M,uE0:[E[2],F[0],F[1],F[2]],uE1:[E[3],.83,.272,0],uE2:[cl(l[0]/l[2],-1,1),cl(l[1]/l[2],-.9,min(.60,(F[0]*.9+.05)/.272)),.53,.53-.08*S.merge]});draw(gEye)}
+};
+/* ---------- direction: camera, the guest, the flight of the teeth ---------- */
+const HIT=[[7.3,.055],[7.95,.085],[8.62,.14],[5.35,.03],[12.34,.06],[13.87,.12]];
+const camera=t=>{
+  const s=[0,0,0];for(const[p,k]of HIT){const q=t-p;if(q>0&&q<1.5){const e=k*exp(-4.4*q);s[0]+=e*sin(q*47+p);s[1]+=e*cos(q*53+p*3)-e*.6*exp(-9*q);s[2]+=e*.16*sin(q*39)}}
+  const bl=ss(12.3,12.45,t)*(1-ss(13,13.5,t));s[0]+=bl*.010*sin(t*71);s[1]+=bl*.010*sin(t*83);
+  const B=K(t,[8.05,0,8.5,1,17.0,1,17.3,0]);
+  return{c:[s[0]+.012*sin(t*TAU/6),s[1]+K(t,[0,1.33,1.9,1.38,3.7,1.44,5.6,1.86,7.2,1.90,8.5,2.02,9.6,3.0,12.2,3.1,12.5,3.0,13.45,2.9,14.2,2.68,15.7,2.62,17.4,1.33,18,1.33]),0],
+    w:K(t,[0,2.05,1.9,1.98,3.7,2.02,5.6,2.62,7.2,2.68,8.5,2.88,9.6,3.68,10.5,3.62,12.2,3.50,12.5,3.76,13.45,3.70,14.2,3.18,15.7,3.08,17.4,2.05,18,2.05]),
+    h:K(t,[0,3.7,3.7,3.7,5.6,4.7,8.5,5.2,9.6,7.1,12.2,6.8,12.5,7.1,13.45,7.0,14.2,6.3,15.7,6.1,17.4,3.7,18,3.7]),
+    el:K(t,[0,.035,3.7,.05,5.6,.04,8.5,.0,9.6,-.03,13.4,-.03,14.2,.0,15.8,.02,17.4,.035,18,.035]),az:.035*sin(t*TAU/LOOP*2)+K(t,[8.5,0,10.5,.05,12.3,-.02,13.4,.07,14.2,0,18,0]),roll:s[2],
+    sc:[0,mix(1.35,2.75,B),mix(.1,-1.0,B)],sz:mix(2.2,4.9,B)}};
+const spl=(t,k)=>{const n=k.length;if(t<=k[0][0])return k[0][1];if(t>=k[n-1][0])return k[n-1][1];let i=0;while(k[i+1][0]<t)i++;const a=k[i],b=k[i+1],h=b[0]-a[0],u=(t-a[0])/h,g=j=>{const p=k[max(0,j-1)],q=k[min(n-1,j+1)];return mul(sub(q[1],p[1]),h/(q[0]-p[0]))},m0=g(i),m1=g(i+1),u2=u*u,u3=u2*u;return a[1].map((v,q)=>v*(2*u3-3*u2+1)+m0[q]*(u3-2*u2+u)+b[1][q]*(3*u2-2*u3)+m1[q]*(u3-u2))};
+const guest=(t,S)=>{
+  const g={on:t>8.08&&t<17.0};if(!g.on)return g;
+  const u=cl((t-8.08)/.54),off=t<8.62?8*(1-u*u):t>16.32?15*pow(t-16.32,2)/.36:0,sq=boing(t,8.62,-.16,15,4)-.10*bump(t,16.0,16.42,.22)+.05*S.suck;
+  g.hl=trs([0,max(off,0),0],[0,0,0],1);
+  const hp=K(t,[8.62,8.1,8.86,7.9,9.52,4.42,9.86,4.70,10.4,4.66,11.95,4.98,12.27,5.06,12.42,4.40,12.95,4.52,13.4,4.72,13.95,4.70,14.3,4.52,15.9,4.56]);
+  const pi=K(t,[8.62,.2,8.86,.70,9.52,.34,9.9,.14,10.4,.12,11.95,-.05,12.27,-.09,12.42,.30,12.95,.22,13.4,.08,13.95,.16,14.3,.24,15.9,.22]),hz=K(t,[8.86,-3.0,9.52,-1.9,12.27,-2.1,12.42,-1.62,13.4,-1.95,15.9,-1.9]);
+  const tr=.012*bump(t,11.3,12.34,.4)*sin(t*61)+.02*S.blow*sin(t*67);
+  g.head=trs([tr,hp+off+sq*1.2+.03*sin(t*1.7),hz],[pi+tr*.6,.07*sin(t*.9+1)*(1-S.suck),.05*sin(t*1.3)+.10*bump(t,14.2,15.9,.4)+tr*.5],1.20);
+  const top=g.head[13]-off-.95,ry=(top+2.1)/2;g.body=trs([0,top-ry+off,-3.42],[0,0,0],[1.02-.45*sq+.10*S.suck,ry/2.75,1-.4*sq]);
+  g.neck=trs([0,g.head[13]-1.30,mix(g.head[14],-3.42,.45)],[.25,0,0],[.80,.56,.80]);
+  g.mouth=xf(g.head,[0,-.20,1.74]);
+  const flap=S.blow*ss(12.62,12.75,t),chew=bump(t,14.75,16.4,.2);
+  g.fm=[0,-.21+.02*flap*sin(t*58),K(t,[9.4,1.12,9.72,1.06,10.35,1.06,10.75,.44,12.0,.46,12.2,.17,12.3,.17,12.38,.30,12.44,.68,12.6,.66,12.74,.32,13.1,.34,13.4,.62,13.9,.60,14.12,.33,14.7,.36,14.95,.60,16.4,.62]),K(t,[9.4,2,9.8,2.4,10.6,2]),
+    K(t,[9.4,.014,9.75,.135,10.35,.15,10.75,.27,12.0,.30,12.2,.022,12.3,.022,12.38,.16,12.44,.30,12.6,.28,12.74,.085,13.1,.06,13.4,.013,13.9,.013,14.12,.12,14.6,.12,14.9,.013])+.045*flap*abs(sin(t*49))+.018*chew*abs(sin(t*9)),
+    K(t,[9.4,.014,9.75,.165,10.35,.18,10.75,.31,12.0,.34,12.2,.022,12.3,.022,12.38,.18,12.44,.32,12.6,.30,12.74,.10,13.1,.07,13.4,.013,13.9,.013,14.12,.17,14.6,.16,14.9,.013])+.055*flap*abs(cos(t*53))+.030*chew*abs(sin(t*9)),
+    K(t,[9.4,.17,9.75,.21,10.35,.20,10.75,0,13.1,-.02,13.4,-.09,14.0,-.06,14.2,0,14.9,-.07]),K(t,[9.4,.030,10.35,.030,10.75,.075,12.2,.10,12.6,.10,13.4,.028])];
+  g.fx=[K(t,[9.4,.12,10.35,.10,10.8,.45,12.0,.5,12.2,1,12.7,.9,13.4,1.0,14.1,.75,14.9,1.0]),K(t,[10.6,0,11.0,-.07,12.0,-.07,12.2,.30,12.34,.33,12.7,.10,13.4,-.10,16,-.10])+.03*flap*sin(t*43),K(t,[10.4,0,10.9,.10,12.0,.10,12.2,.16,12.42,.22,12.9,.10,13.4,-.17,14.12,-.10,14.9,-.17]),0];
+  const bk=1-.95*max(bump(t,9.98,10.14,.07),bump(t,14.42,14.58,.07),bump(t,15.2,15.36,.07)),hu=max(.012,bk*K(t,[8.9,.10,9.6,.19,9.8,.150,10.35,.150,10.7,.25,11.9,.24,12.15,.09,12.36,.02,12.75,.02,12.95,.27,13.9,.27,14.6,.21,15.3,.12,16.4,.14])),hl=max(.012,bk*K(t,[8.9,.18,9.6,.20,9.8,.13,10.35,.13,10.7,.23,11.9,.22,12.15,.08,12.36,.02,12.75,.02,12.95,.24,13.9,.24,14.6,.20,15.3,.17,16.4,.17])),eb=K(t,[9.6,-.03,9.8,-.12,10.35,-.12,10.7,0,12.1,0,12.4,.05,12.95,0,14.6,-.02,18,-.02]);
+  g.fe=[hu,hl,eb,.13,hu,hl,eb,-.13];
+  const puff=K(t,[10.5,.05,11.0,.42,11.15,.38,11.65,.78,11.8,.74,12.22,1.0,12.34,1.03,12.62,.55,12.95,.18,13.5,.05,16,.05])+.025*sin(t*2.4)+.05*S.blow*sin(t*39);g.puff=puff;
+  g.sac=trs([tr*2,g.head[13]+mix(-1.02,-1.50,puff)*1.18,g.head[14]+mix(.42,.0,puff)],[.05,0,0],[mix(1.12,2.05,puff),mix(.36,1.52,puff),mix(.85,1.05,puff)]);
+  return g};
+/* where the false teeth are: in the guest, in the air, in the cake */
+const denture=(t,g,S)=>{
+  if(t<8.7||t>17.1)return null;let M,op,att=0;
+  if(t<12.42){M=mm(g.head,trs([0,-.265,.92],[0,0,0],1.42));op=K(t,[9.4,.0,9.75,.03,10.35,.03,10.75,.34,12.0,.36,12.2,.02])}
+  else if(t<13.87){const u=(t-12.42)/1.45,w=cl((t-12.53)/1.34),p=spl(t,[[12.42,xf(g.head,[0,-.265,.92])],[12.53,xf(g.head,[0,-.42,2.05])],[12.80,[.26,4.05,3.6]],[13.12,[.22,3.95,4.75]],[13.45,[.05,3.05,4.25]],[13.70,[-.02,1.62,2.6]],[13.87,[0,.62,.47]]]),e=1-pow(1-w,1.7);
+    M=trs(p,[-TAU*2*e+.30*(1-ss(0,.4,u)),.75*sin(w*7)*(1-w),.55*sin(w*5.2)*(1-w*w)],K(t,[12.42,1.7,13.12,1.28,13.87,1]));op=.02+(.10+.36*abs(sin((t-12.42)*17)))*ss(12.42,12.52,t)*(1-ss(13.6,13.87,t))+.30*ss(13.5,13.8,t)}
+  else{att=1;M=trs([0,.600,.452],[0,0,0],1.0);op=K(t,[13.87,.32,13.95,.0,14.05,.07,14.16,.0])+.10*bump(t,14.32,14.44,.05)+.10*bump(t,14.5,14.62,.05)}
+  return{up:mm(M,trs([0,0,-.05],[-op*.30,0,0],1)),lo:mm(M,trs([0,0,-.05],[op*.70,0,0],1)),att}};
+const ID=trs([0,0,0],[0,0,0],1);let FG={on:false},DN=null;
+const things=(S,z)=>{
+  if(z){FG=guest(T,S);DN=denture(T,FG,S);G.uMouth=FG.on?FG.mouth:[0,4.2,-.2]}
+  const Q=z?P.genZ:P.gen;gl.disable(gl.CULL_FACE);
+  use(z?P.genZ:P.cloth,{uM:trs([0,0,.70],[0,0,0],[.85,1,.85]),uAtt:0});draw(gCloth);gl.enable(gl.CULL_FACE);
+  use(Q,{uM:ID,uAtt:0});draw(gPlate);let by=0;THUD.forEach((p,i)=>{const u=(T-p)/(.34+.05*i);if(u>0&&u<1)by+=(.16+.10*i)*4*u*(1-u);const v=u-1;if(v>0&&v<.6)by+=.05*4*v/.6*(1-v/.6)});
+  put({uM:trs([-1.42,.072+by,1.18],[by*3,0,-by*4],.178)});draw(gBall);
+  put({uM:ID,uAtt:1});draw(gCream);
+  if(S.mo[1][1]>.05&&T<13.85){const m=S.mo;put({uM:trs([m[0][0],m[0][1]-.4*m[1][2]-m[1][1]*.86,.63],[-.12,0,0],[m[0][2]/.36,.9,.75])});draw(gTongue)}
+  if(DN){put({uM:DN.up,uAtt:DN.att});draw(gUp);put({uM:DN.lo});draw(gLo)}
+  use(z?P.bitZ:P.bit,{uTh:THUD});draw(gBit);
+  if(!FG.on)return;const g=FG;
+  use(z?P.hideZ:P.hide,{uM:g.body,uSk:[.55,0,.34,9]});draw(gBody);put({uM:g.neck});draw(gBody);put({uM:g.hl,uSk:[.45,0,.62,0]});draw(gHandL);draw(gHandR);
+  if(T>8.62){put({uM:g.sac,uSk:[mix(.75,.10,sm(g.puff)),sm(g.puff*1.1),.42,mix(15,4,g.puff)]});draw(gSac);}
+  if(T<8.62&&T>8)return;
+  use(z?P.frogZ:P.frog,{uM:g.head,uFM:g.fm,uFE:g.fe,uFX:g.fx});draw(gHead);
+  use(Q,{uM:mm(g.head,trs([.03,.855,.10],[.10,.35,-.13],[1.0,1.08,1.0])),uAtt:0});draw(gCrown);if(z)return;
+  gl.disable(gl.CULL_FACE);use(P.cavity,{uKind:1,uM:g.head,uMo:g.fm});draw(gCav);
+  use(P.hair,{uM:g.head,uWd:[0,.45*S.blow-.1*S.suck,.45*S.suck-.3*S.blow,.05*S.suck+.12*S.blow]});draw(gBrow,gl.TRIANGLE_STRIP);gl.enable(gl.CULL_FACE);
+  const tgt=DN&&T>12.42&&T<13.87?[DN.up[12],DN.up[13],DN.up[14]]:T>13.87?[0,.7,1.0]:[0,K(T,[9.4,1.6,10.2,1.6,10.8,2.6]),1.2];
+  use(P.eye,{uAtt:0,uI0:[.50,.215,.022],uI1:[.82,.50,.09]});
+  for(let i=0;i<2;i++){const s=i?1:-1,E=mm(g.head,trs([.98*s,.80,.42],[.08,.197*s,0],.565)),c=xf(E,[0,0,0]),v=sub(tgt,c),l=[0,4,8].map(k=>dot(v,[E[k],E[k+1],E[k+2]]));
+    put({uM:E,uE0:[.455,g.fe[i*4],g.fe[i*4+1],g.fe[i*4+2]],uE1:[g.fe[i*4+3],0,.565,1],uE2:[cl(l[0]/max(l[2],.1),-.42,.42),cl(l[1]/max(l[2],.1),-.17,.42),.56,.42]});draw(gEye)}
+};
+const soft=S=>{use(P.soft,{uGl:[-.232,.70*S.df[0]+S.df2[1],1.0],uSo:[12.42,1.15*bump(T,14.62,15.15,.22)+.8*bump(T,15.62,15.95,.14),0,0]});draw(gSoft,gl.TRIANGLE_STRIP)};
+
+/* textures that never change are drawn once, then the show starts */
+const bake=()=>{gl.disable(gl.DEPTH_TEST);gl.disable(gl.BLEND);[['uTile',0],['uSkin',1],['uSponge',2]].forEach(([n,k])=>{const t=tex(TILE,TILE,gl.RGBA8,{mip:1,rs:1,rt:1}),f=fbo(t);gl.viewport(0,0,TILE,TILE);use(P.tile,{uKind:k});fsq();bindT(UNIT[n],t);gl.generateMipmap(gl.TEXTURE_2D)});
+  {const mk=(w,h,f,mip)=>{const t=tex(w,h,f,{rs:1,mip}),b=fbo(t);gl.viewport(0,0,w,h);return t};bindT(UNIT.uGeoP,tex(1,1,gl.RGBA8));const p=mk(512,256,CF);use(P.geo,{uKind:0});fsq();bindT(UNIT.uGeoP,p);const n=mk(512,256,CF);use(P.geo,{uKind:1});fsq();bindT(UNIT.uGeoN,n);const d=mk(BAKE,BAKE/2,gl.RGBA8,1);use(P.skinBake);fsq();bindT(UNIT.uDet,d);gl.generateMipmap(gl.TEXTURE_2D)}};
+const wait=()=>{const l=Object.values(P);if(extPar&&!l.every(q=>gl.getProgramParameter(q.p,extPar.COMPLETION_STATUS_KHR))){setTimeout(wait,8);return}
+  l.forEach(finish);gl.clearColor(.3,.58,.9,1);bake();
+  /* draw one frame of every act first, so no shader is met for the first time in mid-show */
+  requestAnimationFrame(()=>{for(const t of[3,7,10.3,12.7,14.8,0]){T=t;picture()}cv.style.opacity=1;requestAnimationFrame(frame)})};
+wait();
+
+})();
+</script>
+</body>
+</html>
