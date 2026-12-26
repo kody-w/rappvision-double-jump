@@ -1,0 +1,3359 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:100%;height:100%;overflow:hidden;background:#0a0d14;touch-action:none}
+canvas{display:block;width:100vw;height:100vh}
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.168.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.168.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+// ============================================================
+// CORE RENDERER, SCENE, CAMERA & POST-PROCESSING
+// ============================================================
+const LOOP_DURATION = 18.0;
+
+const renderer = new THREE.WebGLRenderer({
+  antialias: true,
+  powerPreference: 'high-performance',
+  stencil: false
+});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.04;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0b0e16);
+
+const camera = new THREE.PerspectiveCamera(48, window.innerWidth / window.innerHeight, 0.2, 240);
+camera.position.set(0.8, -1.2, 18.5);
+
+// Multisampled WebGL2 render target for crisp edges + selective bloom
+function makeComposer(w, h) {
+  const dpr = renderer.getPixelRatio();
+  const rt = new THREE.WebGLRenderTarget(Math.floor(w * dpr), Math.floor(h * dpr), {
+    type: THREE.HalfFloatType,
+    samples: 2
+  });
+  const comp = new EffectComposer(renderer, rt);
+  const renderPass = new RenderPass(scene, camera);
+  const bloomPass = new UnrealBloomPass(
+    new THREE.Vector2(Math.floor(w * 0.5), Math.floor(h * 0.5)),
+    0.26,
+    0.42,
+    0.94
+  );
+  const outputPass = new OutputPass();
+  comp.addPass(renderPass);
+  comp.addPass(bloomPass);
+  comp.addPass(outputPass);
+  return { comp, bloomPass };
+}
+
+let { comp: composer, bloomPass } = makeComposer(window.innerWidth, window.innerHeight);
+
+// ============================================================
+// DETERMINISTIC RNG & MATH HELPERS
+// ============================================================
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function() {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const smoothstep = (e0, e1, x) => {
+  const t = clamp((x - e0) / (e1 - e0), 0, 1);
+  return t * t * (3 - 2 * t);
+};
+const easeOutCubic = t => 1 - Math.pow(1 - clamp(t, 0, 1), 3);
+const easeInOutQuad = t => {
+  const c = clamp(t, 0, 1);
+  return c < 0.5 ? 2 * c * c : 1 - Math.pow(-2 * c + 2, 2) / 2;
+};
+
+// ============================================================
+// PROCEDURAL HDRI ENVIRONMENT MAP (FAST PMREM)
+// ============================================================
+function buildEnvironment() {
+  const envScene = new THREE.Scene();
+  const skyGeo = new THREE.SphereGeometry(40, 24, 16);
+  const skyMat = new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    vertexShader: `
+      varying vec3 vPos;
+      void main() { vPos = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }
+    `,
+    fragmentShader: `
+      varying vec3 vPos;
+      void main() {
+        vec3 d = normalize(vPos);
+        float h = d.y * 0.5 + 0.5;
+        vec3 col = mix(vec3(0.16, 0.22, 0.30), vec3(0.58, 0.82, 1.08), smoothstep(0.35, 0.95, h));
+        float sun = pow(max(dot(d, normalize(vec3(0.6, 0.7, 0.5))), 0.0001), 28.0);
+        col += vec3(3.2, 2.7, 2.0) * sun;
+        float rim = pow(max(dot(d, normalize(vec3(-0.7, 0.25, 0.6))), 0.0001), 10.0);
+        col += vec3(0.55, 0.75, 1.1) * rim;
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `
+  });
+  envScene.add(new THREE.Mesh(skyGeo, skyMat));
+
+  // Studio softbox panels for crisp metallic specular streaks
+  const panelGeo = new THREE.PlaneGeometry(14, 8);
+  const p1 = new THREE.Mesh(panelGeo, new THREE.MeshBasicMaterial({ color: new THREE.Color(2.4, 2.2, 1.9), side: THREE.DoubleSide }));
+  p1.position.set(16, 12, 16); p1.lookAt(0, 0, 0); envScene.add(p1);
+  const p2 = new THREE.Mesh(panelGeo, new THREE.MeshBasicMaterial({ color: new THREE.Color(0.9, 1.3, 1.8), side: THREE.DoubleSide }));
+  p2.position.set(-18, 6, 12); p2.lookAt(0, 0, 0); envScene.add(p2);
+  const p3 = new THREE.Mesh(panelGeo, new THREE.MeshBasicMaterial({ color: new THREE.Color(1.4, 0.7, 0.35), side: THREE.DoubleSide }));
+  p3.position.set(0, -18, 12); p3.lookAt(0, 0, 0); envScene.add(p3);
+
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  pmrem.compileEquirectangularShader();
+  const envRT = pmrem.fromScene(envScene, 0.035);
+  pmrem.dispose();
+  skyGeo.dispose(); skyMat.dispose(); panelGeo.dispose();
+  return envRT.texture;
+}
+scene.environment = buildEnvironment();
+scene.environmentIntensity = 0.85;
+
+// ============================================================
+// PROCEDURAL PBR CANVAS TEXTURES
+// ============================================================
+function makeCanvasTex(size, drawFn, repeatX = 1, repeatY = 1, isColor = true) {
+  const c = document.createElement('canvas');
+  c.width = size; c.height = size;
+  drawFn(c.getContext('2d'), size);
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(repeatX, repeatY);
+  if (isColor) tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+
+const texRand = mulberry32(4219);
+
+// 1. Brushed & machined heavy steel texture
+const steelAlbedo = makeCanvasTex(256, (ctx, s) => {
+  ctx.fillStyle = '#8b949e';
+  ctx.fillRect(0, 0, s, s);
+  for (let i = 0; i < 850; i++) {
+    const y = texRand() * s;
+    const w = 18 + texRand() * 110;
+    const x = texRand() * s;
+    const b = 105 + Math.floor(texRand() * 80);
+    ctx.fillStyle = `rgba(${b},${b + 4},${b + 9},0.22)`;
+    ctx.fillRect(x, y, w, 1 + texRand() * 1.4);
+  }
+  // Subtle oil & mechanical wear streaks
+  for (let i = 0; i < 36; i++) {
+    const cx = texRand() * s, cy = texRand() * s;
+    const g = ctx.createRadialGradient(cx, cy, 2, cx, cy, 24);
+    g.addColorStop(0, 'rgba(38,32,26,0.22)');
+    g.addColorStop(1, 'rgba(38,32,26,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, s, s);
+  }
+}, 2, 2, true);
+
+const steelBump = makeCanvasTex(256, (ctx, s) => {
+  ctx.fillStyle = '#808080';
+  ctx.fillRect(0, 0, s, s);
+  for (let i = 0; i < 900; i++) {
+    const v = 90 + Math.floor(texRand() * 90);
+    ctx.fillStyle = `rgba(${v},${v},${v},0.35)`;
+    ctx.fillRect(texRand() * s, texRand() * s, 8 + texRand() * 55, 1.2);
+  }
+}, 2, 2, false);
+
+// 2. Weathered industrial hazard-stripe yellow paint (clean seams, bolts, subtle wear, ZERO text)
+const hazardAlbedo = makeCanvasTex(512, (ctx, s) => {
+  const grad = ctx.createLinearGradient(0, 0, 0, s);
+  grad.addColorStop(0, '#d89b14');
+  grad.addColorStop(0.5, '#eaa918');
+  grad.addColorStop(1, '#c5860d');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, s, s);
+  // Subtle vertical steel panel seam lines + rivets
+  ctx.strokeStyle = 'rgba(42,30,12,0.45)';
+  ctx.lineWidth = 3;
+  for (let x = 64; x < s; x += 128) {
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, s); ctx.stroke();
+  }
+  ctx.strokeStyle = 'rgba(42,30,12,0.4)';
+  ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.moveTo(0, s * 0.56); ctx.lineTo(s, s * 0.56); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(0, s * 0.88); ctx.lineTo(s, s * 0.88); ctx.stroke();
+  // Diagonal dark hazard warning stripes band
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, s * 0.57, s, s * 0.30);
+  ctx.clip();
+  ctx.fillStyle = '#1b1e23';
+  for (let x = -s; x < s * 2; x += 68) {
+    ctx.beginPath();
+    ctx.moveTo(x, s * 0.55);
+    ctx.lineTo(x + 34, s * 0.55);
+    ctx.lineTo(x - 32, s * 0.90);
+    ctx.lineTo(x - 66, s * 0.90);
+    ctx.closePath();
+    ctx.fill();
+  }
+  ctx.restore();
+  // Subtle grease streaks & edge paint chips (clean, not noisy)
+  for (let i = 0; i < 65; i++) {
+    ctx.fillStyle = texRand() > 0.5 ? 'rgba(72,78,86,0.34)' : 'rgba(34,26,18,0.22)';
+    const x = texRand() * s, y = texRand() * s;
+    ctx.fillRect(x, y, 2 + texRand() * 14, 1.5 + texRand() * 3.5);
+  }
+}, 2, 1, true);
+
+// 3. Rock / Earth micro-grain bump texture
+const rockBump = makeCanvasTex(256, (ctx, s) => {
+  ctx.fillStyle = '#808080';
+  ctx.fillRect(0, 0, s, s);
+  for (let i = 0; i < 2400; i++) {
+    const v = 50 + Math.floor(texRand() * 155);
+    ctx.fillStyle = `rgba(${v},${v},${v},0.28)`;
+    const r = 1 + texRand() * 5;
+    ctx.beginPath();
+    ctx.arc(texRand() * s, texRand() * s, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  for (let i = 0; i < 90; i++) {
+    ctx.strokeStyle = `rgba(35,35,35,0.3)`;
+    ctx.lineWidth = 1 + texRand() * 1.5;
+    const x = texRand() * s, y = texRand() * s;
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.lineTo(x + (texRand() - 0.5) * 45, y + (texRand() - 0.5) * 18);
+    ctx.stroke();
+  }
+}, 3, 6, false);
+
+// 4. Fossilized bone texture
+const boneAlbedo = makeCanvasTex(256, (ctx, s) => {
+  ctx.fillStyle = '#d8cbb2';
+  ctx.fillRect(0, 0, s, s);
+  for (let i = 0; i < 400; i++) {
+    const v = 165 + Math.floor(texRand() * 55);
+    ctx.fillStyle = `rgba(${v},${v - 14},${v - 34},0.28)`;
+    ctx.fillRect(texRand() * s, texRand() * s, 2 + texRand() * 24, 1 + texRand() * 3);
+  }
+  for (let i = 0; i < 45; i++) {
+    ctx.strokeStyle = 'rgba(92,70,48,0.36)';
+    ctx.lineWidth = 1;
+    const x = texRand() * s, y = texRand() * s;
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.lineTo(x + (texRand() - 0.5) * 30, y + (texRand() - 0.5) * 20);
+    ctx.stroke();
+  }
+}, 1, 1, true);
+
+// 5. Soft radial cloud/dust/steam sprite texture
+const puffTex = makeCanvasTex(128, (ctx, s) => {
+  const g = ctx.createRadialGradient(s * 0.5, s * 0.5, 2, s * 0.5, s * 0.5, s * 0.5);
+  g.addColorStop(0.0, 'rgba(255,255,255,0.92)');
+  g.addColorStop(0.35, 'rgba(255,255,255,0.55)');
+  g.addColorStop(0.72, 'rgba(255,255,255,0.16)');
+  g.addColorStop(1.0, 'rgba(255,255,255,0.0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, s, s);
+}, 1, 1, true);
+
+// ============================================================
+// DYNAMIC LIGHTING RIG
+// ============================================================
+const hemiLight = new THREE.HemisphereLight(0xaad6ff, 0x3b2c20, 0.72);
+scene.add(hemiLight);
+
+const keyLight = new THREE.DirectionalLight(0xfff1d6, 2.35);
+keyLight.position.set(11, 18, 16);
+keyLight.castShadow = true;
+keyLight.shadow.mapSize.set(1024, 1024);
+keyLight.shadow.camera.near = 2;
+keyLight.shadow.camera.far = 48;
+const sc = 11.5;
+keyLight.shadow.camera.left = -sc;
+keyLight.shadow.camera.right = sc;
+keyLight.shadow.camera.top = sc;
+keyLight.shadow.camera.bottom = -sc;
+keyLight.shadow.bias = -0.0006;
+keyLight.shadow.normalBias = 0.035;
+scene.add(keyLight);
+scene.add(keyLight.target);
+
+const fillLight = new THREE.DirectionalLight(0x7ca6d8, 0.55);
+fillLight.position.set(-14, 6, 12);
+scene.add(fillLight);
+
+// Subterranean localized lights
+const crystalLightA = new THREE.PointLight(0xb84dff, 0, 26, 1.4);
+crystalLightA.position.set(-3.2, -18.0, 2.2);
+scene.add(crystalLightA);
+
+const crystalLightB = new THREE.PointLight(0x00eaff, 0, 26, 1.4);
+crystalLightB.position.set(3.4, -19.5, 2.5);
+scene.add(crystalLightB);
+
+const crystalLightC = new THREE.PointLight(0xff2e93, 0, 22, 1.5);
+crystalLightC.position.set(0.0, -15.0, -2.5);
+scene.add(crystalLightC);
+
+const lavaLightMain = new THREE.PointLight(0xff5500, 0, 32, 1.3);
+lavaLightMain.position.set(0, -31.5, 4.5);
+scene.add(lavaLightMain);
+
+const lavaLightRim = new THREE.PointLight(0xffaa22, 0, 26, 1.4);
+lavaLightRim.position.set(-3.5, -28.8, 3.0);
+scene.add(lavaLightRim);
+
+const drillTipLight = new THREE.PointLight(0xff7b1a, 0, 18, 1.5);
+scene.add(drillTipLight);
+
+const duckBounceLight = new THREE.PointLight(0x3de0f0, 0, 32, 1.2);
+duckBounceLight.position.set(0, -49.5, 5.5);
+scene.add(duckBounceLight);
+
+// ============================================================
+// SECTION PLACEHOLDERS (POPULATED IN NEXT STEPS)
+// ============================================================
+// ============================================================
+// CAKE-SLICE EARTH CUTAWAY & DESTRUCTIBLE DINOSAUR SKELETON
+// ============================================================
+const earthUniforms = {
+  uDrillCutY: { value: 2.0 },
+  uCrystalGlow: { value: 0.0 },
+  uLavaGlow: { value: 0.6 },
+  uCrackGlow: { value: 0.0 },
+  uTime: { value: 0.0 }
+};
+
+function createEarthMaterial({ isPlug = false, isShaft = false, roughness = 0.92 } = {}) {
+  const mat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    roughness,
+    metalness: 0.04,
+    bumpMap: rockBump,
+    bumpScale: isShaft ? 0.14 : 0.09,
+    side: isShaft ? THREE.BackSide : THREE.FrontSide
+  });
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uDrillCutY = earthUniforms.uDrillCutY;
+    shader.uniforms.uCrystalGlow = earthUniforms.uCrystalGlow;
+    shader.uniforms.uLavaGlow = earthUniforms.uLavaGlow;
+    shader.uniforms.uCrackGlow = earthUniforms.uCrackGlow;
+    shader.uniforms.uTime = earthUniforms.uTime;
+
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', `#include <common>\nvarying vec3 vWPos;\nvarying vec3 vWNorm;`)
+      .replace(
+        '#include <worldpos_vertex>',
+        `#include <worldpos_vertex>\nvWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;\nvWNorm = normalize(mat3(modelMatrix) * objectNormal);`
+      );
+
+    const plugDiscard = isPlug ? `
+      float cutLip = uDrillCutY + 0.16 * sin(vWPos.x * 7.5 + 0.6) + 0.09 * cos(vWPos.z * 9.0);
+      if (vWPos.y > cutLip) discard;
+      float freshCut = 1.0 - smoothstep(0.0, 0.32, cutLip - vWPos.y);
+    ` : `float freshCut = 0.0;`;
+
+    const shaftGroove = isShaft ? `
+      float ang = atan(vWPos.x, -vWPos.z);
+      float groove = 0.76 + 0.24 * sin(vWPos.y * 18.0 + ang * 2.0);
+      float aoShaft = mix(0.15, 0.56, smoothstep(-1.78, -0.05, vWPos.z));
+      col *= groove * aoShaft;
+    ` : ``;
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', `#include <common>
+        uniform float uDrillCutY;
+        uniform float uCrystalGlow;
+        uniform float uLavaGlow;
+        uniform float uCrackGlow;
+        uniform float uTime;
+        varying vec3 vWPos;
+        varying vec3 vWNorm;
+
+        float h21(vec2 p) {
+          p = fract(p * vec2(123.34, 456.21));
+          p += dot(p, p + 45.32);
+          return fract(p.x * p.y);
+        }
+        float vnoise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          float a = h21(i), b = h21(i + vec2(1.0, 0.0));
+          float c = h21(i + vec2(0.0, 1.0)), d = h21(i + vec2(1.0, 1.0));
+          return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        }
+        float fbm(vec2 p) {
+          float v = 0.0, a = 0.5;
+          for (int i = 0; i < 3; i++) {
+            v += a * vnoise(p);
+            p *= 2.13; a *= 0.5;
+          }
+          return v;
+        }
+      `)
+      .replace('#include <color_fragment>', `#include <color_fragment>
+        ${plugDiscard}
+        float n1 = fbm(vWPos.xy * 0.55 + vec2(vWPos.z * 0.22, 0.0));
+        float n2 = fbm(vWPos.xy * 2.4 + vec2(n1 * 2.2, 1.7));
+        float n3 = vnoise(vWPos.xy * 9.5 + vec2(n2 * 3.1, 0.4));
+        float wave = 0.24 * sin(vWPos.x * 0.36 + 0.4) + (n1 - 0.5) * 0.72;
+        float yw = vWPos.y + wave;
+
+        // Authentic high-contrast cake-slice geological strata palette
+        vec3 colTopsoil   = vec3(0.16, 0.095, 0.055);
+        vec3 colClay      = vec3(0.46, 0.21, 0.10);
+        vec3 colSandstone = vec3(0.66, 0.46, 0.24);
+        vec3 colOchreBand = vec3(0.48, 0.30, 0.14);
+        vec3 colShale     = vec3(0.24, 0.22, 0.20);
+        vec3 colLimestone = vec3(0.46, 0.42, 0.36);
+        vec3 colSlate     = vec3(0.12, 0.15, 0.21);
+        vec3 colCavern    = vec3(0.055, 0.068, 0.12);
+        vec3 colBasalt    = vec3(0.06, 0.048, 0.048);
+        vec3 colObsidian  = vec3(0.032, 0.036, 0.048);
+
+        vec3 col = colTopsoil;
+        col = mix(col, colClay,      smoothstep(-1.45, -2.05, yw));
+        col = mix(col, colSandstone, smoothstep(-3.05, -3.65, yw));
+        // Irregular organic sedimentary mineral bands (no synthetic zebra stripes!)
+        float sedNoise = fbm(vec2(vWPos.x * 0.35 + n1 * 0.9, yw * 2.4));
+        float inSand = smoothstep(-3.1, -3.7, yw) * (1.0 - smoothstep(-7.1, -7.8, yw));
+        col = mix(col, colOchreBand, inSand * smoothstep(0.38, 0.72, sedNoise) * 0.55);
+
+        col = mix(col, colShale,     smoothstep(-7.3, -7.9, yw));
+        float limeD = (yw + 8.85) * 2.4;
+        float limeVein = exp(-(limeD * limeD));
+        col = mix(col, colLimestone, limeVein * 0.68);
+        col = mix(col, colSlate,     smoothstep(-9.8, -10.5, yw));
+        col = mix(col, colCavern,    smoothstep(-12.7, -13.3, yw));
+        col = mix(col, colBasalt,    smoothstep(-24.2, -25.0, yw));
+        col = mix(col, colObsidian,  smoothstep(-36.8, -37.5, yw));
+
+        // Mossy humus edge directly beneath grass
+        float grassEdge = smoothstep(-0.42, -0.04, vWPos.y);
+        col = mix(col, vec3(0.11, 0.20, 0.07), grassEdge * 0.65);
+
+        // Rugged fractured rock texture & soil crumb grain (organic, zero repeating waves)
+        float rockCracks = smoothstep(0.42, 0.52, abs(n2 - 0.5) * 2.2);
+        col *= mix(0.76, 1.20, n2 * 0.65 + n3 * 0.35) * mix(0.84, 1.0, rockCracks);
+
+        // Darkened torn-earth rim along the carved borehole edge
+        float boreEdge = smoothstep(2.25, 1.78, abs(vWPos.x)) * smoothstep(uDrillCutY - 0.15, uDrillCutY + 0.5, vWPos.y);
+        col *= (1.0 - boreEdge * 0.36);
+
+        // Freshly carved bottom lip
+        col *= (1.0 - freshCut * 0.40);
+
+        ${shaftGroove}
+
+        float sideShade = 1.0 - 0.22 * smoothstep(4.2, 11.5, abs(vWPos.x));
+        col *= sideShade;
+
+        diffuseColor.rgb = col;
+      `)
+      .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+        // 1. Glowing crystal fractures bleeding into roof above crystal cave
+        float roofZone = smoothstep(-10.8, -12.9, vWPos.y) * (1.0 - smoothstep(-12.95, -13.6, vWPos.y));
+        float crackNoise = abs(fbm(vWPos.xy * 1.9 + vec2(0.4, 2.1)) - 0.5);
+        float roofCracks = smoothstep(0.055, 0.008, crackNoise) * roofZone;
+        totalEmissiveRadiance += vec3(0.20, 0.72, 1.25) * roofCracks * (0.28 + uCrystalGlow * 1.6);
+
+        // 2. Molten lava veins creeping into basalt bridge & volcanic walls
+        float basaltZone = smoothstep(-24.6, -27.4, vWPos.y) * (1.0 - smoothstep(-36.5, -37.5, vWPos.y));
+        float magmaNoise = abs(fbm(vWPos.xy * 1.35 - vec2(0.0, uTime * 0.12)) - 0.48);
+        float magmaVeins = smoothstep(0.068, 0.01, magmaNoise) * basaltZone;
+        float hotProximity = smoothstep(-25.2, -27.6, vWPos.y) * (1.0 - smoothstep(-35.5, -37.4, vWPos.y));
+        totalEmissiveRadiance += vec3(1.35, 0.34, 0.04) * (magmaVeins * 1.15 + hotProximity * 0.10) * uLavaGlow;
+
+        // 3. Unexpected sunlit sky-blue & golden cracks piercing final obsidian crust
+        float bottomZone = smoothstep(-37.6, -39.9, vWPos.y) * smoothstep(4.2, 0.3, abs(vWPos.x));
+        float obsNoise = abs(fbm(vWPos.xy * 2.2 + vec2(1.7, 0.3)) - 0.5);
+        float obsCracks = smoothstep(0.09, 0.012, obsNoise) * bottomZone;
+        totalEmissiveRadiance += vec3(0.48, 1.35, 2.10) * obsCracks * uCrackGlow * 2.4;
+      `);
+  };
+  return mat;
+}
+
+const earthCutMat = createEarthMaterial({ isPlug: false, isShaft: false, roughness: 0.90 });
+const earthPlugMat = createEarthMaterial({ isPlug: true, isShaft: false, roughness: 0.90 });
+const shaftWallMat = createEarthMaterial({ isPlug: false, isShaft: true, roughness: 0.95 });
+
+const earthGroup = new THREE.Group();
+scene.add(earthGroup);
+
+function addSolidCutawayBand(yTop, yBottom, holeR = 1.62) {
+  const h = yTop - yBottom;
+  const yMid = (yTop + yBottom) * 0.5;
+  const totalW = 13.0;
+  const wingW = totalW - holeR;
+
+  const leftGeo = new THREE.BoxGeometry(wingW, h, 11.0);
+  const left = new THREE.Mesh(leftGeo, earthCutMat);
+  left.position.set(-(holeR + wingW * 0.5), yMid, -5.5);
+  left.castShadow = true; left.receiveShadow = true;
+  earthGroup.add(left);
+
+  const right = new THREE.Mesh(leftGeo, earthCutMat);
+  right.position.set(+(holeR + wingW * 0.5), yMid, -5.5);
+  right.castShadow = true; right.receiveShadow = true;
+  earthGroup.add(right);
+
+  // Solid back behind carved semicircular borehole
+  const backGeo = new THREE.BoxGeometry(holeR * 2 + 0.06, h, 9.35);
+  const back = new THREE.Mesh(backGeo, earthCutMat);
+  back.position.set(0, yMid, -6.325);
+  back.receiveShadow = true;
+  earthGroup.add(back);
+
+  // Concave grooved semicircular borehole wall (z in [-holeR, 0])
+  const shaftGeo = new THREE.CylinderGeometry(holeR, holeR, h, 28, 1, true, Math.PI * 0.5, Math.PI);
+  const shaft = new THREE.Mesh(shaftGeo, shaftWallMat);
+  shaft.position.set(0, yMid, 0.0);
+  shaft.receiveShadow = true;
+  earthGroup.add(shaft);
+
+  // Dynamic plug clipped away at uDrillCutY
+  const plugGeo = new THREE.BoxGeometry(holeR * 2 + 0.04, h, holeR + 0.04);
+  const plug = new THREE.Mesh(plugGeo, earthPlugMat);
+  plug.position.set(0, yMid, -holeR * 0.5);
+  plug.castShadow = true; plug.receiveShadow = true;
+  earthGroup.add(plug);
+}
+
+// Layer 1 & 2: Topsoil + Clay + Fossil Sandstone + Shale + Slate (y: 0 -> -13.0)
+addSolidCutawayBand(0.0, -13.0, 1.78);
+
+// Layer 3: Vaulted Crystal Cavern walls (y: -13.0 -> -24.5)
+{
+  const h = 11.5, yMid = -18.75;
+  const sideW = 7.8;
+  const wallGeo = new THREE.BoxGeometry(sideW, h, 11.0);
+  const leftW = new THREE.Mesh(wallGeo, earthCutMat);
+  leftW.position.set(-(5.2 + sideW * 0.5), yMid, -5.5);
+  leftW.receiveShadow = true; leftW.castShadow = true;
+  earthGroup.add(leftW);
+
+  const rightW = new THREE.Mesh(wallGeo, earthCutMat);
+  rightW.position.set(+(5.2 + sideW * 0.5), yMid, -5.5);
+  rightW.receiveShadow = true; rightW.castShadow = true;
+  earthGroup.add(rightW);
+
+  // Dark recessed vaulted back wall of the crystal cavern
+  const backW = new THREE.Mesh(new THREE.BoxGeometry(11.6, h + 0.6, 2.2), earthCutMat);
+  backW.position.set(0, yMid, -9.8);
+  backW.receiveShadow = true;
+  earthGroup.add(backW);
+
+  // Sculpted jagged rocky arches & ledges framing the crystal cave
+  const caveRng = mulberry32(8812);
+  const rockMat = earthCutMat;
+  const rockGeo = new THREE.DodecahedronGeometry(1.0, 1);
+  // Rough-displace dodecahedron slightly
+  const rp = rockGeo.attributes.position;
+  for (let i = 0; i < rp.count; i++) {
+    const vx = rp.getX(i), vy = rp.getY(i), vz = rp.getZ(i);
+    const s = 0.82 + 0.36 * Math.abs(Math.sin(vx * 3.1 + vy * 2.7 + vz * 4.3));
+    rp.setXYZ(i, vx * s, vy * s, vz * s);
+  }
+  rockGeo.computeVertexNormals();
+
+  // Cave ceiling overhang rocks (leaving clear center entry hole)
+  for (let i = 0; i < 24; i++) {
+    const side = i % 2 === 0 ? -1 : 1;
+    const m = new THREE.Mesh(rockGeo, rockMat);
+    const dist = 2.1 + caveRng() * 3.6;
+    m.position.set(side * dist, -13.1 - caveRng() * 0.85, -0.4 - caveRng() * 7.2);
+    m.scale.set(0.85 + caveRng() * 1.1, 0.55 + caveRng() * 0.75, 0.8 + caveRng() * 1.2);
+    m.rotation.set(caveRng() * 3, caveRng() * 3, caveRng() * 3);
+    m.castShadow = true; m.receiveShadow = true;
+    earthGroup.add(m);
+  }
+  // Cave side crags & floor boulders
+  for (let i = 0; i < 32; i++) {
+    const side = i % 2 === 0 ? -1 : 1;
+    const m = new THREE.Mesh(rockGeo, rockMat);
+    m.position.set(side * (4.6 + caveRng() * 1.1), -13.8 - caveRng() * 10.2, -0.2 - caveRng() * 8.2);
+    m.scale.set(0.9 + caveRng() * 1.3, 0.8 + caveRng() * 1.5, 0.9 + caveRng() * 1.5);
+    m.rotation.set(caveRng() * 3, caveRng() * 3, caveRng() * 3);
+    m.castShadow = true; m.receiveShadow = true;
+    earthGroup.add(m);
+  }
+  for (let i = 0; i < 16; i++) {
+    const m = new THREE.Mesh(rockGeo, rockMat);
+    const x = (caveRng() - 0.5) * 9.8;
+    if (Math.abs(x) < 1.8) continue;
+    m.position.set(x, -24.3 + caveRng() * 0.65, -0.3 - caveRng() * 7.5);
+    m.scale.set(0.9 + caveRng() * 1.2, 0.5 + caveRng() * 0.6, 0.9 + caveRng() * 1.2);
+    m.rotation.set(caveRng() * 3, caveRng() * 3, caveRng() * 3);
+    m.receiveShadow = true;
+    earthGroup.add(m);
+  }
+
+  // Layer 4: Scorched Volcanic Basalt Bridge (y: -24.5 -> -27.4)
+  addSolidCutawayBand(-24.5, -27.4, 1.78);
+
+  // Layer 5: Volcanic Lava Chamber Walls (y: -27.4 -> -37.2)
+  const lh = 9.8, lyMid = -32.3;
+  const lavaWallGeo = new THREE.BoxGeometry(8.0, lh, 11.0);
+  const lavaL = new THREE.Mesh(lavaWallGeo, earthCutMat);
+  lavaL.position.set(-(5.0 + 4.0), lyMid, -5.5);
+  lavaL.receiveShadow = true;
+  earthGroup.add(lavaL);
+
+  const lavaR = new THREE.Mesh(lavaWallGeo, earthCutMat);
+  lavaR.position.set(+(5.0 + 4.0), lyMid, -5.5);
+  lavaR.receiveShadow = true;
+  earthGroup.add(lavaR);
+
+  const lavaBack = new THREE.Mesh(new THREE.BoxGeometry(11.6, lh + 0.6, 2.0), earthCutMat);
+  lavaBack.position.set(0, lyMid, -9.8);
+  earthGroup.add(lavaBack);
+
+  // Jagged volcanic basalt crags along lava chamber walls
+  for (let i = 0; i < 22; i++) {
+    const side = i % 2 === 0 ? -1 : 1;
+    const m = new THREE.Mesh(rockGeo, rockMat);
+    m.position.set(side * (4.4 + caveRng() * 1.0), -27.8 - caveRng() * 9.0, -0.2 - caveRng() * 7.8);
+    m.scale.set(0.85 + caveRng() * 1.1, 0.9 + caveRng() * 1.3, 0.8 + caveRng() * 1.3);
+    m.rotation.set(caveRng() * 3, caveRng() * 3, caveRng() * 3);
+    earthGroup.add(m);
+  }
+
+  // Layer 6: Final Dark Obsidian Crust Wings (y: -37.2 -> -39.9)
+  const oh = 2.7, oyMid = -38.55;
+  const obsWingW = 10.6;
+  const obsGeo = new THREE.BoxGeometry(obsWingW, oh, 11.0);
+  const obsL = new THREE.Mesh(obsGeo, earthCutMat);
+  obsL.position.set(-(2.4 + obsWingW * 0.5), oyMid, -5.5);
+  obsL.castShadow = true; obsL.receiveShadow = true;
+  earthGroup.add(obsL);
+
+  const obsR = new THREE.Mesh(obsGeo, earthCutMat);
+  obsR.position.set(+(2.4 + obsWingW * 0.5), oyMid, -5.5);
+  obsR.castShadow = true; obsR.receiveShadow = true;
+  earthGroup.add(obsR);
+
+  const obsBack = new THREE.Mesh(new THREE.BoxGeometry(5.2, oh, 8.2), earthCutMat);
+  obsBack.position.set(0, oyMid, -6.9);
+  earthGroup.add(obsBack);
+
+  // Jagged volcanic floor rim boulders along lava-to-obsidian seam (hides straight horizontal seam)
+  for (let i = 0; i < 12; i++) {
+    const m = new THREE.Mesh(rockGeo, rockMat);
+    const x = -4.9 + (i / 11) * 9.8 + (caveRng() - 0.5) * 0.4;
+    if (Math.abs(x) < 1.55) continue;
+    m.position.set(x, -37.25 + (caveRng() - 0.5) * 0.35, 0.16 - caveRng() * 0.65);
+    m.scale.set(0.75 + caveRng() * 0.65, 0.45 + caveRng() * 0.45, 0.55 + caveRng() * 0.55);
+    m.rotation.set(caveRng() * 3, caveRng() * 3, caveRng() * 3);
+    earthGroup.add(m);
+  }
+
+  // Dramatic jagged rocky underside along the bottom & broken edges of the Earth's crust!
+  for (let i = 0; i < 36; i++) {
+    const side = i % 2 === 0 ? -1 : 1;
+    const m = new THREE.Mesh(rockGeo, rockMat);
+    const nearEdge = i < 12;
+    const x = nearEdge ? side * (2.05 + caveRng() * 2.4) : side * (2.35 + caveRng() * 5.8);
+    const y = nearEdge ? (-37.9 - caveRng() * 1.95) : (-39.85 - caveRng() * 0.60);
+    const z = nearEdge ? (0.12 - caveRng() * 1.8) : (-0.10 - caveRng() * 6.5);
+    m.position.set(x, y, z);
+    m.scale.set(0.85 + caveRng() * 1.15, 0.65 + caveRng() * 0.95, 0.8 + caveRng() * 1.2);
+    m.rotation.set(caveRng() * 3, caveRng() * 3, caveRng() * 3);
+    m.castShadow = true;
+    earthGroup.add(m);
+  }
+}
+
+// ============================================================
+// BREAKABLE FINAL OBSIDIAN CEILING SLABS (SHATTER AT t = 13.75s)
+// ============================================================
+const obsidianSlabs = [];
+{
+  const slabRng = mulberry32(5519);
+  const slabBaseGeo = new THREE.DodecahedronGeometry(1.0, 1);
+  const sp = slabBaseGeo.attributes.position;
+  for (let i = 0; i < sp.count; i++) {
+    const vx = sp.getX(i), vy = sp.getY(i), vz = sp.getZ(i);
+    const f = 0.84 + 0.30 * Math.cos(vx * 3.7 + vz * 2.9);
+    sp.setXYZ(i, vx * f, vy * 0.72, vz * f);
+  }
+  slabBaseGeo.computeVertexNormals();
+
+  const slabLayouts = [
+    { x: 0.0,  y: -38.55, z: -0.65, sx: 1.35, sy: 1.65, sz: 1.25 },
+    { x: -1.35,y: -38.55, z: -0.55, sx: 1.25, sy: 1.62, sz: 1.20 },
+    { x: 1.35, y: -38.55, z: -0.55, sx: 1.25, sy: 1.62, sz: 1.20 },
+    { x: -0.65,y: -39.15, z: -1.75, sx: 1.25, sy: 1.35, sz: 1.25 },
+    { x: 0.75, y: -39.15, z: -1.75, sx: 1.25, sy: 1.35, sz: 1.25 },
+    { x: -1.85,y: -39.10, z: -1.35, sx: 1.05, sy: 1.45, sz: 1.15 },
+    { x: 1.85, y: -39.10, z: -1.35, sx: 1.05, sy: 1.45, sz: 1.15 },
+    { x: 0.0,  y: -37.90, z: -1.95, sx: 1.35, sy: 1.25, sz: 1.20 },
+    { x: 0.0,  y: -39.45, z: -0.25, sx: 1.15, sy: 0.85, sz: 0.95 }
+  ];
+  for (let i = 0; i < slabLayouts.length; i++) {
+    const cfg = slabLayouts[i];
+    const m = new THREE.Mesh(slabBaseGeo, earthCutMat);
+    m.position.set(cfg.x, cfg.y, cfg.z);
+    m.scale.set(cfg.sx, cfg.sy, cfg.sz);
+    m.rotation.set(slabRng() * 0.6, slabRng() * 0.6, slabRng() * 0.4);
+    m.castShadow = true; m.receiveShadow = true;
+    earthGroup.add(m);
+    obsidianSlabs.push({
+      mesh: m,
+      homePos: m.position.clone(),
+      homeRot: m.rotation.clone(),
+      homeScale: m.scale.clone(),
+      vel: new THREE.Vector3(
+        cfg.x * (1.25 + slabRng() * 1.1) + (slabRng() - 0.5) * 2.2,
+        -2.2 - slabRng() * 3.8,
+        1.1 + slabRng() * 2.6
+      ),
+      rotVel: new THREE.Vector3(
+        (slabRng() - 0.5) * 5.2,
+        (slabRng() - 0.5) * 4.5,
+        (slabRng() - 0.5) * 5.2
+      ),
+      delay: i * 0.035
+    });
+  }
+}
+
+// ============================================================
+// LUSH SURFACE MEADOW, GRASS BLADES, DANGLING ROOTS & PEBBLES
+// ============================================================
+const surfaceSkyMesh = new THREE.Mesh(
+  new THREE.PlaneGeometry(70, 34),
+  new THREE.ShaderMaterial({
+    depthWrite: false,
+    vertexShader: `varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+    fragmentShader: `
+      varying vec2 vUv;
+      void main() {
+        vec3 horizon = vec3(0.62, 0.85, 0.98);
+        vec3 zenith  = vec3(0.14, 0.46, 0.86);
+        vec3 col = mix(horizon, zenith, smoothstep(0.05, 0.86, vUv.y));
+        // Soft sunlit clouds
+        float c1 = smoothstep(0.45, 0.82, sin(vUv.x * 8.5 + 0.8) * cos(vUv.y * 5.0 - 0.3) * 0.5 + 0.5);
+        col = mix(col, vec3(1.0, 0.99, 0.95), c1 * 0.42 * smoothstep(0.12, 0.55, vUv.y));
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `
+  })
+);
+surfaceSkyMesh.position.set(0, 12.0, -14.5);
+scene.add(surfaceSkyMesh);
+
+// Green turf cap on top of earth slice (seamless unbroken lawn on frame 0, opens when drill enters!)
+const turfMat = new THREE.MeshStandardMaterial({ color: 0x356e22, roughness: 0.90, metalness: 0.02, bumpMap: rockBump, bumpScale: 0.06 });
+let turfCenterCap;
+{
+  const turfL = new THREE.Mesh(new THREE.BoxGeometry(11.24, 0.28, 11.1), turfMat);
+  turfL.position.set(-(1.78 + 5.62), 0.11, -5.5);
+  turfL.receiveShadow = true; turfL.castShadow = true;
+  earthGroup.add(turfL);
+
+  const turfR = new THREE.Mesh(new THREE.BoxGeometry(11.24, 0.28, 11.1), turfMat);
+  turfR.position.set(+(1.78 + 5.62), 0.11, -5.5);
+  turfR.receiveShadow = true; turfR.castShadow = true;
+  earthGroup.add(turfR);
+
+  const turfBack = new THREE.Mesh(new THREE.BoxGeometry(3.6, 0.28, 9.2), turfMat);
+  turfBack.position.set(0, 0.11, -6.4);
+  turfBack.receiveShadow = true;
+  earthGroup.add(turfBack);
+
+  turfCenterCap = new THREE.Mesh(new THREE.BoxGeometry(3.58, 0.28, 1.85), turfMat);
+  turfCenterCap.position.set(0, 0.11, -0.92);
+  turfCenterCap.receiveShadow = true; turfCenterCap.castShadow = true;
+  earthGroup.add(turfCenterCap);
+}
+
+// Instanced 3D curved organic meadow grass tufts (no picket-fence cones!)
+const grassRng = mulberry32(9101);
+const GRASS_COUNT = 260;
+const grassBladeGeo = new THREE.PlaneGeometry(0.11, 0.72, 1, 4);
+{
+  const gp = grassBladeGeo.attributes.position;
+  for (let i = 0; i < gp.count; i++) {
+    const vx = gp.getX(i);
+    const vy = gp.getY(i) + 0.36; // shift bottom to y=0
+    const f = vy / 0.72;
+    const taper = 1.0 - f * 0.92;
+    const bend = f * f * 0.24;
+    gp.setXYZ(i, vx * taper, vy, bend);
+  }
+  grassBladeGeo.computeVertexNormals();
+}
+const grassMat = new THREE.MeshStandardMaterial({ color: 0x56a432, roughness: 0.78, side: THREE.DoubleSide });
+const grassInst = new THREE.InstancedMesh(grassBladeGeo, grassMat, GRASS_COUNT);
+grassInst.castShadow = false; grassInst.receiveShadow = true;
+const grassData = [];
+{
+  const dummy = new THREE.Object3D();
+  const c = new THREE.Color();
+  for (let i = 0; i < GRASS_COUNT; i++) {
+    const cluster = Math.floor(i / 5);
+    const cr = mulberry32(cluster * 97 + 13);
+    let cx = (cr() - 0.5) * 14.5;
+    const cz = -0.12 - cr() * 4.6;
+    if (Math.abs(cx) < 1.85 && cz > -1.85) cx = (cx < 0 ? -1 : 1) * (1.92 + cr() * 3.0);
+    const x = cx + (grassRng() - 0.5) * 0.36;
+    const z = cz + (grassRng() - 0.5) * 0.36;
+    const s = 0.55 + grassRng() * 1.15;
+    const tilt = 0.12 + grassRng() * 0.48;
+    const yaw = grassRng() * Math.PI * 2;
+    dummy.position.set(x, 0.22, z);
+    dummy.rotation.set(tilt, yaw, (grassRng() - 0.5) * 0.35);
+    dummy.scale.set(s, s * (0.7 + grassRng() * 0.75), s);
+    dummy.updateMatrix();
+    grassInst.setMatrixAt(i, dummy.matrix);
+    c.setHSL(0.24 + (grassRng() - 0.5) * 0.07, 0.50 + grassRng() * 0.22, 0.26 + grassRng() * 0.22);
+    grassInst.setColorAt(i, c);
+    grassData.push({ x, z, s, tilt, yaw, phase: grassRng() * 6.28 });
+  }
+  grassInst.instanceMatrix.needsUpdate = true;
+  grassInst.instanceColor.needsUpdate = true;
+  earthGroup.add(grassInst);
+}
+
+// Dangling organic roots along the front topsoil cut edge
+{
+  const rootRng = mulberry32(3141);
+  const rootMat = new THREE.MeshStandardMaterial({ color: 0x4b331d, roughness: 0.94 });
+  for (let i = 0; i < 20; i++) {
+    const x = (rootRng() - 0.5) * 9.5;
+    if (Math.abs(x) < 1.55) continue;
+    const len = 0.65 + rootRng() * 1.25;
+    const pts = [
+      new THREE.Vector3(x, 0.02, 0.03),
+      new THREE.Vector3(x + (rootRng() - 0.5) * 0.25, -len * 0.38, 0.08 + rootRng() * 0.06),
+      new THREE.Vector3(x + (rootRng() - 0.5) * 0.42, -len * 0.74, 0.05 + rootRng() * 0.06),
+      new THREE.Vector3(x + (rootRng() - 0.5) * 0.5, -len, 0.02)
+    ];
+    const curve = new THREE.CatmullRomCurve3(pts);
+    const tube = new THREE.Mesh(new THREE.TubeGeometry(curve, 10, 0.028 + rootRng() * 0.022, 5, false), rootMat);
+    tube.castShadow = true;
+    earthGroup.add(tube);
+  }
+}
+
+// Embedded cutaway pebbles & strata stones on front slice (outside borehole)
+{
+  const pebRng = mulberry32(7731);
+  const pebGeo = new THREE.DodecahedronGeometry(0.16, 0);
+  const pebMat = new THREE.MeshStandardMaterial({ color: 0x8b7e6d, roughness: 0.88, metalness: 0.05 });
+  const pebInst = new THREE.InstancedMesh(pebGeo, pebMat, 95);
+  const dummy = new THREE.Object3D();
+  const c = new THREE.Color();
+  for (let i = 0; i < 95; i++) {
+    const side = pebRng() > 0.5 ? 1 : -1;
+    const x = side * (1.85 + pebRng() * 4.5);
+    const y = -0.5 - pebRng() * 12.0;
+    dummy.position.set(x, y, 0.02 + pebRng() * 0.05);
+    dummy.rotation.set(pebRng() * 3, pebRng() * 3, pebRng() * 3);
+    dummy.scale.set(0.6 + pebRng() * 1.4, 0.4 + pebRng() * 0.9, 0.35 + pebRng() * 0.5);
+    dummy.updateMatrix();
+    pebInst.setMatrixAt(i, dummy.matrix);
+    const g = 0.25 + pebRng() * 0.42;
+    c.setRGB(g * 1.05, g * 0.96, g * 0.86);
+    pebInst.setColorAt(i, c);
+  }
+  pebInst.instanceMatrix.needsUpdate = true;
+  pebInst.instanceColor.needsUpdate = true;
+  pebInst.castShadow = true; pebInst.receiveShadow = true;
+  earthGroup.add(pebInst);
+}
+
+// ============================================================
+// DESTRUCTIBLE 3D T-REX DINOSAUR SKELETON IN FOSSIL SANDSTONE
+// ============================================================
+const boneMat = new THREE.MeshStandardMaterial({
+  map: boneAlbedo,
+  color: 0xf2e6cc,
+  roughness: 0.62,
+  metalness: 0.05,
+  bumpMap: rockBump,
+  bumpScale: 0.03
+});
+const boneDarkMat = new THREE.MeshStandardMaterial({
+  color: 0x3b2a19,
+  roughness: 0.95
+});
+const toothMat = new THREE.MeshStandardMaterial({
+  color: 0xfff8e6,
+  roughness: 0.26,
+  metalness: 0.06
+});
+
+const dinoPieces = [];
+const dinoGroup = new THREE.Group();
+scene.add(dinoGroup);
+
+function registerDinoPiece(obj, triggerY, burstDir, destructible = true) {
+  obj.traverse((ch) => {
+    if (ch.isMesh) { ch.castShadow = true; ch.receiveShadow = true; }
+  });
+  dinoGroup.add(obj);
+  if (!destructible) return;
+  const r = mulberry32(Math.floor(Math.abs(triggerY * 1000) + dinoPieces.length * 137));
+  dinoPieces.push({
+    obj,
+    homePos: obj.position.clone(),
+    homeRot: obj.rotation.clone(),
+    triggerY,
+    broken: false,
+    breakTime: 0,
+    vel: new THREE.Vector3(
+      burstDir.x + (r() - 0.5) * 3.0,
+      burstDir.y + 1.5 + r() * 3.5,
+      burstDir.z + 2.5 + r() * 3.8
+    ),
+    rotVel: new THREE.Vector3(
+      (r() - 0.5) * 11,
+      (r() - 0.5) * 11,
+      (r() - 0.5) * 11
+    )
+  });
+}
+
+// 1. ORGANIC MUSEUM-GRADE 3D T-REX SKULL — Right in the drill path (x ~ 0.45, y ~ -4.35, z = 0.22)!
+// Piece A: Sculpted Organic Rear Cranium + Arched Brow Ridge + Recessed Orbit & Temporal Fenestra
+{
+  const cranium = new THREE.Group();
+  cranium.position.set(0.15, -4.15, 0.20);
+
+  // Sculpted rounded-tapered braincase (ExtrudeGeometry organic bone silhouette with smooth bevel!)
+  const cranShape = new THREE.Shape();
+  cranShape.moveTo(-0.76, -0.32);
+  cranShape.quadraticCurveTo(-0.84, 0.22, -0.42, 0.54);
+  cranShape.quadraticCurveTo( 0.02, 0.62,  0.42, 0.48);
+  cranShape.lineTo(0.46, 0.26);
+  cranShape.quadraticCurveTo( 0.26, 0.34,  0.04, 0.28);
+  cranShape.quadraticCurveTo(-0.20, 0.22, -0.22, -0.02);
+  cranShape.quadraticCurveTo(-0.18, -0.26,  0.10, -0.24);
+  cranShape.lineTo(0.46, -0.18);
+  cranShape.lineTo(0.42, -0.36);
+  cranShape.quadraticCurveTo(-0.15, -0.48, -0.76, -0.32);
+  // Real pierced temporal fenestra hole!
+  const holeFen = new THREE.Path();
+  holeFen.absellipse(-0.46, 0.14, 0.16, 0.20, 0, Math.PI * 2, true, 0.15);
+  cranShape.holes.push(holeFen);
+
+  const cranGeo = new THREE.ExtrudeGeometry(cranShape, {
+    depth: 0.30, bevelEnabled: true, bevelThickness: 0.09, bevelSize: 0.07, bevelSegments: 4
+  });
+  cranGeo.center();
+  const cranMesh = new THREE.Mesh(cranGeo, boneMat);
+  cranium.add(cranMesh);
+
+  // Dark socket backing shadow behind pierced eye & fenestra
+  const socketBack = new THREE.Mesh(new THREE.SphereGeometry(0.46, 12, 10), boneDarkMat);
+  socketBack.scale.set(1.25, 0.72, 0.22);
+  socketBack.position.set(-0.08, 0.08, -0.08);
+  cranium.add(socketBack);
+
+  // Heavy bony lacrimal brow horn above eye orbit
+  const browHorn = new THREE.Mesh(new THREE.CapsuleGeometry(0.10, 0.48, 6, 10), boneMat);
+  browHorn.position.set(0.06, 0.48, 0.14);
+  browHorn.rotation.z = Math.PI * 0.46;
+  cranium.add(browHorn);
+
+  registerDinoPiece(cranium, -3.75, new THREE.Vector3(-3.8, 3.2, 4.2));
+}
+
+// Piece B: Sculpted Tapered T-Rex Maxilla Snout + Pierced Antorbital Cavity & Nostril + Curved Predator Fangs
+{
+  const snout = new THREE.Group();
+  snout.position.set(1.12, -4.18, 0.20);
+
+  const snoutShape = new THREE.Shape();
+  snoutShape.moveTo(-0.58, -0.34);
+  snoutShape.lineTo(-0.54,  0.46);
+  snoutShape.quadraticCurveTo(0.18, 0.42, 0.72, 0.22);
+  snoutShape.quadraticCurveTo(0.96, 0.10, 0.92, -0.14);
+  snoutShape.quadraticCurveTo(0.76, -0.34, 0.36, -0.32);
+  snoutShape.quadraticCurveTo(-0.12, -0.26, -0.58, -0.34);
+
+  // Iconic pierced antorbital fenestra + oval nostril
+  const antorb = new THREE.Path();
+  antorb.absellipse(-0.14, 0.08, 0.22, 0.17, 0, Math.PI * 2, true, -0.12);
+  snoutShape.holes.push(antorb);
+  const nostr = new THREE.Path();
+  nostr.absellipse(0.56, 0.06, 0.14, 0.085, 0, Math.PI * 2, true, -0.18);
+  snoutShape.holes.push(nostr);
+
+  const snoutGeo = new THREE.ExtrudeGeometry(snoutShape, {
+    depth: 0.26, bevelEnabled: true, bevelThickness: 0.085, bevelSize: 0.065, bevelSegments: 4
+  });
+  snoutGeo.center();
+  const snoutMesh = new THREE.Mesh(snoutGeo, boneMat);
+  snout.add(snoutMesh);
+
+  const snoutBack = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.26, 0.08), boneDarkMat);
+  snoutBack.position.set(0.08, 0.03, -0.09);
+  snout.add(snoutBack);
+
+  // Curved staggered ivory predator fangs!
+  for (let i = 0; i < 8; i++) {
+    const fLen = 0.20 + Math.sin((i / 7) * Math.PI) * 0.16;
+    const fang = new THREE.Mesh(new THREE.ConeGeometry(0.055, fLen, 7), toothMat);
+    fang.rotation.x = Math.PI;
+    fang.rotation.z = -0.16 - i * 0.015;
+    fang.position.set(-0.56 + i * 0.185, -0.34 - fLen * 0.25, 0.10);
+    snout.add(fang);
+  }
+  registerDinoPiece(snout, -3.95, new THREE.Vector3(4.8, 3.6, 4.6));
+}
+
+// Piece C: Organic Curved Lower Mandible Jaw + Lower Fangs
+{
+  const jaw = new THREE.Group();
+  jaw.position.set(0.84, -4.96, 0.19);
+  jaw.rotation.z = -0.26;
+
+  const jawShape = new THREE.Shape();
+  jawShape.moveTo(-0.92, 0.10);
+  jawShape.quadraticCurveTo(-0.32, 0.18, 0.36, 0.14);
+  jawShape.quadraticCurveTo(0.84, 0.12, 0.94, 0.00);
+  jawShape.quadraticCurveTo(0.86, -0.18, 0.32, -0.18);
+  jawShape.quadraticCurveTo(-0.36, -0.24, -0.94, -0.12);
+  jawShape.closePath();
+
+  const jawGeo = new THREE.ExtrudeGeometry(jawShape, {
+    depth: 0.22, bevelEnabled: true, bevelThickness: 0.07, bevelSize: 0.05, bevelSegments: 3
+  });
+  jawGeo.center();
+  jaw.add(new THREE.Mesh(jawGeo, boneMat));
+
+  for (let i = 0; i < 7; i++) {
+    const fLen = 0.16 + Math.sin((i / 6) * Math.PI) * 0.11;
+    const f = new THREE.Mesh(new THREE.ConeGeometry(0.048, fLen, 7), toothMat);
+    f.position.set(-0.32 + i * 0.185, 0.16 + fLen * 0.25, 0.09);
+    f.rotation.z = 0.12;
+    jaw.add(f);
+  }
+  registerDinoPiece(jaw, -4.55, new THREE.Vector3(4.2, -1.2, 5.0));
+}
+
+// 2. CURVED SPINAL COLUMN VERTEBRAE (sweeping left from skull across shaft)
+{
+  const spineCount = 10;
+  for (let i = 0; i < spineCount; i++) {
+    const t = i / (spineCount - 1);
+    const x = -0.68 - t * 3.15;
+    const y = -4.55 - Math.sin(t * Math.PI * 0.85) * 0.92 - t * 0.48;
+    const vGroup = new THREE.Group();
+    vGroup.position.set(x, y, 0.16);
+    vGroup.rotation.z = 0.35 - t * 0.65;
+
+    const centrum = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.18, 0.28, 10), boneMat);
+    centrum.rotation.z = Math.PI * 0.5;
+    vGroup.add(centrum);
+
+    const neural = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.42, 0.14), boneMat);
+    neural.position.set(0, 0.26, 0);
+    vGroup.add(neural);
+
+    const hitByDrill = Math.abs(x) < 1.85;
+    registerDinoPiece(vGroup, y + 0.35, new THREE.Vector3(x < 0 ? -4.2 : 3.5, 2.2, 3.8), hitByDrill);
+  }
+}
+
+// 3. DRAMATIC ARCHED RIBCAGE (curving down through the borehole & flanking sandstone)
+{
+  const ribXs = [-2.9, -2.4, -1.9, -1.38, -0.86, -0.34, 0.20, 0.72];
+  for (let i = 0; i < ribXs.length; i++) {
+    const rx = ribXs[i];
+    const len = 1.65 - Math.abs(i - 4) * 0.14;
+    const topY = -4.95 - (i < 3 ? (3 - i) * 0.18 : 0);
+    const curve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(0, 0, 0),
+      new THREE.Vector3(0.28, -len * 0.42, 0.18),
+      new THREE.Vector3(0.14, -len * 0.82, 0.12),
+      new THREE.Vector3(-0.18, -len, 0.0)
+    ]);
+    const ribMesh = new THREE.Mesh(new THREE.TubeGeometry(curve, 12, 0.078, 7, false), boneMat);
+    ribMesh.position.set(rx, topY, 0.14);
+    const hitByDrill = Math.abs(rx) < 1.72;
+    registerDinoPiece(
+      ribMesh,
+      topY - 0.15,
+      new THREE.Vector3(rx < 0 ? -4.8 : 4.8, 1.4, 4.5),
+      hitByDrill
+    );
+  }
+}
+
+// 4. FLANKING FOSSILS (Right-side T-Rex claw/femur & spiral ammonite — stays embedded to tell the story!)
+{
+  const femurGroup = new THREE.Group();
+  femurGroup.position.set(2.85, -5.85, 0.14);
+  femurGroup.rotation.z = -0.58;
+  const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.11, 1.45, 10), boneMat);
+  femurGroup.add(shaft);
+  const k1 = new THREE.Mesh(new THREE.SphereGeometry(0.20, 10, 8), boneMat);
+  k1.position.set(-0.08, 0.72, 0); femurGroup.add(k1);
+  const k2 = new THREE.Mesh(new THREE.SphereGeometry(0.18, 10, 8), boneMat);
+  k2.position.set(0.10, 0.68, 0); femurGroup.add(k2);
+  const k3 = new THREE.Mesh(new THREE.SphereGeometry(0.18, 10, 8), boneMat);
+  k3.position.set(-0.06, -0.72, 0); femurGroup.add(k3);
+  const k4 = new THREE.Mesh(new THREE.SphereGeometry(0.18, 10, 8), boneMat);
+  k4.position.set(0.10, -0.72, 0); femurGroup.add(k4);
+  registerDinoPiece(femurGroup, -99, new THREE.Vector3(), false);
+
+  // Spiral Ammonite shell fossil embedded on upper-right sandstone
+  const ammPts = [];
+  for (let i = 0; i <= 36; i++) {
+    const a = i * 0.36;
+    const r = 0.04 + i * 0.013;
+    ammPts.push(new THREE.Vector3(Math.cos(a) * r, Math.sin(a) * r, 0));
+  }
+  const ammCurve = new THREE.CatmullRomCurve3(ammPts);
+  const ammMesh = new THREE.Mesh(new THREE.TubeGeometry(ammCurve, 36, 0.065, 6, false), boneMat);
+  ammMesh.position.set(2.75, -3.55, 0.08);
+  registerDinoPiece(ammMesh, -99, new THREE.Vector3(), false);
+}
+
+// ============================================================
+// HERO INDUSTRIAL AUGER DRILL WITH THERMAL MELTING SHADER
+// ============================================================
+const drillHeatUniforms = {
+  uHeat: { value: 0.0 },
+  uMelt: { value: 0.0 },
+  uTime: { value: 0.0 }
+};
+
+function makeHeatedSteelMat(baseColor, roughness, metalness, bumpScale = 0.05) {
+  const mat = new THREE.MeshStandardMaterial({
+    map: steelAlbedo,
+    bumpMap: steelBump,
+    bumpScale,
+    color: baseColor,
+    roughness,
+    metalness
+  });
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uHeat = drillHeatUniforms.uHeat;
+    shader.uniforms.uMelt = drillHeatUniforms.uMelt;
+    shader.uniforms.uTime = drillHeatUniforms.uTime;
+
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', `#include <common>
+        uniform float uMelt;
+        uniform float uTime;
+        varying float vLocalY;
+        varying vec3 vLocalPos;
+      `)
+      .replace('#include <begin_vertex>', `#include <begin_vertex>
+        vLocalPos = position;
+        vLocalY = position.y;
+        if (uMelt > 0.001) {
+          float tipMask = 1.0 - smoothstep(0.0, 2.85, position.y);
+          float tipPow = tipMask * tipMask;
+          float ang = atan(position.z, position.x);
+          // Viscous molten warping, slumping flutes & sagging drip lobes
+          float lobe = 0.55 + 0.45 * sin(ang * 3.0 + position.y * 2.2) * cos(ang * 2.0 - 0.7);
+          float ripple = sin(position.y * 8.5 - uTime * 3.8 + ang * 2.0) * 0.055 * tipMask * uMelt;
+          // Blunt the sharp nose while bulging molten mass slightly lower
+          float r = length(transformed.xz);
+          float swell = 1.0 + uMelt * tipPow * (0.26 * lobe - 0.14 * smoothstep(0.8, 2.4, position.y));
+          if (r > 0.001) {
+            transformed.x = transformed.x * swell + (transformed.x / r) * ripple;
+            transformed.z = transformed.z * swell + (transformed.z / r) * ripple;
+          }
+          // Heavy viscous downward sag at nose & lower blade rims
+          transformed.y -= uMelt * tipPow * (0.48 * lobe + 0.12 * smoothstep(0.3, 1.35, r));
+          // Slight softened rounding right at y ~ 0
+          transformed.y += uMelt * 0.24 * exp(-position.y * 4.5);
+        }
+      `);
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', `#include <common>
+        uniform float uHeat;
+        uniform float uMelt;
+        uniform float uTime;
+        varying float vLocalY;
+        varying vec3 vLocalPos;
+      `)
+      .replace('#include <color_fragment>', `#include <color_fragment>
+        // Heat-scorched steel darkening near lower auger
+        float scorch = clamp(uHeat * 1.15 - vLocalY * 0.16, 0.0, 1.0);
+        diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.45, 0.36, 0.32), scorch * 0.7);
+      `)
+      .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+        if (uHeat > 0.005) {
+          float ang = atan(vLocalPos.z, vLocalPos.x);
+          float shimmer = 0.92 + 0.08 * sin(vLocalY * 7.0 - uTime * 4.5 + ang * 3.0);
+          float h = clamp((uHeat * 1.48 - vLocalY * 0.23) * shimmer, 0.0, 1.25);
+          vec3 glow = vec3(0.0);
+          glow = mix(glow, vec3(0.85, 0.05, 0.01), smoothstep(0.06, 0.35, h));
+          glow = mix(glow, vec3(2.45, 0.48, 0.04), smoothstep(0.32, 0.70, h));
+          glow = mix(glow, vec3(4.60, 2.95, 1.25), smoothstep(0.68, 1.05, h));
+          totalEmissiveRadiance += glow;
+        }
+      `);
+  };
+  return mat;
+}
+
+const drillSteelMat = makeHeatedSteelMat(0xa5aeb8, 0.34, 0.84, 0.05);
+const drillFluteMat = makeHeatedSteelMat(0xc4cdd8, 0.25, 0.90, 0.035);
+const drillTeethMat = makeHeatedSteelMat(0xe4ecf4, 0.18, 0.94, 0.02);
+const drillCollarYellowMat = new THREE.MeshStandardMaterial({
+  map: hazardAlbedo,
+  bumpMap: steelBump,
+  bumpScale: 0.04,
+  roughness: 0.42,
+  metalness: 0.32
+});
+const drillDarkMetalMat = new THREE.MeshStandardMaterial({
+  map: steelAlbedo,
+  color: 0x2d3239,
+  roughness: 0.46,
+  metalness: 0.80
+});
+const drillChromeMat = new THREE.MeshStandardMaterial({
+  color: 0xe6eef6,
+  roughness: 0.14,
+  metalness: 0.96
+});
+const drillLampMat = new THREE.MeshStandardMaterial({
+  color: 0xffffff,
+  emissive: 0xffe6b3,
+  emissiveIntensity: 2.6,
+  roughness: 0.2
+});
+const moltenDripMat = new THREE.MeshStandardMaterial({
+  color: 0xffcc55,
+  emissive: 0xff6a08,
+  emissiveIntensity: 3.4,
+  roughness: 0.18,
+  metalness: 0.1
+});
+
+// Build thick beveled double-helix steel auger blade geometry
+function buildHelixBladeGeometry(phaseOffset) {
+  const segs = 128;
+  const turns = 2.75;
+  const yStart = 0.28;
+  const yEnd = 5.45;
+  // 4-point beveled rectangular cross-section: [innerTop, outerTop, outerBot, innerBot]
+  const positions = [];
+  const uvs = [];
+  const indices = [];
+
+  for (let i = 0; i <= segs; i++) {
+    const f = i / segs;
+    const y = lerp(yStart, yEnd, f);
+    const ang = phaseOffset + f * turns * Math.PI * 2;
+    const ca = Math.cos(ang), sa = Math.sin(ang);
+
+    // Taper smoothly from sharp nose up to full heavy industrial radius
+    const taper = smoothstep(0.0, 0.48, f);
+    const rInner = lerp(0.16, 0.88, taper);
+    const rOuter = lerp(0.42, 1.44, Math.pow(taper, 0.78));
+    const halfThick = lerp(0.07, 0.15, taper);
+    const outerHalf = halfThick * 0.48; // sharp beveled outer cutting edge!
+
+    // 4 vertices per ring (innerTop, outerTop, outerBot, innerBot)
+    positions.push(
+      ca * rInner, y + halfThick, sa * rInner,
+      ca * rOuter, y + outerHalf, sa * rOuter,
+      ca * rOuter, y - outerHalf, sa * rOuter,
+      ca * rInner, y - halfThick, sa * rInner
+    );
+    uvs.push(
+      0, f * 6,
+      1, f * 6,
+      1, f * 6 + 0.1,
+      0, f * 6 + 0.1
+    );
+
+    if (i < segs) {
+      const b = i * 4;
+      const n = (i + 1) * 4;
+      for (let k = 0; k < 4; k++) {
+        const k1 = (k + 1) % 4;
+        indices.push(b + k, n + k, n + k1);
+        indices.push(b + k, n + k1, b + k1);
+      }
+    }
+  }
+  // End caps
+  indices.push(0, 1, 2, 0, 2, 3);
+  const last = segs * 4;
+  indices.push(last, last + 2, last + 1, last, last + 3, last + 2);
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+const drillGroup = new THREE.Group();
+drillGroup.position.set(0, 1.8, -0.18);
+scene.add(drillGroup);
+
+const drillSpinGroup = new THREE.Group();
+drillGroup.add(drillSpinGroup);
+
+// 1. High-resolution tapered steel mandrel core (48 vertical rings for smooth melting)
+{
+  const pts = [];
+  const steps = 48;
+  for (let i = 0; i <= steps; i++) {
+    const f = i / steps;
+    const y = f * 5.65;
+    let r;
+    if (f < 0.04) {
+      r = lerp(0.03, 0.22, f / 0.04);
+    } else if (f < 0.56) {
+      const tf = (f - 0.04) / 0.52;
+      r = lerp(0.22, 0.94, Math.pow(tf, 0.85));
+    } else {
+      r = 0.94 + 0.04 * Math.sin(f * Math.PI * 12);
+    }
+    pts.push(new THREE.Vector2(r, y));
+  }
+  const coreGeo = new THREE.LatheGeometry(pts, 32);
+  const coreMesh = new THREE.Mesh(coreGeo, drillSteelMat);
+  coreMesh.castShadow = true; coreMesh.receiveShadow = true;
+  drillSpinGroup.add(coreMesh);
+}
+
+// 2. Double-helix heavy swept auger blades
+for (let h = 0; h < 2; h++) {
+  const blade = new THREE.Mesh(buildHelixBladeGeometry(h * Math.PI), drillFluteMat);
+  blade.castShadow = true; blade.receiveShadow = true;
+  drillSpinGroup.add(blade);
+}
+
+// 3. 38 Tungsten-Carbide Cutting Teeth along outer rims of both helices
+{
+  const toothGeo = new THREE.ConeGeometry(0.11, 0.34, 6);
+  toothGeo.rotateZ(Math.PI * 0.42);
+  const teethCount = 38;
+  const teethInst = new THREE.InstancedMesh(toothGeo, drillTeethMat, teethCount);
+  teethInst.castShadow = true;
+  const dummy = new THREE.Object3D();
+  let idx = 0;
+  for (let h = 0; h < 2; h++) {
+    for (let j = 0; j < 19; j++) {
+      const f = 0.06 + (j / 18) * 0.88;
+      const y = lerp(0.28, 5.45, f);
+      const ang = h * Math.PI + f * 2.75 * Math.PI * 2;
+      const taper = smoothstep(0.0, 0.48, f);
+      const rOuter = lerp(0.42, 1.44, Math.pow(taper, 0.78));
+      dummy.position.set(Math.cos(ang) * (rOuter + 0.04), y - 0.04, Math.sin(ang) * (rOuter + 0.04));
+      dummy.rotation.set(0, -ang + 0.3, -0.35);
+      const s = lerp(0.62, 1.08, taper);
+      dummy.scale.set(s, s, s);
+      dummy.updateMatrix();
+      teethInst.setMatrixAt(idx++, dummy.matrix);
+    }
+  }
+  teethInst.instanceMatrix.needsUpdate = true;
+  drillSpinGroup.add(teethInst);
+}
+
+// 4. Molten dripping slag tendrils attached to nose (scale up as drill melts!)
+const meltDripGroup = new THREE.Group();
+drillSpinGroup.add(meltDripGroup);
+const meltTendrils = [];
+{
+  const dripGeo = new THREE.SphereGeometry(0.22, 14, 12);
+  // Stretch bottom of sphere into a viscous hanging droplet
+  const dp = dripGeo.attributes.position;
+  for (let i = 0; i < dp.count; i++) {
+    const vx = dp.getX(i), vy = dp.getY(i), vz = dp.getZ(i);
+    const pinch = vy < 0 ? 1.0 + vy * 1.4 : 1.0 - vy * 0.4;
+    dp.setXYZ(i, vx * Math.max(0.35, pinch), vy * (vy < 0 ? 2.6 : 1.0), vz * Math.max(0.35, pinch));
+  }
+  dripGeo.computeVertexNormals();
+
+  const dripConfigs = [
+    { x: 0.0,   y: 0.05, z: 0.0,   sx: 1.25, sy: 1.55, sz: 1.25 },
+    { x: 0.36,  y: 0.38, z: 0.24,  sx: 0.72, sy: 1.20, sz: 0.72 },
+    { x: -0.38, y: 0.42, z: 0.18,  sx: 0.68, sy: 1.12, sz: 0.68 },
+    { x: 0.08,  y: 0.62, z: -0.36, sx: 0.64, sy: 1.05, sz: 0.64 }
+  ];
+  for (const dc of dripConfigs) {
+    const m = new THREE.Mesh(dripGeo, moltenDripMat);
+    m.position.set(dc.x, dc.y, dc.z);
+    m.scale.set(0.001, 0.001, 0.001);
+    meltDripGroup.add(m);
+    meltTendrils.push({ mesh: m, cfg: dc });
+  }
+}
+
+// 5. Long Fluted Steel Drive Kelly Bar extending up through the carved shaft
+{
+  const barLen = 52.0;
+  const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.62, 0.66, barLen, 18), drillDarkMetalMat);
+  bar.position.y = 9.4 + barLen * 0.5;
+  bar.castShadow = true; bar.receiveShadow = true;
+  drillSpinGroup.add(bar);
+
+  // 6 vertical machined torque splines on the drive shaft
+  const ribGeo = new THREE.BoxGeometry(0.14, barLen, 0.14);
+  for (let i = 0; i < 6; i++) {
+    const a = (i / 6) * Math.PI * 2;
+    const rib = new THREE.Mesh(ribGeo, drillSteelMat);
+    rib.position.set(Math.cos(a) * 0.64, 9.4 + barLen * 0.5, Math.sin(a) * 0.64);
+    rib.rotation.y = -a;
+    drillSpinGroup.add(rib);
+  }
+}
+
+// 6. Heavy Industrial Non-Spinning Hydraulic Gearbox Collar (y = 5.5 -> 9.6)
+const drillCollarGroup = new THREE.Group();
+drillGroup.add(drillCollarGroup);
+const hydraulicPistons = [];
+{
+  // Lower heavy flanged bearing ring
+  const flangeBot = new THREE.Mesh(new THREE.CylinderGeometry(1.52, 1.48, 0.44, 24), drillDarkMetalMat);
+  flangeBot.position.y = 5.72;
+  flangeBot.castShadow = true; flangeBot.receiveShadow = true;
+  drillCollarGroup.add(flangeBot);
+
+  // 12 Hex bolts around lower flange
+  const boltGeo = new THREE.CylinderGeometry(0.085, 0.085, 0.18, 6);
+  for (let i = 0; i < 12; i++) {
+    const a = (i / 12) * Math.PI * 2;
+    const bolt = new THREE.Mesh(boltGeo, drillChromeMat);
+    bolt.position.set(Math.cos(a) * 1.40, 5.96, Math.sin(a) * 1.40);
+    drillCollarGroup.add(bolt);
+  }
+
+  // Main weathered safety-yellow hazard-striped gearbox drum
+  const drum = new THREE.Mesh(new THREE.CylinderGeometry(1.42, 1.42, 2.45, 24), drillCollarYellowMat);
+  drum.position.y = 7.15;
+  drum.castShadow = true; drum.receiveShadow = true;
+  drillCollarGroup.add(drum);
+
+  // Upper reinforced steel collar ring + conical shroud
+  const flangeTop = new THREE.Mesh(new THREE.CylinderGeometry(1.48, 1.48, 0.34, 24), drillDarkMetalMat);
+  flangeTop.position.y = 8.48;
+  flangeTop.castShadow = true;
+  drillCollarGroup.add(flangeTop);
+
+  const shroud = new THREE.Mesh(new THREE.CylinderGeometry(0.88, 1.38, 0.95, 20), drillDarkMetalMat);
+  shroud.position.y = 9.10;
+  shroud.castShadow = true;
+  drillCollarGroup.add(shroud);
+
+  // 4 Heavy Hydraulic Piston Assemblies around the collar
+  const pAngles = [Math.PI * 0.25, Math.PI * 0.75, -Math.PI * 0.75, -Math.PI * 0.25];
+  for (let i = 0; i < 4; i++) {
+    const a = pAngles[i];
+    const rx = Math.cos(a) * 1.46;
+    const rz = Math.sin(a) * 1.46;
+
+    const sleeve = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.16, 1.45, 12), drillDarkMetalMat);
+    sleeve.position.set(rx, 7.62, rz);
+    sleeve.castShadow = true;
+    drillCollarGroup.add(sleeve);
+
+    const rod = new THREE.Mesh(new THREE.CylinderGeometry(0.095, 0.095, 1.35, 12), drillChromeMat);
+    rod.position.set(rx, 6.55, rz);
+    rod.castShadow = true;
+    drillCollarGroup.add(rod);
+    hydraulicPistons.push({ mesh: rod, baseY: 6.55, phase: i * 1.57 });
+  }
+
+  // 2 Bright Industrial Work Lamps under the front edge of the collar
+  for (const sx of [-0.72, 0.72]) {
+    const housing = new THREE.Mesh(new THREE.CylinderGeometry(0.20, 0.24, 0.28, 12), drillDarkMetalMat);
+    housing.position.set(sx, 5.56, 1.24);
+    housing.rotation.x = 0.22;
+    drillCollarGroup.add(housing);
+
+    const lens = new THREE.Mesh(new THREE.CircleGeometry(0.18, 12), drillLampMat);
+    lens.position.set(sx, 5.42, 1.27);
+    lens.rotation.x = Math.PI * 0.5 + 0.22;
+    drillCollarGroup.add(lens);
+  }
+}
+
+// ============================================================
+// GLOWING CRYSTAL CAVERN (68 FACETED SPIRES + 4 SHATTER WAVES)
+// ============================================================
+function buildCrystalGeometry() {
+  // True hexagonal prism + sharp 6-sided pyramid tip, flat-shaded crisp facets
+  const sides = 6;
+  const hBody = 0.72;
+  const hTip = 1.0;
+  const rBase = 0.19;
+  const rShoulder = 0.155;
+  const pos = [];
+
+  for (let i = 0; i < sides; i++) {
+    const a0 = (i / sides) * Math.PI * 2;
+    const a1 = ((i + 1) / sides) * Math.PI * 2;
+    const x0b = Math.cos(a0) * rBase, z0b = Math.sin(a0) * rBase;
+    const x1b = Math.cos(a1) * rBase, z1b = Math.sin(a1) * rBase;
+    const x0s = Math.cos(a0) * rShoulder, z0s = Math.sin(a0) * rShoulder;
+    const x1s = Math.cos(a1) * rShoulder, z1s = Math.sin(a1) * rShoulder;
+
+    // Prism side quad (2 tris)
+    pos.push(x0b, 0, z0b, x1b, 0, z1b, x1s, hBody, z1s);
+    pos.push(x0b, 0, z0b, x1s, hBody, z1s, x0s, hBody, z0s);
+    // Sharp pyramidal tip facet
+    pos.push(x0s, hBody, z0s, x1s, hBody, z1s, 0, hTip, 0);
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.computeVertexNormals();
+  return geo;
+}
+
+const crystalGeo = buildCrystalGeometry();
+const crystalPalette = [
+  { color: 0x9b2eff, emissive: 0x7700ee, hex: 0x8e1cff }, // Deep Electric Amethyst
+  { color: 0x1ae6ff, emissive: 0x0099dd, hex: 0x00b8ff }, // Vivid Bioluminescent Cyan
+  { color: 0xff2b8e, emissive: 0xd60062, hex: 0xff1078 }  // Rich Hot Magenta-Rose
+];
+
+const crystalMats = crystalPalette.map((p) => new THREE.MeshPhysicalMaterial({
+  color: p.color,
+  emissive: p.emissive,
+  emissiveIntensity: 0.78,
+  roughness: 0.07,
+  metalness: 0.10,
+  clearcoat: 1.0,
+  clearcoatRoughness: 0.05
+}));
+
+const crystalGroup = new THREE.Group();
+scene.add(crystalGroup);
+const crystalSpires = [];
+const CRYSTAL_WAVE_TIMES = [6.02, 6.62, 7.18, 7.72];
+
+{
+  const cRng = mulberry32(6042);
+
+  function addCrystalCluster(cx, cy, cz, dirX, dirY, dirZ, count, scaleMult, palIdx, forcedWave = -1) {
+    const baseDir = new THREE.Vector3(dirX, dirY, dirZ).normalize();
+    const up = new THREE.Vector3(0, 1, 0);
+    for (let k = 0; k < count; k++) {
+      const matIdx = k === 0 ? palIdx : (cRng() > 0.75 ? (palIdx + 1) % 3 : palIdx);
+      const mesh = new THREE.Mesh(crystalGeo, crystalMats[matIdx].clone());
+      const spread = k === 0 ? 0.05 : 0.42;
+      const d = baseDir.clone().add(new THREE.Vector3(
+        (cRng() - 0.5) * spread,
+        (cRng() - 0.5) * spread,
+        (cRng() - 0.5) * spread
+      )).normalize();
+
+      const len = (k === 0 ? 2.5 : 1.15 + cRng() * 1.45) * scaleMult;
+      const rad = (k === 0 ? 1.15 : 0.65 + cRng() * 0.65) * scaleMult;
+
+      mesh.position.set(
+        cx + (cRng() - 0.5) * 0.35,
+        cy + (cRng() - 0.5) * 0.35,
+        cz + (cRng() - 0.5) * 0.35
+      );
+      mesh.quaternion.setFromUnitVectors(up, d);
+      mesh.scale.set(rad, len, rad);
+      mesh.castShadow = true;
+      crystalGroup.add(mesh);
+
+      // Compute radial distance from cavern breach center (0, -17.5) for wave assignment
+      const dist = Math.hypot(cx * 0.95, (cy + 17.5) * 0.65);
+      let wave = forcedWave;
+      if (wave < 0) {
+        if (cy > -15.2 && Math.abs(cx) < 2.2) wave = 0;
+        else if (dist < 2.95) wave = 1;
+        else if (dist < 4.55) wave = 2;
+        else wave = 3;
+      }
+      // Keep a few deep-back crystals as stubs / glowing remnants
+      const leavesStub = Math.abs(cx) > 3.2 || cz < -4.2;
+
+      crystalSpires.push({
+        mesh,
+        mat: mesh.material,
+        baseEmissive: 0.78,
+        homeScale: mesh.scale.clone(),
+        worldCenter: mesh.position.clone().addScaledVector(d, len * 0.5),
+        dir: d,
+        colorHex: crystalPalette[matIdx].hex,
+        wave,
+        shatterTime: CRYSTAL_WAVE_TIMES[wave] + cRng() * 0.14,
+        shattered: false,
+        leavesStub
+      });
+    }
+  }
+
+  // Wave 0: Ceiling breach crystal clusters right in the drill's initial punch-through
+  addCrystalCluster(-0.9, -13.1, -0.4,  0.22, -0.95,  0.15, 3, 1.05, 1, 0);
+  addCrystalCluster( 0.85,-13.1, -0.5, -0.20, -0.95,  0.18, 3, 1.08, 0, 0);
+  addCrystalCluster( 0.0, -13.2, -1.6,  0.05, -0.96,  0.25, 3, 1.15, 2, 0);
+
+  // Wave 1: Inner dramatic flanking diagonal spires leaning right across the drill path
+  addCrystalCluster(-2.45,-15.6, -0.6,  0.82, -0.45,  0.28, 4, 1.25, 0, 1);
+  addCrystalCluster( 2.55,-16.2, -0.5, -0.82, -0.42,  0.26, 4, 1.28, 1, 1);
+  addCrystalCluster(-2.35,-18.8, -1.1,  0.86,  0.22,  0.32, 4, 1.32, 2, 1);
+  addCrystalCluster( 2.40,-19.4, -0.9, -0.86,  0.28,  0.30, 4, 1.30, 0, 1);
+
+  // Wave 2: Mid-cavern colossal crystal formations (left, right, floor & back)
+  addCrystalCluster(-4.1, -14.8, -0.9,  0.75, -0.55,  0.32, 4, 1.48, 1, 2);
+  addCrystalCluster( 4.1, -15.0, -1.0, -0.75, -0.55,  0.32, 4, 1.45, 2, 2);
+  addCrystalCluster(-4.2, -20.5, -0.7,  0.85,  0.42,  0.26, 4, 1.52, 0, 2);
+  addCrystalCluster( 4.2, -21.0, -0.8, -0.85,  0.38,  0.28, 4, 1.50, 1, 2);
+  addCrystalCluster(-1.7, -24.2, -1.2,  0.28,  0.94,  0.18, 4, 1.35, 1, 2);
+  addCrystalCluster( 1.8, -24.2, -1.1, -0.26,  0.94,  0.20, 4, 1.38, 2, 2);
+
+  // Wave 3: Deep vaulted cavern mega-clusters & background glowing spires
+  addCrystalCluster(-4.5, -17.8, -2.8,  0.72,  0.15,  0.65, 4, 1.62, 2, 3);
+  addCrystalCluster( 4.5, -18.2, -2.9, -0.72,  0.15,  0.65, 4, 1.60, 0, 3);
+  addCrystalCluster(-3.4, -24.0, -2.2,  0.45,  0.84,  0.25, 4, 1.45, 0, 3);
+  addCrystalCluster( 3.5, -24.0, -2.2, -0.45,  0.84,  0.25, 4, 1.45, 1, 3);
+  addCrystalCluster(-1.6, -17.2, -6.2,  0.20,  0.30,  0.92, 4, 1.85, 1, 3);
+  addCrystalCluster( 1.9, -20.6, -6.4, -0.18,  0.35,  0.90, 4, 1.85, 0, 3);
+}
+
+// Expanding crisp prismatic shockwave rings during crystal shattering waves
+const crystalShockwaves = [];
+{
+  const ringGeo = new THREE.RingGeometry(0.90, 1.0, 42);
+  const swColors = [0x00f0ff, 0xb85cff, 0xff3c9e];
+  for (let i = 0; i < 3; i++) {
+    const mat = new THREE.MeshBasicMaterial({
+      color: swColors[i],
+      transparent: true,
+      opacity: 0.0,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+      depthWrite: false
+    });
+    const m = new THREE.Mesh(ringGeo, mat);
+    m.position.set(0, -15.5 - i * 2.1, 0.35);
+    scene.add(m);
+    crystalShockwaves.push({ mesh: m, mat, startT: CRYSTAL_WAVE_TIMES[i + 1] - 0.04 });
+  }
+}
+
+// ============================================================
+// CHURNING SEA OF MOLTEN LAVA (TOP SURFACE + CUTAWAY CROSS-SECTION)
+// ============================================================
+const lavaUniforms = {
+  uTime: { value: 0.0 },
+  uDrillTipY: { value: 2.0 },
+  uImpact: { value: 0.0 }
+};
+
+const lavaNoiseGLSL = `
+  float lh21(vec2 p) {
+    p = fract(p * vec2(234.34, 435.345));
+    p += dot(p, p + 34.23);
+    return fract(p.x * p.y);
+  }
+  float lnoise(vec2 p) {
+    vec2 i = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(
+      mix(lh21(i), lh21(i + vec2(1.0, 0.0)), f.x),
+      mix(lh21(i + vec2(0.0, 1.0)), lh21(i + vec2(1.0, 1.0)), f.x),
+      f.y
+    );
+  }
+  float lfbm(vec2 p) {
+    float v = 0.0, a = 0.5;
+    for (int i = 0; i < 4; i++) { v += a * lnoise(p); p *= 2.05; a *= 0.5; }
+    return v;
+  }
+`;
+
+// 1. Undulating Top Molten Lava Surface (y = -28.05)
+const lavaTopGeo = new THREE.PlaneGeometry(10.8, 9.6, 56, 42);
+lavaTopGeo.rotateX(-Math.PI * 0.5);
+const lavaTopMat = new THREE.ShaderMaterial({
+  uniforms: lavaUniforms,
+  vertexShader: `
+    uniform float uTime;
+    uniform float uImpact;
+    varying vec2 vUv;
+    varying vec3 vWPos;
+    varying float vElev;
+    void main() {
+      vUv = uv;
+      vec3 p = position;
+      float w1 = sin(p.x * 1.45 + uTime * 2.1) * cos(p.z * 1.35 - uTime * 1.7) * 0.16;
+      float w2 = sin(length(p.xz) * 2.6 - uTime * 3.4) * 0.09;
+      float dDrill = length(p.xz - vec2(0.0, 4.4));
+      float spD = (dDrill - 1.55) * 1.8;
+      float splash = exp(-(spD * spD)) * 0.65 * uImpact;
+      float dip = -exp(-dDrill * dDrill * 0.65) * 0.35 * uImpact;
+      p.y += w1 + w2 + splash + dip;
+      vElev = w1 + w2 + splash;
+      vec4 wp = modelMatrix * vec4(p, 1.0);
+      vWPos = wp.xyz;
+      gl_Position = projectionMatrix * viewMatrix * wp;
+    }
+  `,
+  fragmentShader: `
+    uniform float uTime;
+    uniform float uImpact;
+    varying vec2 vUv;
+    varying vec3 vWPos;
+    varying float vElev;
+    ${lavaNoiseGLSL}
+    void main() {
+      vec2 p = vWPos.xz * 0.55;
+      float flow = lfbm(p + vec2(uTime * 0.16, -uTime * 0.11));
+      float ridge = lfbm(p * 1.8 + vec2(flow * 2.2 - uTime * 0.22, flow * 1.6));
+      float heat = smoothstep(0.26, 0.78, ridge + vElev * 0.45);
+      float drillProx = exp(-length(vWPos.xz - vec2(0.0, -0.18)) * 0.55) * uImpact;
+      heat = clamp(heat + drillProx * 0.65, 0.0, 1.15);
+
+      vec3 crust  = vec3(0.06, 0.02, 0.015);
+      vec3 redHot = vec3(0.78, 0.07, 0.008);
+      vec3 orange = vec3(1.42, 0.34, 0.02);
+      vec3 whiteY = vec3(2.15, 1.25, 0.25);
+
+      vec3 col = crust;
+      col = mix(col, redHot, smoothstep(0.24, 0.48, heat));
+      col = mix(col, orange, smoothstep(0.46, 0.78, heat));
+      col = mix(col, whiteY, smoothstep(0.80, 1.08, heat));
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `
+});
+const lavaTopMesh = new THREE.Mesh(lavaTopGeo, lavaTopMat);
+lavaTopMesh.position.set(0, -28.05, -4.6);
+scene.add(lavaTopMesh);
+
+// 2. Front Cake-Slice Cutaway Cross-Section Wall of Liquid Magma (z = -0.02)
+const lavaWallGeo = new THREE.PlaneGeometry(10.6, 9.25, 48, 36);
+const lavaWallMat = new THREE.ShaderMaterial({
+  uniforms: lavaUniforms,
+  transparent: true,
+  depthWrite: true,
+  vertexShader: `
+    uniform float uTime;
+    varying vec2 vUv;
+    varying vec3 vWPos;
+    void main() {
+      vUv = uv;
+      vec3 p = position;
+      // Subtle top wave matching lava surface
+      float topMask = smoothstep(0.88, 1.0, uv.y);
+      p.y += topMask * (sin(p.x * 1.45 + uTime * 2.1) * 0.14);
+      vec4 wp = modelMatrix * vec4(p, 1.0);
+      vWPos = wp.xyz;
+      gl_Position = projectionMatrix * viewMatrix * wp;
+    }
+  `,
+  fragmentShader: `
+    uniform float uTime;
+    uniform float uDrillTipY;
+    varying vec2 vUv;
+    varying vec3 vWPos;
+    ${lavaNoiseGLSL}
+    void main() {
+      // Keep the melting red-hot drill crystal-clear slicing through the magma cross-section!
+      float drillHoriz = abs(vWPos.x);
+      float inDrillSilhouette = smoothstep(1.68, 1.15, drillHoriz) * smoothstep(uDrillTipY - 0.15, uDrillTipY + 0.55, vWPos.y);
+
+      vec2 p = vWPos.xy * vec2(0.58, 0.45);
+      float plume1 = lfbm(p - vec2(0.0, uTime * 0.34));
+      float plume2 = lfbm(p * 2.1 + vec2(plume1 * 2.0, -uTime * 0.54));
+      // High-contrast convective magma filaments & dark cooled pockets
+      float coreHeat = smoothstep(0.24, 0.84, plume2);
+
+      // Cooler dark magma near left/right volcanic walls & deep bottom
+      float wallCool = smoothstep(5.2, 2.8, abs(vWPos.x));
+      float botCool  = smoothstep(-37.2, -33.2, vWPos.y);
+      float topBright = smoothstep(-29.0, -28.05, vWPos.y);
+
+      // Concentrated orange-gold glow right around the plunging drill bit (no white-out!)
+      float distDrill = length(vec2(vWPos.x * 0.9, (vWPos.y - (uDrillTipY + 1.2)) * 0.55));
+      float drillHalo = exp(-distDrill * distDrill * 0.65);
+
+      float h = clamp((0.18 + coreHeat * 0.68) * wallCool * (0.58 + 0.42 * botCool) + topBright * 0.24 + drillHalo * 0.32, 0.0, 1.1);
+
+      vec3 darkMagma = vec3(0.09, 0.015, 0.008);
+      vec3 crimson   = vec3(0.76, 0.06, 0.008);
+      vec3 molten    = vec3(1.38, 0.34, 0.02);
+      vec3 goldHot   = vec3(2.10, 1.22, 0.26);
+
+      vec3 col = darkMagma;
+      col = mix(col, crimson, smoothstep(0.18, 0.44, h));
+      col = mix(col, molten,  smoothstep(0.44, 0.76, h));
+      col = mix(col, goldHot, smoothstep(0.78, 1.06, h));
+
+      // Clear window over the front half of the melting drill so every molten flute & drip shines!
+      float alpha = mix(0.96, 0.14, inDrillSilhouette);
+      gl_FragColor = vec4(col, alpha);
+    }
+  `
+});
+const lavaWallMesh = new THREE.Mesh(lavaWallGeo, lavaWallMat);
+lavaWallMesh.position.set(0, -32.65, 0.14);
+lavaWallMesh.renderOrder = 2;
+scene.add(lavaWallMesh);
+
+// ============================================================
+// OPEN-SPACE FINALE: SUNLIT SKY, TURQUOISE OCEAN, GOD-RAYS,
+// COLOSSAL PIXAR-GRADE YELLOW RUBBER DUCK & IRIDESCENT BUBBLES
+// ============================================================
+const finaleGroup = new THREE.Group();
+scene.add(finaleGroup);
+
+// 1. Bright Sunlit Daylight Sky Dome (only below Earth's final obsidian crust!)
+const finaleSkyMat = new THREE.ShaderMaterial({
+  side: THREE.BackSide,
+  depthWrite: false,
+  uniforms: { uTime: { value: 0.0 } },
+  vertexShader: `
+    varying vec3 vLocal;
+    void main() { vLocal = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }
+  `,
+  fragmentShader: `
+    uniform float uTime;
+    varying vec3 vLocal;
+    ${lavaNoiseGLSL}
+    void main() {
+      vec3 d = normalize(vLocal);
+      float h = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
+      vec3 horizon = vec3(0.54, 0.86, 0.99);
+      vec3 midSky  = vec3(0.14, 0.56, 0.92);
+      vec3 zenith  = vec3(0.06, 0.32, 0.78);
+      vec3 col = mix(horizon, midSky, smoothstep(0.45, 0.64, h));
+      col = mix(col, zenith, smoothstep(0.64, 0.92, h));
+
+      // Warm sunlit glow from upper right (Metal-safe pow!)
+      vec3 sunDir = normalize(vec3(0.42, 0.36, -0.82));
+      float sunGlow = pow(max(dot(d, sunDir), 0.0001), 8.0);
+      col += vec3(0.42, 0.36, 0.22) * sunGlow;
+
+      // Crisp sunlit cumulus clouds drifting peacefully across open space
+      if (d.y > -0.04) {
+        vec2 cuv = d.xz / (d.y + 0.28) * 1.15 + vec2(uTime * 0.035, 0.0);
+        float cl = lfbm(cuv * 1.6);
+        float cloudMask = smoothstep(0.44, 0.70, cl) * smoothstep(-0.04, 0.14, d.y) * smoothstep(0.76, 0.28, d.y);
+        col = mix(col, vec3(1.0, 0.99, 0.96), cloudMask * 0.78);
+      }
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `
+});
+const finaleSkyDome = new THREE.Mesh(new THREE.SphereGeometry(78, 32, 24), finaleSkyMat);
+finaleSkyDome.position.set(0, -49.0, -8.0);
+finaleGroup.add(finaleSkyDome);
+
+// 2. Volumetric Golden-White Sunbeam Shafts streaming down onto the Rubber Duck
+{
+  const rayMat = new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+    vertexShader: `varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+    fragmentShader: `
+      varying vec2 vUv;
+      void main() {
+        float across = max(sin(clamp(vUv.x, 0.001, 0.999) * 3.14159), 0.0001);
+        float along = smoothstep(0.0, 0.35, vUv.y) * smoothstep(1.0, 0.15, vUv.y);
+        float a = pow(across, 2.2) * along * 0.13;
+        gl_FragColor = vec4(1.0, 0.96, 0.82, a);
+      }
+    `
+  });
+  const rayConfigs = [
+    { x: -2.2, y: -45.2, z: -4.8, w: 3.4, h: 16.0, rz: -0.34 },
+    { x:  0.8, y: -44.8, z: -5.2, w: 4.2, h: 17.0, rz: -0.30 },
+    { x:  3.6, y: -45.5, z: -4.5, w: 3.0, h: 16.0, rz: -0.36 },
+    { x: -0.4, y: -45.0, z:  1.2, w: 2.8, h: 15.0, rz: -0.32 }
+  ];
+  for (const rc of rayConfigs) {
+    const rm = new THREE.Mesh(new THREE.PlaneGeometry(rc.w, rc.h), rayMat);
+    rm.position.set(rc.x, rc.y, rc.z);
+    rm.rotation.z = rc.rz;
+    finaleGroup.add(rm);
+  }
+}
+
+// 3. Shimmering Sunlit Turquoise Water Ocean with Splash Ripple Ring!
+const waterUniforms = {
+  uTime: { value: 0.0 },
+  uSplashAge: { value: -1.0 },
+  uSplashPos: { value: new THREE.Vector2(0.0, -0.18) }
+};
+
+const waterGeo = new THREE.PlaneGeometry(140, 140, 88, 88);
+waterGeo.rotateX(-Math.PI * 0.5);
+const waterMat = new THREE.ShaderMaterial({
+  uniforms: waterUniforms,
+  vertexShader: `
+    uniform float uTime;
+    uniform float uSplashAge;
+    uniform vec2 uSplashPos;
+    varying vec3 vWPos;
+    varying float vRipple;
+    void main() {
+      vec3 p = position;
+      float w = sin(p.x * 0.65 + uTime * 1.9) * cos(p.z * 0.55 + uTime * 1.4) * 0.085
+              + sin((p.x * 1.3 - p.z * 1.1) + uTime * 2.6) * 0.04;
+      float ring = 0.0;
+      if (uSplashAge > 0.0 && uSplashAge < 3.2) {
+        float d = length(p.xz - uSplashPos);
+        float front = uSplashAge * 3.8;
+        float ed = (d - front) * 1.35;
+        float env = exp(-(ed * ed)) * exp(-uSplashAge * 0.95);
+        ring = sin((d - front) * 6.5) * env * 0.22;
+      }
+      p.y += w + ring;
+      vRipple = w + ring * 2.8;
+      vec4 wp = modelMatrix * vec4(p, 1.0);
+      vWPos = wp.xyz;
+      gl_Position = projectionMatrix * viewMatrix * wp;
+    }
+  `,
+  fragmentShader: `
+    uniform float uTime;
+    uniform float uSplashAge;
+    uniform vec2 uSplashPos;
+    varying vec3 vWPos;
+    varying float vRipple;
+    ${lavaNoiseGLSL}
+    void main() {
+      // Compute crisp water normal perturbation
+      vec2 uv1 = vWPos.xz * 0.42 + vec2(uTime * 0.18, uTime * 0.11);
+      vec2 uv2 = vWPos.xz * 0.85 - vec2(uTime * 0.14, -uTime * 0.19);
+      float n1 = lnoise(uv1 * 2.4);
+      float n2 = lnoise(uv2 * 3.2);
+      vec3 N = normalize(vec3((n1 - 0.5) * 0.22 + (n2 - 0.5) * 0.16, 1.0, (n2 - 0.5) * 0.22 - (n1 - 0.5) * 0.16));
+      vec3 V = normalize(cameraPosition - vWPos);
+      float fresnel = pow(max(1.0 - max(dot(N, V), 0.0), 0.0001), 3.2);
+
+      // Rich crystal-turquoise water gradient
+      float dist = length(vWPos.xz);
+      vec3 deepTurq   = vec3(0.01, 0.38, 0.56);
+      vec3 brightAqua = vec3(0.05, 0.68, 0.78);
+      vec3 skyRefl    = vec3(0.48, 0.84, 0.98);
+
+      // Sunlit turquoise water caustics shimmer
+      float caust = smoothstep(0.52, 0.84, lnoise(uv1 * 3.4) * 0.6 + lnoise(uv2 * 4.2) * 0.4);
+      vec3 col = mix(deepTurq, brightAqua, smoothstep(26.0, 2.5, dist) * 0.75 + caust * 0.28);
+      col = mix(col, skyRefl, clamp(fresnel * 0.72 + smoothstep(16.0, 62.0, dist) * 0.72, 0.0, 0.92));
+
+      // Crisp sparkling sunlit glints (Metal-safe pow!)
+      vec3 L = normalize(vec3(0.45, 0.68, 0.52));
+      vec3 H = normalize(L + V);
+      float spec = pow(max(dot(N, H), 0.0001), 96.0);
+      col += vec3(1.4, 1.32, 1.08) * spec;
+
+      // Soft reflection & contact shadow under the colossal yellow rubber duck at (0.0, -2.1)
+      vec2 duckD = (vWPos.xz - vec2(0.0, -2.1)) / vec2(3.15, 2.35);
+      float underDuck = exp(-dot(duckD, duckD) * 1.4);
+      col = mix(col, col * vec3(0.45, 0.62, 0.68), underDuck * 0.55);
+      // Warm yellow bounce reflection right around duck's waterline
+      float dbD = length(duckD) - 1.05;
+      float duckBounce = exp(-(dbD * dbD) * 3.8);
+      col += vec3(0.32, 0.26, 0.03) * duckBounce * 0.65;
+
+      // Bright white foam concentric splash ring when molten drop hits the water!
+      if (uSplashAge > 0.0 && uSplashAge < 3.2) {
+        float d = length(vWPos.xz - uSplashPos);
+        float front = uSplashAge * 3.8;
+        float f1d = (d - front) * 4.5;
+        float f2d = (d - front * 0.62) * 5.2;
+        float foam1 = exp(-(f1d * f1d)) * exp(-uSplashAge * 0.9);
+        float foam2 = exp(-(f2d * f2d)) * exp(-uSplashAge * 1.15);
+        col = mix(col, vec3(1.0, 1.0, 1.0), clamp((foam1 + foam2 * 0.7) * 0.85, 0.0, 0.9));
+      }
+
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `
+});
+const waterMesh = new THREE.Mesh(waterGeo, waterMat);
+waterMesh.position.set(0, -50.85, -4.0);
+finaleGroup.add(waterMesh);
+
+// 4. COLOSSAL PIXAR-GRADE YELLOW RUBBER DUCK (SMOOTH ANALYTICAL SDF + MARCHING TETRAHEDRA)
+function smin(a, b, k) {
+  const h = Math.max(k - Math.abs(a - b), 0.0) / k;
+  return Math.min(a, b) - h * h * k * 0.25;
+}
+function sdEllipsoid(px, py, pz, cx, cy, cz, rx, ry, rz) {
+  const x = (px - cx) / rx, y = (py - cy) / ry, z = (pz - cz) / rz;
+  const k0 = Math.hypot(x, y, z);
+  if (k0 < 1e-6) return -Math.min(rx, ry, rz);
+  const k1 = Math.hypot(x / rx, y / ry, z / rz);
+  return k0 * (k0 - 1.0) / k1;
+}
+function sdCapsule(px, py, pz, ax, ay, az, bx, by, bz, r) {
+  const pax = px - ax, pay = py - ay, paz = pz - az;
+  const bax = bx - ax, bay = by - ay, baz = bz - az;
+  const h = clamp((pax * bax + pay * bay + paz * baz) / (bax * bax + bay * bay + baz * baz), 0.0, 1.0);
+  return Math.hypot(pax - bax * h, pay - bay * h, paz - baz * h) - r;
+}
+
+function rubberDuckSDF(x, y, z) {
+  // Plump floating main body
+  let d = sdEllipsoid(x, y, z, -0.02, 0.36, 0.0, 1.06, 0.68, 0.80);
+  // Forward puffed chest
+  const chest = sdEllipsoid(x, y, z, 0.54, 0.50, 0.0, 0.56, 0.52, 0.62);
+  d = smin(d, chest, 0.30);
+  // Classic upturned cute pointed duck tail
+  const tailBase = sdCapsule(x, y, z, -0.66, 0.44, 0.0, -1.04, 0.82, 0.0, 0.31);
+  const tailTip  = sdEllipsoid(x, y, z, -1.16, 0.94, 0.0, 0.25, 0.14, 0.19);
+  d = smin(d, smin(tailBase, tailTip, 0.22), 0.28);
+  // Graceful S-curve neck
+  const neck = sdCapsule(x, y, z, 0.54, 0.72, 0.0, 0.58, 1.32, 0.0, 0.35);
+  d = smin(d, neck, 0.28);
+  // Big adorable round rubber-duck head + soft cheeks
+  const head = sdEllipsoid(x, y, z, 0.60, 1.56, 0.0, 0.57, 0.53, 0.55);
+  const cheeks = sdEllipsoid(x, y, Math.abs(z), 0.66, 1.44, 0.24, 0.34, 0.26, 0.30);
+  d = smin(d, smin(head, cheeks, 0.16), 0.22);
+  // Sculpted raised curved rubber-duck wings along both flanks (symmetric in |z|)
+  const az = Math.abs(z);
+  const wingMain = sdEllipsoid(x, y, az, -0.06, 0.46, 0.72, 0.64, 0.32, 0.19);
+  const wingTip  = sdCapsule(x, y, az, -0.35, 0.48, 0.68, -0.68, 0.60, 0.52, 0.15);
+  d = smin(d, smin(wingMain, wingTip, 0.14), 0.11);
+  // Smooth flat floating waterline underside
+  const flatBottom = -(y + 0.16);
+  d = Math.max(d, flatBottom - 0.08 * Math.exp(-Math.abs(d - flatBottom) * 6.0));
+  return d;
+}
+
+// Clean, table-free Marching Tetrahedra with analytical gradient normals
+function buildSmoothDuckBodyGeometry() {
+  const N = 40;
+  const minX = -1.55, maxX = 1.32;
+  const minY = -0.32, maxY = 2.22;
+  const minZ = -1.08, maxZ = 1.08;
+  const dx = (maxX - minX) / N, dy = (maxY - minY) / N, dz = (maxZ - minZ) / N;
+
+  const strideY = N + 1;
+  const strideX = (N + 1) * (N + 1);
+  const field = new Float32Array((N + 1) * (N + 1) * (N + 1));
+
+  for (let ix = 0; ix <= N; ix++) {
+    const x = minX + ix * dx;
+    for (let iy = 0; iy <= N; iy++) {
+      const y = minY + iy * dy;
+      const base = ix * strideX + iy * strideY;
+      for (let iz = 0; iz <= N; iz++) {
+        field[base + iz] = rubberDuckSDF(x, y, minZ + iz * dz);
+      }
+    }
+  }
+
+  // 6 tetrahedra decomposing a cube cleanly (consistent positive orientation)
+  const TETS = [
+    [0, 5, 1, 6], [0, 1, 2, 6], [0, 2, 3, 6],
+    [0, 3, 7, 6], [0, 7, 4, 6], [0, 4, 5, 6]
+  ];
+  const CORNERS = [
+    [0,0,0], [1,0,0], [1,1,0], [0,1,0],
+    [0,0,1], [1,0,1], [1,1,1], [0,1,1]
+  ];
+
+  const pos = [];
+  const norm = [];
+  const eps = 0.008;
+
+  function emitVert(x, y, z) {
+    pos.push(x, y, z);
+    // Exact analytical SDF gradient normal -> silky-smooth Pixar shading!
+    const gx = rubberDuckSDF(x + eps, y, z) - rubberDuckSDF(x - eps, y, z);
+    const gy = rubberDuckSDF(x, y + eps, z) - rubberDuckSDF(x, y - eps, z);
+    const gz = rubberDuckSDF(x, y, z + eps) - rubberDuckSDF(x, y, z - eps);
+    const len = Math.hypot(gx, gy, gz) || 1.0;
+    norm.push(gx / len, gy / len, gz / len);
+  }
+
+  function interp(a, b, va, vb) {
+    const denom = va - vb;
+    const t = Math.abs(denom) < 1e-6 ? 0.5 : clamp(va / denom, 0.0, 1.0);
+    return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+  }
+
+  // Ensure triangle winding matches outward analytical normal
+  function emitTri(p0, p1, p2) {
+    const e1x = p1[0] - p0[0], e1y = p1[1] - p0[1], e1z = p1[2] - p0[2];
+    const e2x = p2[0] - p0[0], e2y = p2[1] - p0[1], e2z = p2[2] - p0[2];
+    const cx = e1y * e2z - e1z * e2y;
+    const cy = e1z * e2x - e1x * e2z;
+    const cz = e1x * e2y - e1y * e2x;
+    const mx = (p0[0] + p1[0] + p2[0]) / 3;
+    const my = (p0[1] + p1[1] + p2[1]) / 3;
+    const mz = (p0[2] + p1[2] + p2[2]) / 3;
+    const gx = rubberDuckSDF(mx + eps, my, mz) - rubberDuckSDF(mx - eps, my, mz);
+    const gy = rubberDuckSDF(mx, my + eps, mz) - rubberDuckSDF(mx, my - eps, mz);
+    const gz = rubberDuckSDF(mx, my, mz + eps) - rubberDuckSDF(mx, my, mz - eps);
+    if (cx * gx + cy * gy + cz * gz >= 0) {
+      emitVert(p0[0], p0[1], p0[2]);
+      emitVert(p1[0], p1[1], p1[2]);
+      emitVert(p2[0], p2[1], p2[2]);
+    } else {
+      emitVert(p0[0], p0[1], p0[2]);
+      emitVert(p2[0], p2[1], p2[2]);
+      emitVert(p1[0], p1[1], p1[2]);
+    }
+  }
+
+  const cv = new Array(8);
+  const cp = new Array(8);
+
+  for (let ix = 0; ix < N; ix++) {
+    const x0 = minX + ix * dx;
+    for (let iy = 0; iy < N; iy++) {
+      const y0 = minY + iy * dy;
+      for (let iz = 0; iz < N; iz++) {
+        const z0 = minZ + iz * dz;
+        let allPos = true, allNeg = true;
+        for (let c = 0; c < 8; c++) {
+          const cc = CORNERS[c];
+          const v = field[(ix + cc[0]) * strideX + (iy + cc[1]) * strideY + (iz + cc[2])];
+          cv[c] = v;
+          if (v < 0) allPos = false; else allNeg = false;
+        }
+        if (allPos || allNeg) continue;
+        for (let c = 0; c < 8; c++) {
+          const cc = CORNERS[c];
+          cp[c] = [x0 + cc[0] * dx, y0 + cc[1] * dy, z0 + cc[2] * dz];
+        }
+        for (let ti = 0; ti < 6; ti++) {
+          const tet = TETS[ti];
+          const inside = [], outside = [];
+          for (let k = 0; k < 4; k++) {
+            const ci = tet[k];
+            if (cv[ci] < 0) inside.push(ci); else outside.push(ci);
+          }
+          if (inside.length === 0 || inside.length === 4) continue;
+          if (inside.length === 1) {
+            const i0 = inside[0], o0 = outside[0], o1 = outside[1], o2 = outside[2];
+            emitTri(interp(cp[i0], cp[o0], cv[i0], cv[o0]), interp(cp[i0], cp[o1], cv[i0], cv[o1]), interp(cp[i0], cp[o2], cv[i0], cv[o2]));
+          } else if (inside.length === 3) {
+            const o0 = outside[0], i0 = inside[0], i1 = inside[1], i2 = inside[2];
+            emitTri(interp(cp[o0], cp[i0], cv[o0], cv[i0]), interp(cp[o0], cp[i1], cv[o0], cv[i1]), interp(cp[o0], cp[i2], cv[o0], cv[i2]));
+          } else {
+            const i0 = inside[0], i1 = inside[1], o0 = outside[0], o1 = outside[1];
+            const p00 = interp(cp[i0], cp[o0], cv[i0], cv[o0]);
+            const p01 = interp(cp[i0], cp[o1], cv[i0], cv[o1]);
+            const p10 = interp(cp[i1], cp[o0], cv[i1], cv[o0]);
+            const p11 = interp(cp[i1], cp[o1], cv[i1], cv[o1]);
+            emitTri(p00, p01, p11);
+            emitTri(p00, p11, p10);
+          }
+        }
+      }
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
+  return geo;
+}
+
+const duckBodyGeo = buildSmoothDuckBodyGeometry();
+
+const duckYellowMat = new THREE.MeshPhysicalMaterial({
+  color: 0xffc200,
+  emissive: 0x261500,
+  emissiveIntensity: 0.14,
+  roughness: 0.15,
+  metalness: 0.0,
+  clearcoat: 0.95,
+  clearcoatRoughness: 0.09
+});
+const duckBillMat = new THREE.MeshPhysicalMaterial({
+  color: 0xff5200,
+  emissive: 0x220800,
+  emissiveIntensity: 0.12,
+  roughness: 0.16,
+  metalness: 0.0,
+  clearcoat: 0.92,
+  clearcoatRoughness: 0.09
+});
+const duckEyeMat = new THREE.MeshPhysicalMaterial({
+  color: 0x07090e,
+  roughness: 0.04,
+  metalness: 0.05,
+  clearcoat: 1.0,
+  clearcoatRoughness: 0.03
+});
+const duckCatchlightMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+
+// Sculpted classic rounded duck bill geometry
+function buildDuckBillGeo(isUpper) {
+  const geo = new THREE.SphereGeometry(0.32, 24, 18);
+  const p = geo.attributes.position;
+  for (let i = 0; i < p.count; i++) {
+    let vx = p.getX(i), vy = p.getY(i), vz = p.getZ(i);
+    // Elongate forward (+X), broaden slightly toward rounded front tip, flatten vertically
+    const fwd = smoothstep(-0.3, 0.3, vx);
+    vx *= isUpper ? 1.48 : 1.24;
+    vz *= (isUpper ? 1.15 : 0.96) * (0.86 + 0.30 * fwd);
+    vy *= isUpper ? 0.42 : 0.32;
+    // Cute upward smile curve toward tip
+    vy += fwd * fwd * (isUpper ? 0.065 : 0.045);
+    // Flatten underside of upper bill / top of lower bill slightly for clean smile crease
+    if (isUpper && vy < 0) vy *= 0.42;
+    if (!isUpper && vy > 0) vy *= 0.42;
+    p.setXYZ(i, vx, vy, vz);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+const upperBillGeo = buildDuckBillGeo(true);
+const lowerBillGeo = buildDuckBillGeo(false);
+
+function createRubberDuck(scale = 1.0) {
+  const g = new THREE.Group();
+  const body = new THREE.Mesh(duckBodyGeo, duckYellowMat);
+  body.castShadow = true; body.receiveShadow = true;
+  g.add(body);
+
+  // Upper & lower tangerine-orange bill
+  const uBill = new THREE.Mesh(upperBillGeo, duckBillMat);
+  uBill.position.set(1.16, 1.45, 0.0);
+  uBill.rotation.z = -0.05;
+  uBill.castShadow = true;
+  g.add(uBill);
+
+  const lBill = new THREE.Mesh(lowerBillGeo, duckBillMat);
+  lBill.position.set(1.12, 1.34, 0.0);
+  lBill.rotation.z = 0.06;
+  lBill.castShadow = true;
+  g.add(lBill);
+
+  // Glossy black button eyes with twin white Pixar catchlights
+  const eyeGeo = new THREE.SphereGeometry(0.112, 16, 14);
+  const glGeo1 = new THREE.SphereGeometry(0.036, 10, 8);
+  const glGeo2 = new THREE.SphereGeometry(0.018, 8, 6);
+  for (const side of [-1, 1]) {
+    const eye = new THREE.Mesh(eyeGeo, duckEyeMat);
+    eye.position.set(0.95, 1.66, side * 0.38);
+    eye.scale.set(0.85, 1.05, 0.92);
+    g.add(eye);
+
+    const gl1 = new THREE.Mesh(glGeo1, duckCatchlightMat);
+    gl1.position.set(1.01, 1.70, side * 0.43);
+    g.add(gl1);
+
+    const gl2 = new THREE.Mesh(glGeo2, duckCatchlightMat);
+    gl2.position.set(0.99, 1.62, side * 0.45);
+    g.add(gl2);
+  }
+
+  g.scale.setScalar(scale);
+  return g;
+}
+
+// COLOSSAL HERO RUBBER DUCK (fills the lower two-thirds of the phone frame!)
+const heroDuck = createRubberDuck(2.95);
+heroDuck.position.set(-0.25, -50.65, -2.1);
+heroDuck.rotation.y = -0.44; // 3/4 front-right heroic profile facing slightly toward camera!
+finaleGroup.add(heroDuck);
+
+// Two adorable baby rubber ducklings for unmistakable colossal scale + joy!
+const babyDuck1 = createRubberDuck(0.76);
+babyDuck1.position.set(-3.45, -50.76, -0.35);
+babyDuck1.rotation.y = -0.18;
+finaleGroup.add(babyDuck1);
+
+const babyDuck2 = createRubberDuck(0.68);
+babyDuck2.position.set(3.25, -50.78, -0.85);
+babyDuck2.rotation.y = -2.25;
+finaleGroup.add(babyDuck2);
+
+// 5. IRIDESCENT RAINBOW SOAP BUBBLES floating peacefully up past the melted drill!
+const BUBBLE_COUNT = 38;
+const bubbleUniforms = { uTime: { value: 0.0 } };
+const bubbleMat = new THREE.ShaderMaterial({
+  uniforms: bubbleUniforms,
+  transparent: true,
+  depthWrite: false,
+  side: THREE.FrontSide,
+  vertexShader: `
+    varying vec3 vNormalW;
+    varying vec3 vViewDir;
+    void main() {
+      vec4 wp = modelMatrix * instanceMatrix * vec4(position, 1.0);
+      vNormalW = normalize(mat3(modelMatrix) * mat3(instanceMatrix) * normal);
+      vViewDir = normalize(cameraPosition - wp.xyz);
+      gl_Position = projectionMatrix * viewMatrix * wp;
+    }
+  `,
+  fragmentShader: `
+    uniform float uTime;
+    varying vec3 vNormalW;
+    varying vec3 vViewDir;
+    void main() {
+      float ndv = clamp(dot(normalize(vNormalW), normalize(vViewDir)), 0.0, 0.9999);
+      float rim = pow(max(1.0 - ndv, 0.0001), 2.2);
+      // Thin-film iridescent rainbow phase
+      float ph = rim * 5.2 + vNormalW.y * 2.2 + uTime * 1.4;
+      vec3 rainbow = 0.58 + 0.42 * cos(ph + vec3(0.0, 2.1, 4.2));
+      // Crisp white sunlit highlight dot (Metal-safe pow!)
+      vec3 L = normalize(vec3(0.45, 0.72, 0.55));
+      vec3 H = normalize(L + normalize(vViewDir));
+      float spec = pow(max(dot(normalize(vNormalW), H), 0.0001), 48.0);
+      vec3 col = mix(vec3(0.75, 0.95, 1.0), rainbow * 1.25, 0.85) + vec3(1.35) * spec;
+      float alpha = clamp(rim * 0.72 + spec * 0.92 + 0.06, 0.0, 0.95);
+      gl_FragColor = vec4(col, alpha);
+    }
+  `
+});
+const bubbleInst = new THREE.InstancedMesh(new THREE.SphereGeometry(1.0, 18, 14), bubbleMat, BUBBLE_COUNT);
+bubbleInst.renderOrder = 3;
+finaleGroup.add(bubbleInst);
+
+const bubbleData = [];
+{
+  const bRng = mulberry32(2026);
+  for (let i = 0; i < BUBBLE_COUNT; i++) {
+    bubbleData.push({
+      x: (bRng() - 0.5) * 9.6,
+      yBase: -50.2 + bRng() * 11.5,
+      z: -3.2 + bRng() * 5.4,
+      r: 0.14 + Math.pow(bRng(), 1.6) * 0.46,
+      speed: 0.55 + bRng() * 0.85,
+      wobbleAmp: 0.16 + bRng() * 0.30,
+      phase: bRng() * Math.PI * 2
+    });
+  }
+}
+
+// ============================================================
+// PHYSICS PARTICLE & DEBRIS POOLS (ZERO RUNTIME GC)
+// ============================================================
+const _dummy = new THREE.Object3D();
+const _tmpColor = new THREE.Color();
+const _tmpVec = new THREE.Vector3();
+
+class InstancedParticlePool {
+  constructor(geo, mat, count, opts = {}) {
+    this.count = count;
+    this.mesh = new THREE.InstancedMesh(geo, mat, count);
+    this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.mesh.frustumCulled = false;
+    this.mesh.castShadow = !!opts.castShadow;
+    this.mesh.receiveShadow = !!opts.receiveShadow;
+    if (opts.renderOrder) this.mesh.renderOrder = opts.renderOrder;
+    this.useColor = !!opts.useColor;
+    this.billboard = !!opts.billboard;
+    this.floorY = opts.floorY ?? -999;
+    this.bounce = opts.bounce ?? 0.0;
+    this.gravity = opts.gravity ?? -22.0;
+    this.drag = opts.drag ?? 0.0;
+    this.cursor = 0;
+
+    this.items = new Array(count);
+    for (let i = 0; i < count; i++) {
+      this.items[i] = {
+        alive: false, age: 0, life: 1,
+        x: 0, y: -200, z: 0,
+        vx: 0, vy: 0, vz: 0,
+        rx: 0, ry: 0, rz: 0,
+        vrx: 0, vry: 0, vrz: 0,
+        s0: 1, s1: 1, sx: 1, sy: 1, sz: 1,
+        grav: this.gravity
+      };
+      _dummy.position.set(0, -200, 0);
+      _dummy.scale.set(0, 0, 0);
+      _dummy.updateMatrix();
+      this.mesh.setMatrixAt(i, _dummy.matrix);
+      if (this.useColor) this.mesh.setColorAt(i, _tmpColor.setHex(0xffffff));
+    }
+    this.mesh.instanceMatrix.needsUpdate = true;
+    if (this.useColor && this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true;
+    scene.add(this.mesh);
+  }
+
+  reset() {
+    for (let i = 0; i < this.count; i++) {
+      this.items[i].alive = false;
+      _dummy.position.set(0, -200, 0);
+      _dummy.scale.set(0, 0, 0);
+      _dummy.updateMatrix();
+      this.mesh.setMatrixAt(i, _dummy.matrix);
+    }
+    this.mesh.instanceMatrix.needsUpdate = true;
+    this.cursor = 0;
+  }
+
+  spawn(p) {
+    const it = this.items[this.cursor];
+    const idx = this.cursor;
+    this.cursor = (this.cursor + 1) % this.count;
+    it.alive = true;
+    it.age = 0;
+    it.life = p.life ?? 1.2;
+    it.x = p.x; it.y = p.y; it.z = p.z;
+    it.vx = p.vx ?? 0; it.vy = p.vy ?? 0; it.vz = p.vz ?? 0;
+    it.rx = p.rx ?? 0; it.ry = p.ry ?? 0; it.rz = p.rz ?? 0;
+    it.vrx = p.vrx ?? 0; it.vry = p.vry ?? 0; it.vrz = p.vrz ?? 0;
+    it.s0 = p.s0 ?? 1; it.s1 = p.s1 ?? it.s0;
+    it.sx = p.sx ?? 1; it.sy = p.sy ?? 1; it.sz = p.sz ?? 1;
+    it.grav = p.grav ?? this.gravity;
+    if (this.useColor && p.color !== undefined) {
+      if (typeof p.color === 'number') _tmpColor.setHex(p.color);
+      else _tmpColor.copy(p.color);
+      if (p.hdrMult) _tmpColor.multiplyScalar(p.hdrMult);
+      this.mesh.setColorAt(idx, _tmpColor);
+      this.mesh.instanceColor.needsUpdate = true;
+    }
+  }
+
+  update(dt, camQuat) {
+    let dirty = false;
+    const dragFactor = this.drag > 0 ? Math.max(0, 1 - this.drag * dt) : 1;
+    for (let i = 0; i < this.count; i++) {
+      const it = this.items[i];
+      if (!it.alive) continue;
+      dirty = true;
+      it.age += dt;
+      if (it.age >= it.life) {
+        it.alive = false;
+        _dummy.position.set(0, -200, 0);
+        _dummy.scale.set(0, 0, 0);
+        _dummy.updateMatrix();
+        this.mesh.setMatrixAt(i, _dummy.matrix);
+        continue;
+      }
+      it.vy += it.grav * dt;
+      it.vx *= dragFactor; it.vy *= dragFactor; it.vz *= dragFactor;
+      it.x += it.vx * dt; it.y += it.vy * dt; it.z += it.vz * dt;
+      if (this.bounce > 0 && it.y < this.floorY && it.vy < 0) {
+        it.y = this.floorY;
+        it.vy = -it.vy * this.bounce;
+        it.vx *= 0.72; it.vz *= 0.72;
+      }
+      it.rx += it.vrx * dt; it.ry += it.vry * dt; it.rz += it.vrz * dt;
+      const f = it.age / it.life;
+      const fadeOut = f > 0.75 ? 1.0 - (f - 0.75) / 0.25 : 1.0;
+      const s = lerp(it.s0, it.s1, f) * fadeOut;
+      _dummy.position.set(it.x, it.y, it.z);
+      if (this.billboard) {
+        _dummy.quaternion.copy(camQuat);
+        _dummy.rotateZ(it.rz);
+      } else {
+        _dummy.rotation.set(it.rx, it.ry, it.rz);
+      }
+      _dummy.scale.set(s * it.sx, s * it.sy, s * it.sz);
+      _dummy.updateMatrix();
+      this.mesh.setMatrixAt(i, _dummy.matrix);
+    }
+    if (dirty) this.mesh.instanceMatrix.needsUpdate = true;
+  }
+}
+
+// 1. Soil Clods & Rock Chunks
+const debrisGeo = new THREE.DodecahedronGeometry(0.18, 0);
+const debrisMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.90, metalness: 0.05 });
+const debrisPool = new InstancedParticlePool(debrisGeo, debrisMat, 190, {
+  useColor: true, castShadow: true, gravity: -25.0
+});
+
+// 2. Bone Splinters
+const boneShardGeo = new THREE.OctahedronGeometry(0.14, 0);
+boneShardGeo.scale(1.8, 0.55, 0.65);
+const boneShardMat = new THREE.MeshStandardMaterial({ color: 0xf4e8ce, roughness: 0.58, metalness: 0.05 });
+const boneShardPool = new InstancedParticlePool(boneShardGeo, boneShardMat, 60, {
+  useColor: false, castShadow: true, gravity: -23.0
+});
+
+// 3. Glowing Faceted Crystal Shards (vivid jewel-saturated PBR, zero whitewash!)
+const crystalShardGeo = new THREE.ConeGeometry(0.13, 0.62, 6);
+const crystalShardMat = new THREE.MeshStandardMaterial({
+  color: 0xffffff,
+  emissive: 0xffffff,
+  emissiveIntensity: 0.45,
+  roughness: 0.10,
+  metalness: 0.12
+});
+crystalShardMat.onBeforeCompile = (shader) => {
+  shader.fragmentShader = shader.fragmentShader.replace(
+    '#include <emissivemap_fragment>',
+    `#include <emissivemap_fragment>\n#ifdef USE_INSTANCING_COLOR\ntotalEmissiveRadiance *= vColor;\n#endif`
+  );
+};
+const crystalShardPool = new InstancedParticlePool(crystalShardGeo, crystalShardMat, 280, {
+  useColor: true, gravity: -19.5, floorY: -24.3, bounce: 0.44
+});
+
+// 4. Grinding Sparks & Rising Lava Embers (HDR bloom!)
+const sparkGeo = new THREE.BoxGeometry(0.045, 0.24, 0.045);
+const sparkMat = new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false });
+const sparkPool = new InstancedParticlePool(sparkGeo, sparkMat, 240, {
+  useColor: true, gravity: -14.0, drag: 0.65, renderOrder: 4
+});
+
+// 5. Molten Lava Splash Globs & Dripping Slag
+const lavaGlobGeo = new THREE.SphereGeometry(0.14, 10, 8);
+const lavaGlobMat = new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false });
+const lavaGlobPool = new InstancedParticlePool(lavaGlobGeo, lavaGlobMat, 80, {
+  useColor: true, gravity: -22.0, renderOrder: 4
+});
+
+// 6. Soft Dust Plumes, Volcanic Smoke & Finale Steam Puffs
+const puffGeo = new THREE.PlaneGeometry(1.0, 1.0);
+const puffMat = new THREE.MeshBasicMaterial({
+  map: puffTex,
+  color: 0xffffff,
+  transparent: true,
+  opacity: 0.56,
+  depthWrite: false
+});
+const puffPool = new InstancedParticlePool(puffGeo, puffMat, 95, {
+  useColor: true, billboard: true, gravity: 1.4, drag: 1.15, renderOrder: 5
+});
+
+// 7. Sunlit Turquoise Water Splash Droplets (for comedic finale drop!)
+const waterDropGeo = new THREE.SphereGeometry(0.10, 8, 6);
+const waterDropMat = new THREE.MeshPhysicalMaterial({
+  color: 0xbff8ff,
+  emissive: 0x35b8c8,
+  emissiveIntensity: 0.35,
+  roughness: 0.08,
+  clearcoat: 1.0
+});
+const waterDropPool = new InstancedParticlePool(waterDropGeo, waterDropMat, 42, {
+  useColor: false, gravity: -19.0, renderOrder: 4
+});
+
+// Hero Comedic Finale Molten Metal Droplet (detaches from frozen melted drill at t = 14.95s, splashes at t = 15.62s!)
+const finaleDropMesh = new THREE.Mesh(
+  new THREE.SphereGeometry(0.20, 14, 12),
+  moltenDripMat
+);
+finaleDropMesh.visible = false;
+scene.add(finaleDropMesh);
+
+// Subtle loop-end cinematic vignette overlay mesh (attached cleanly to camera, zero text/HTML)
+const loopFadeMat = new THREE.MeshBasicMaterial({
+  color: 0x090c14,
+  transparent: true,
+  opacity: 0.0,
+  depthTest: false,
+  depthWrite: false
+});
+const loopFadeQuad = new THREE.Mesh(new THREE.PlaneGeometry(4, 4), loopFadeMat);
+loopFadeQuad.position.set(0, 0, -0.5);
+loopFadeQuad.renderOrder = 99;
+camera.add(loopFadeQuad);
+scene.add(camera);
+
+// ============================================================
+// MASTER 18-SECOND CHOREOGRAPHY & STATE MANAGEMENT
+// ============================================================
+const fxRng = mulberry32(1337);
+let prevT = -1;
+let spinAngle = 0;
+let emitAccum = 0;
+let lavaEntrySplashed = false;
+let obsidianBurstDone = false;
+let finaleSplashDone = false;
+let shakeAmp = 0;
+
+// Keyframed smooth drill descent trajectory (exact moment timing!)
+// Moment 1 (Dino Smash):   t = 1.85s - 2.75s (within 3 seconds!)
+// Moment 2 (Crystal Waves):t = 6.02s - 8.15s (by second 8!)
+// Lava + Melting Tip:      t = 9.00s - 12.40s
+// Moment 3 (THE TWIST):    t = 13.78s - 17.50s (biggest by second 15!)
+const DRILL_KEYS = [
+  [0.00,  1.25],  // poised above lush grass meadow, already spinning
+  [0.65,  0.15],  // kisses topsoil, kicks up grass/dust
+  [1.45, -2.55],  // chews topsoil & clay
+  [2.15, -4.75],  // SMASHES T-Rex skull! (within 3s!)
+  [2.85, -7.20],  // obliterates ribcage!
+  [3.50, -8.85],  // enters shale/limestone
+  [5.40,-12.55],  // grinds slate roof, cracks glow cyan
+  [5.98,-13.85],  // punches into crystal cave ceiling!
+  [7.05,-18.60],  // center of glowing crystal cavern (waves 1 & 2)
+  [8.20,-23.80],  // waves 3 & 4 shatter across entire cavern! (by 8s!)
+  [9.05,-27.45],  // breaches volcanic basalt bridge
+  [9.65,-29.90],  // SPLASHES into churning lava sea!
+  [11.35,-34.90], // deep inside molten lava, tip melting white-hot!
+  [12.45,-37.45], // exits bottom of magma into final obsidian crust
+  [13.72,-39.55], // pushes hard against final crust, sunlit cracks burst!
+  [14.32,-42.55], // BREAKTHROUGH into bright sunlit open space!
+  [14.62,-42.72], // SCREECHES TO A DEAD STOP!
+  [18.00,-42.72]  // completely stopped, smoking & dripping above colossal duck!
+];
+
+function evalCurve(keys, t) {
+  if (t <= keys[0][0]) return keys[0][1];
+  for (let i = 0; i < keys.length - 1; i++) {
+    const [t0, y0] = keys[i];
+    const [t1, y1] = keys[i + 1];
+    if (t <= t1) {
+      const u = (t - t0) / (t1 - t0);
+      // Smooth Hermite-like blend for heavy mechanical momentum
+      const s = u * u * (3 - 2 * u);
+      return lerp(y0, y1, lerp(u, s, 0.55));
+    }
+  }
+  return keys[keys.length - 1][1];
+}
+
+function resetSimulation() {
+  debrisPool.reset();
+  boneShardPool.reset();
+  crystalShardPool.reset();
+  sparkPool.reset();
+  lavaGlobPool.reset();
+  puffPool.reset();
+  waterDropPool.reset();
+
+  for (const dp of dinoPieces) {
+    dp.broken = false;
+    dp.breakTime = 0;
+    dp.obj.position.copy(dp.homePos);
+    dp.obj.rotation.copy(dp.homeRot);
+    dp.obj.visible = true;
+  }
+  for (const cs of crystalSpires) {
+    cs.shattered = false;
+    cs.mesh.visible = true;
+    cs.mesh.scale.copy(cs.homeScale);
+    cs.mat.emissiveIntensity = cs.baseEmissive;
+  }
+  for (const sl of obsidianSlabs) {
+    sl.mesh.visible = true;
+    sl.mesh.position.copy(sl.homePos);
+    sl.mesh.rotation.copy(sl.homeRot);
+    sl.mesh.scale.copy(sl.homeScale);
+  }
+  for (const sw of crystalShockwaves) {
+    sw.mat.opacity = 0;
+    sw.mesh.scale.setScalar(0.01);
+  }
+  finaleDropMesh.visible = false;
+  waterUniforms.uSplashAge.value = -1.0;
+  lavaEntrySplashed = false;
+  obsidianBurstDone = false;
+  finaleSplashDone = false;
+  shakeAmp = 0;
+  emitAccum = 0;
+}
+
+function burstCrystalSpire(cs) {
+  cs.shattered = true;
+  if (cs.leavesStub) {
+    cs.mesh.scale.set(cs.homeScale.x * 0.92, cs.homeScale.y * 0.24, cs.homeScale.z * 0.92);
+    cs.mat.emissiveIntensity = 0.85;
+  } else {
+    cs.mesh.visible = false;
+  }
+  const shardCount = 5;
+  for (let k = 0; k < shardCount; k++) {
+    const outX = (cs.worldCenter.x >= 0 ? 1 : -1) * (1.8 + fxRng() * 5.2) + (fxRng() - 0.5) * 4.5;
+    crystalShardPool.spawn({
+      x: cs.worldCenter.x + (fxRng() - 0.5) * 0.65,
+      y: cs.worldCenter.y + (fxRng() - 0.5) * 0.65,
+      z: cs.worldCenter.z + (fxRng() - 0.5) * 0.5,
+      vx: outX,
+      vy: 2.2 + fxRng() * 6.5,
+      vz: 2.2 + fxRng() * 6.2,
+      rx: fxRng() * 6, ry: fxRng() * 6, rz: fxRng() * 6,
+      vrx: (fxRng() - 0.5) * 14, vry: (fxRng() - 0.5) * 14, vrz: (fxRng() - 0.5) * 14,
+      s0: 0.65 + fxRng() * 1.15,
+      s1: 0.55 + fxRng() * 0.75,
+      sx: 0.8 + fxRng() * 0.6, sy: 0.9 + fxRng() * 1.2, sz: 0.8 + fxRng() * 0.6,
+      life: 1.6 + fxRng() * 1.2,
+      color: cs.colorHex
+    });
+  }
+}
+
+function updateScene(t, dt, totalElapsed) {
+  if (prevT < 0 || t < prevT - 0.5) {
+    resetSimulation();
+  }
+  prevT = t;
+
+  // ----------------------------------------------------------
+  // 1. DRILL POSITION, SPIN SPEED, THERMAL HEAT & MELTING
+  // ----------------------------------------------------------
+  const drillTipY = evalCurve(DRILL_KEYS, t);
+
+  // Spin velocity: ramps quickly to fierce industrial torque, screeches to ZERO at t = 14.55s!
+  let spinSpeed = 19.5;
+  if (t < 0.75) {
+    spinSpeed = lerp(7.0, 21.0, smoothstep(0.0, 0.75, t));
+  } else if (t > 13.85) {
+    spinSpeed = lerp(19.5, 0.0, smoothstep(13.85, 14.58, t));
+  }
+  // Tiny mechanical lock shudder right as it stops at 14.55s
+  const stopJolt = Math.exp(-Math.pow((t - 14.56) * 16.0, 2.0)) * Math.sin(t * 70.0) * 0.04;
+  spinAngle += spinSpeed * dt;
+
+  // Mechanical torque vibration while actively chewing solid rock
+  const chewing = (t > 0.65 && t < 5.95) || (t > 8.45 && t < 9.35) || (t > 12.25 && t < 13.82);
+  const vibAmp = chewing ? 0.055 : (t < 14.55 ? 0.018 : 0.0);
+  drillGroup.position.set(
+    Math.sin(t * 68.0) * vibAmp,
+    drillTipY + Math.cos(t * 54.0) * vibAmp * 0.5 + stopJolt,
+    -0.18 + Math.sin(t * 47.0) * vibAmp * 0.4
+  );
+  drillSpinGroup.rotation.y = spinAngle + stopJolt * 2.5;
+  drillCollarGroup.rotation.z = Math.sin(t * 43.0) * vibAmp * 0.55;
+
+  // Hydraulic pistons pulse under heavy load, freeze dead in finale
+  for (const hp of hydraulicPistons) {
+    hp.mesh.position.y = hp.baseY + (t < 14.55 ? Math.sin(t * 18.0 + hp.phase) * (chewing ? 0.08 : 0.025) : 0);
+  }
+
+  // Heat & Physical Melting State (heats blazing red->white in lava, stays glowing orange & melted in finale!)
+  let heat = 0.0;
+  if (t > 4.2 && t < 8.8) {
+    // Faint friction glow grinding dense slate
+    heat = smoothstep(4.2, 5.8, t) * 0.14 * (1.0 - smoothstep(6.2, 8.2, t));
+  } else if (t >= 8.8) {
+    const heatUp = smoothstep(8.85, 11.4, t);
+    const coolInAir = smoothstep(14.3, 17.8, t) * 0.34;
+    heat = clamp(heatUp - coolInAir, 0.0, 1.0);
+  }
+  const melt = smoothstep(9.85, 12.35, t);
+  drillHeatUniforms.uHeat.value = heat;
+  drillHeatUniforms.uMelt.value = melt;
+  drillHeatUniforms.uTime.value = t;
+
+  // Molten sagging tendrils grow dynamically off the nose as it melts
+  for (let i = 0; i < meltTendrils.length; i++) {
+    const mt = meltTendrils[i];
+    const mVis = smoothstep(0.18 + i * 0.08, 0.92, melt);
+    const pulse = 1.0 + 0.14 * Math.sin(t * 5.2 + i * 1.9) * (t < 14.8 ? 1.0 : 0.35);
+    if (mVis > 0.005) {
+      mt.mesh.scale.set(mt.cfg.sx * mVis, mt.cfg.sy * mVis * pulse, mt.cfg.sz * mVis);
+      mt.mesh.visible = true;
+    } else {
+      mt.mesh.visible = false;
+    }
+  }
+  moltenDripMat.emissiveIntensity = lerp(3.6, 1.85, smoothstep(14.4, 17.6, t));
+
+  // Update dynamic cutaway borehole clipping, unbroken meadow turf cap & geological emissive uniforms
+  if (turfCenterCap) turfCenterCap.visible = drillTipY > 0.05;
+  earthUniforms.uDrillCutY.value = drillTipY + 0.62;
+  earthUniforms.uCrystalGlow.value = smoothstep(4.4, 5.95, t) * (1.0 - smoothstep(8.5, 9.6, t));
+  earthUniforms.uLavaGlow.value = 0.55 + 0.55 * smoothstep(8.3, 10.0, t);
+  earthUniforms.uCrackGlow.value = smoothstep(12.45, 13.72, t) * (1.0 - smoothstep(13.8, 14.1, t));
+  earthUniforms.uTime.value = t;
+
+  // Update lava shader uniforms
+  lavaUniforms.uTime.value = t;
+  lavaUniforms.uDrillTipY.value = drillTipY;
+  lavaUniforms.uImpact.value = smoothstep(9.0, 9.5, t) * (1.0 - smoothstep(11.6, 13.2, t));
+
+  // ----------------------------------------------------------
+  // 2. DESTRUCTIBLE DINOSAUR SKELETON UPDATE (MOMENT 1: < 3s!)
+  // ----------------------------------------------------------
+  for (const dp of dinoPieces) {
+    if (!dp.broken && drillTipY <= dp.triggerY) {
+      dp.broken = true;
+      dp.breakTime = t;
+      shakeAmp = Math.max(shakeAmp, 0.38);
+      // Burst ivory bone splinters & sandstone dust right at impact!
+      for (let k = 0; k < 7; k++) {
+        boneShardPool.spawn({
+          x: dp.homePos.x + (fxRng() - 0.5) * 0.6,
+          y: dp.homePos.y + (fxRng() - 0.5) * 0.4,
+          z: dp.homePos.z + 0.15,
+          vx: (dp.homePos.x >= 0 ? 1 : -1) * (2.0 + fxRng() * 5.0) + (fxRng() - 0.5) * 3.5,
+          vy: 2.0 + fxRng() * 5.5,
+          vz: 2.5 + fxRng() * 5.0,
+          rx: fxRng() * 6, ry: fxRng() * 6, rz: fxRng() * 6,
+          vrx: (fxRng() - 0.5) * 14, vry: (fxRng() - 0.5) * 14, vrz: (fxRng() - 0.5) * 14,
+          s0: 0.75 + fxRng() * 0.9, s1: 0.6,
+          life: 1.4 + fxRng() * 0.8
+        });
+      }
+      for (let k = 0; k < 3; k++) {
+        puffPool.spawn({
+          x: dp.homePos.x + (fxRng() - 0.5) * 0.8,
+          y: dp.homePos.y + (fxRng() - 0.5) * 0.4,
+          z: 0.55 + fxRng() * 0.4,
+          vx: (fxRng() - 0.5) * 3.2,
+          vy: 1.0 + fxRng() * 2.2,
+          vz: 1.2 + fxRng() * 2.0,
+          rz: fxRng() * 6.28, vrz: (fxRng() - 0.5) * 1.5,
+          s0: 0.7, s1: 2.4, life: 1.0 + fxRng() * 0.5,
+          color: 0xc9a36f
+        });
+      }
+    }
+    if (dp.broken) {
+      const age = t - dp.breakTime;
+      if (age < 2.2) {
+        dp.obj.position.set(
+          dp.homePos.x + dp.vel.x * age,
+          dp.homePos.y + dp.vel.y * age - 12.5 * age * age,
+          dp.homePos.z + dp.vel.z * age
+        );
+        dp.obj.rotation.set(
+          dp.homeRot.x + dp.rotVel.x * age,
+          dp.homeRot.y + dp.rotVel.y * age,
+          dp.homeRot.z + dp.rotVel.z * age
+        );
+      } else {
+        dp.obj.visible = false;
+      }
+    }
+  }
+
+  // ----------------------------------------------------------
+  // 3. CASCADING CRYSTAL SHATTER WAVES (MOMENT 2: BY SECOND 8!)
+  // ----------------------------------------------------------
+  let waveFlash = 0;
+  for (const cs of crystalSpires) {
+    if (!cs.shattered) {
+      // Pre-shatter harmonic flash right before each wave hits (saturated jewel glow!)
+      const dtToBreak = cs.shatterTime - t;
+      if (dtToBreak > 0 && dtToBreak < 0.24) {
+        const f = 1.0 - dtToBreak / 0.24;
+        cs.mat.emissiveIntensity = cs.baseEmissive + f * f * 1.65;
+        waveFlash = Math.max(waveFlash, f);
+      } else if (dtToBreak <= 0) {
+        burstCrystalSpire(cs);
+        shakeAmp = Math.max(shakeAmp, 0.34);
+        waveFlash = 1.0;
+      } else {
+        // Gentle bioluminescent breathing before shatter
+        cs.mat.emissiveIntensity = cs.baseEmissive * (0.9 + 0.18 * Math.sin(t * 3.2 + cs.worldCenter.x));
+      }
+    }
+  }
+
+  // Crisp shockwave rings radiating across cavern during waves 1, 2, 3
+  for (const sw of crystalShockwaves) {
+    const age = t - sw.startT;
+    if (age > 0 && age < 0.65) {
+      const f = age / 0.65;
+      sw.mesh.scale.setScalar(lerp(0.6, 7.2, easeOutCubic(f)));
+      sw.mat.opacity = (1.0 - f) * 0.42;
+    } else {
+      sw.mat.opacity = 0;
+    }
+  }
+
+  // ----------------------------------------------------------
+  // 4. CONTINUOUS LAYER-SPECIFIC DEBRIS, SPARKS, LAVA & SMOKE
+  // ----------------------------------------------------------
+  emitAccum += dt;
+  const emitStep = 1 / 48;
+  while (emitAccum >= emitStep) {
+    emitAccum -= emitStep;
+
+    // A) Topsoil, Clay, Sandstone & Bedrock drilling debris (t: 0.65 -> 5.95)
+    if (t > 0.65 && t < 5.95) {
+      let col = 0x452b18;
+      if (drillTipY < -1.8) col = 0x8a4827;
+      if (drillTipY < -3.3) col = 0xba8d53;
+      if (drillTipY < -7.5) col = 0x5c554d;
+      if (drillTipY < -10.0) col = 0x2f3644;
+
+      // Chunky clods & rocks thrown upward/outward by spinning auger flutes
+      for (let n = 0; n < 2; n++) {
+        const ang = fxRng() * Math.PI - Math.PI * 0.15;
+        const side = fxRng() > 0.5 ? 1 : -1;
+        debrisPool.spawn({
+          x: side * (0.4 + fxRng() * 1.15),
+          y: drillTipY + 0.5 + fxRng() * 1.1,
+          z: 0.25 + fxRng() * 0.55,
+          vx: side * (1.8 + fxRng() * 4.5),
+          vy: 2.2 + fxRng() * 4.8,
+          vz: 1.6 + fxRng() * 3.8 * Math.abs(Math.sin(ang)),
+          rx: fxRng() * 6, ry: fxRng() * 6, rz: fxRng() * 6,
+          vrx: (fxRng() - 0.5) * 14, vry: (fxRng() - 0.5) * 14, vrz: (fxRng() - 0.5) * 14,
+          s0: 0.55 + fxRng() * 1.15, s1: 0.5,
+          life: 0.95 + fxRng() * 0.65,
+          color: col
+        });
+      }
+      // Dusty plumes
+      if (fxRng() < 0.42) {
+        puffPool.spawn({
+          x: (fxRng() - 0.5) * 2.2,
+          y: drillTipY + 0.6 + fxRng() * 0.9,
+          z: 0.55 + fxRng() * 0.5,
+          vx: (fxRng() - 0.5) * 2.5,
+          vy: 0.8 + fxRng() * 2.2,
+          vz: 0.9 + fxRng() * 1.6,
+          rz: fxRng() * 6.28, vrz: (fxRng() - 0.5) * 1.8,
+          s0: 0.55, s1: 2.2, life: 0.85 + fxRng() * 0.45,
+          color: col
+        });
+      }
+      // Metallic grinding sparks in dense shale & dark slate bedrock!
+      if (drillTipY < -8.2) {
+        for (let s = 0; s < 3; s++) {
+          const side = fxRng() > 0.5 ? 1 : -1;
+          sparkPool.spawn({
+            x: side * (0.6 + fxRng() * 0.85),
+            y: drillTipY + 0.35 + fxRng() * 0.8,
+            z: 0.4 + fxRng() * 0.6,
+            vx: side * (3.5 + fxRng() * 7.5),
+            vy: 1.5 + fxRng() * 5.2,
+            vz: 1.5 + fxRng() * 5.0,
+            rx: fxRng() * 3, ry: fxRng() * 3, rz: (fxRng() - 0.5) * 2,
+            vrx: 8, vry: 8, vrz: 12,
+            s0: 0.75 + fxRng() * 0.7, s1: 0.2,
+            life: 0.38 + fxRng() * 0.35,
+            color: fxRng() > 0.35 ? 0xffbb44 : 0xfff3cc,
+            hdrMult: 2.6
+          });
+        }
+      }
+    }
+
+    // B) Basalt bridge & Lava sea splashes, fiery embers & molten metal drips (t: 8.5 -> 14.7)
+    if (t > 8.5 && t < 9.3) {
+      debrisPool.spawn({
+        x: (fxRng() - 0.5) * 2.2,
+        y: drillTipY + 0.4,
+        z: 0.35,
+        vx: (fxRng() - 0.5) * 6.5,
+        vy: 1.5 + fxRng() * 4.5,
+        vz: 1.5 + fxRng() * 3.5,
+        vrx: 9, vry: 9, vrz: 9,
+        s0: 0.8 + fxRng() * 0.9, s1: 0.6,
+        life: 0.95, color: 0x221816
+      });
+    }
+
+    if (t > 9.1 && t < 13.7) {
+      // One-time big molten splash eruption right on lava surface entry!
+      if (!lavaEntrySplashed && drillTipY < -28.05) {
+        lavaEntrySplashed = true;
+        shakeAmp = Math.max(shakeAmp, 0.40);
+        for (let k = 0; k < 28; k++) {
+          const a = fxRng() * Math.PI * 2;
+          const spd = 2.4 + fxRng() * 5.2;
+          lavaGlobPool.spawn({
+            x: Math.cos(a) * 1.15,
+            y: -27.95,
+            z: Math.sin(a) * 0.85 + 0.4,
+            vx: Math.cos(a) * spd,
+            vy: 5.5 + fxRng() * 6.8,
+            vz: Math.abs(Math.sin(a)) * spd + 1.5,
+            s0: 0.85 + fxRng() * 1.25, s1: 0.45,
+            sx: 0.9, sy: 1.4, sz: 0.9,
+            life: 0.85 + fxRng() * 0.6,
+            color: fxRng() > 0.4 ? 0xff7711 : 0xffee66,
+            hdrMult: 2.4
+          });
+        }
+      }
+      // Rising fiery sparks & embers swirling up from magma
+      for (let s = 0; s < 2; s++) {
+        sparkPool.spawn({
+          x: (fxRng() - 0.5) * 6.5,
+          y: -28.2 - fxRng() * 7.0,
+          z: 0.35 + fxRng() * 1.4,
+          vx: (fxRng() - 0.5) * 2.2,
+          vy: 3.2 + fxRng() * 4.8,
+          vz: (fxRng() - 0.5) * 1.5,
+          vrx: 5, vry: 5, vrz: 5,
+          s0: 0.55 + fxRng() * 0.65, s1: 0.15,
+          grav: 1.8, // buoyant rising embers!
+          life: 1.1 + fxRng() * 0.8,
+          color: fxRng() > 0.5 ? 0xff6608 : 0xffcc33,
+          hdrMult: 2.5
+        });
+      }
+      // Molten metal drops flung/dripping off the melting drill tip!
+      if (melt > 0.25 && fxRng() < 0.55) {
+        lavaGlobPool.spawn({
+          x: (fxRng() - 0.5) * 1.35,
+          y: drillTipY + 0.15 + fxRng() * 1.2,
+          z: 0.35 + fxRng() * 0.4,
+          vx: (fxRng() - 0.5) * 2.8,
+          vy: -1.5 + fxRng() * 2.5,
+          vz: 0.5 + fxRng() * 1.6,
+          s0: 0.5 + fxRng() * 0.65, s1: 0.25,
+          sx: 0.8, sy: 1.5, sz: 0.8,
+          life: 0.75 + fxRng() * 0.45,
+          color: 0xffcc55,
+          hdrMult: 2.8
+        });
+      }
+    }
+
+    // C) Wispy cooling gray-white smoke curling off the frozen melted drill in the sunlit finale!
+    if (t > 14.0 && t < 17.6 && fxRng() < 0.36) {
+      puffPool.spawn({
+        x: (fxRng() - 0.5) * 1.1,
+        y: drillTipY + 0.35 + fxRng() * 1.4,
+        z: 0.25 + fxRng() * 0.5,
+        vx: 0.35 + (fxRng() - 0.5) * 0.7,
+        vy: 1.3 + fxRng() * 1.1,
+        vz: 0.2 + (fxRng() - 0.5) * 0.4,
+        rz: fxRng() * 6.28, vrz: (fxRng() - 0.5) * 0.9,
+        s0: 0.45, s1: 2.1, life: 1.4 + fxRng() * 0.7,
+        color: 0xdce4ee
+      });
+    }
+  }
+
+  // ----------------------------------------------------------
+  // 5. FINAL OBSIDIAN CRUST SHATTER (MOMENT 3: BY SECOND 15!)
+  // ----------------------------------------------------------
+  if (t >= 13.75) {
+    if (!obsidianBurstDone) {
+      obsidianBurstDone = true;
+      shakeAmp = Math.max(shakeAmp, 0.46);
+      for (let k = 0; k < 22; k++) {
+        debrisPool.spawn({
+          x: (fxRng() - 0.5) * 4.4,
+          y: -39.4 + (fxRng() - 0.5) * 1.0,
+          z: 0.3 + fxRng() * 0.8,
+          vx: (fxRng() - 0.5) * 7.5,
+          vy: -1.5 - fxRng() * 4.5,
+          vz: 1.0 + fxRng() * 3.8,
+          vrx: (fxRng() - 0.5) * 11, vry: (fxRng() - 0.5) * 11, vrz: (fxRng() - 0.5) * 11,
+          s0: 1.1 + fxRng() * 1.4, s1: 0.9,
+          life: 1.6 + fxRng() * 0.7,
+          color: 0x1a1e26
+        });
+      }
+    }
+    for (const sl of obsidianSlabs) {
+      const age = t - 13.75 - sl.delay;
+      if (age > 0) {
+        if (age < 1.85) {
+          sl.mesh.position.set(
+            sl.homePos.x + sl.vel.x * age,
+            sl.homePos.y + sl.vel.y * age - 11.5 * age * age,
+            sl.homePos.z + sl.vel.z * age
+          );
+          sl.mesh.rotation.set(
+            sl.homeRot.x + sl.rotVel.x * age,
+            sl.homeRot.y + sl.rotVel.y * age,
+            sl.homeRot.z + sl.rotVel.z * age
+          );
+          // Fade scale down right as slabs fall behind/into the distant water
+          const sc = age > 1.3 ? 1.0 - (age - 1.3) / 0.55 : 1.0;
+          sl.mesh.scale.copy(sl.homeScale).multiplyScalar(Math.max(0.01, sc));
+        } else {
+          sl.mesh.visible = false;
+        }
+      }
+    }
+  } else if (t > 12.6) {
+    // Subtle trembling of obsidian slabs right before shattering!
+    const trem = smoothstep(12.6, 13.75, t) * 0.08;
+    for (let i = 0; i < obsidianSlabs.length; i++) {
+      const sl = obsidianSlabs[i];
+      sl.mesh.position.set(
+        sl.homePos.x + Math.sin(t * 55 + i) * trem,
+        sl.homePos.y + Math.cos(t * 48 + i) * trem,
+        sl.homePos.z
+      );
+    }
+  }
+
+  // ----------------------------------------------------------
+  // 6. OPEN-SPACE FINALE: COLOSSAL RUBBER DUCK, BUBBLES & DROP!
+  // ----------------------------------------------------------
+  // Phase visibility culling for maximum laptop smoothness!
+  crystalGroup.visible = t > 2.2 && t < 11.2;
+  lavaTopMesh.visible = t > 6.8 && t < 14.8;
+  lavaWallMesh.visible = t > 6.8 && t < 14.8;
+  finaleGroup.visible = t > 11.8;
+  finaleSkyMat.uniforms.uTime.value = t;
+  waterUniforms.uTime.value = t;
+  bubbleUniforms.uTime.value = t;
+
+  if (finaleGroup.visible) {
+    // Comedic hero molten metal droplet: stretches at 14.65->14.95, falls 14.95->15.62, splashes into water!
+    const dropStart = 14.92;
+    const splashT = 15.64;
+    if (t >= 14.55 && t < dropStart) {
+      const stretch = smoothstep(14.55, dropStart, t);
+      finaleDropMesh.visible = true;
+      finaleDropMesh.position.set(0.0, drillTipY - 0.15 - stretch * 0.42, 0.02);
+      finaleDropMesh.scale.set(0.65 + stretch * 0.25, 0.9 + stretch * 1.15, 0.65 + stretch * 0.25);
+    } else if (t >= dropStart && t < splashT) {
+      const fallAge = t - dropStart;
+      const yDrop = (drillTipY - 0.57) - 1.2 * fallAge - 14.0 * fallAge * fallAge;
+      finaleDropMesh.visible = true;
+      finaleDropMesh.position.set(0.0, Math.max(-50.8, yDrop), 0.02);
+      finaleDropMesh.scale.set(0.75, 1.85, 0.75);
+    } else {
+      finaleDropMesh.visible = false;
+    }
+
+    // Trigger concentric splash ripple, turquoise water crown & cute steam puff at t = 15.64s!
+    if (t >= splashT) {
+      waterUniforms.uSplashAge.value = t - splashT;
+      if (!finaleSplashDone) {
+        finaleSplashDone = true;
+        for (let k = 0; k < 28; k++) {
+          const a = (k / 28) * Math.PI * 2 + fxRng() * 0.2;
+          const rSpd = 1.6 + fxRng() * 2.8;
+          waterDropPool.spawn({
+            x: Math.cos(a) * 0.22,
+            y: -50.65,
+            z: 0.02 + Math.sin(a) * 0.22,
+            vx: Math.cos(a) * rSpd,
+            vy: 4.5 + fxRng() * 4.2,
+            vz: Math.sin(a) * rSpd,
+            s0: 0.8 + fxRng() * 0.9, s1: 0.3,
+            life: 0.75 + fxRng() * 0.45
+          });
+        }
+        // Cute rising white steam curl from quenched molten drop!
+        for (let k = 0; k < 9; k++) {
+          puffPool.spawn({
+            x: (fxRng() - 0.5) * 0.65,
+            y: -50.45 + k * 0.14,
+            z: 0.25 + (fxRng() - 0.5) * 0.4,
+            vx: (fxRng() - 0.5) * 0.8,
+            vy: 1.8 + fxRng() * 1.4,
+            vz: (fxRng() - 0.5) * 0.6,
+            rz: fxRng() * 6.28, vrz: (fxRng() - 0.5) * 1.2,
+            s0: 0.55, s1: 2.35, life: 1.35 + fxRng() * 0.5,
+            color: 0xffffff
+          });
+        }
+      }
+    }
+
+    // Colossal Yellow Rubber Duck gentle buoyant bobbing + serene turn after splash!
+    const splashRock = t > splashT ? Math.exp(-(t - splashT) * 1.4) * Math.sin((t - splashT) * 7.5) * 0.09 : 0;
+    heroDuck.position.y = -50.62 + Math.sin(t * 2.1) * 0.16 + splashRock * 0.5;
+    heroDuck.rotation.z = Math.sin(t * 1.7 + 0.4) * 0.045 + splashRock;
+    heroDuck.rotation.x = Math.cos(t * 1.5) * 0.035;
+    heroDuck.rotation.y = -0.44 + smoothstep(14.8, 16.8, t) * 0.22 + Math.sin(t * 0.9) * 0.04;
+
+    // Adorable baby ducklings bobbing peacefully on the sunlit waves
+    babyDuck1.position.y = -50.74 + Math.sin(t * 2.7 + 1.1) * 0.11;
+    babyDuck1.rotation.z = Math.cos(t * 2.3 + 0.5) * 0.06;
+    babyDuck2.position.y = -50.76 + Math.sin(t * 2.5 + 2.6) * 0.10;
+    babyDuck2.rotation.z = Math.sin(t * 2.1 + 1.8) * 0.06;
+
+    // Iridescent soap bubbles floating peacefully upward (stay below obsidian crust until breakthrough!)
+    for (let i = 0; i < BUBBLE_COUNT; i++) {
+      const b = bubbleData[i];
+      const canEnterHole = t > 13.95 && Math.abs(b.x) < 2.25;
+      const ySpan = canEnterHole ? 12.2 : 9.8;
+      const y = -50.4 + (((b.yBase + 50.4) + t * b.speed) % ySpan);
+      const x = b.x + Math.sin(t * 1.4 + b.phase) * b.wobbleAmp;
+      const z = b.z + Math.cos(t * 1.1 + b.phase) * b.wobbleAmp * 0.7;
+      const wobbleScale = 1.0 + 0.06 * Math.sin(t * 4.5 + b.phase);
+      _dummy.position.set(x, y, z);
+      _dummy.rotation.set(0, 0, 0);
+      _dummy.scale.set(b.r * wobbleScale, b.r / wobbleScale, b.r);
+      _dummy.updateMatrix();
+      bubbleInst.setMatrixAt(i, _dummy.matrix);
+    }
+    bubbleInst.instanceMatrix.needsUpdate = true;
+  }
+
+  // Gentle breeze on top grass blades when near surface
+  if (t < 3.6) {
+    for (let i = 0; i < GRASS_COUNT; i++) {
+      const g = grassData[i];
+      _dummy.position.set(g.x, 0.2, g.z);
+      _dummy.rotation.set(g.tilt + Math.sin(t * 2.4 + g.phase) * 0.11, g.yaw, 0);
+      _dummy.scale.set(g.s, g.s, g.s);
+      _dummy.updateMatrix();
+      grassInst.setMatrixAt(i, _dummy.matrix);
+    }
+    grassInst.instanceMatrix.needsUpdate = true;
+  }
+
+  // ----------------------------------------------------------
+  // 7. CINEMATIC CAMERA TRACKING, SHAKE & PORTRAIT FRAMING
+  // ----------------------------------------------------------
+  const isPortrait = camera.aspect < 0.72;
+  const baseZ = isPortrait ? 19.2 : 16.5;
+
+  // Compute smooth target lookY & camY tracking the drill, then opening wide for the grand Rubber Duck reveal!
+  let targetLookY = drillTipY + 1.1;
+  let targetCamY = drillTipY + 2.3;
+  let targetCamZ = baseZ;
+  let targetCamX = Math.sin(t * 0.42) * 1.15;
+
+  if (t < 1.2) {
+    // Frame 0 establishing shot: shows lush grass, colossal drill AND intact T-Rex skeleton right below!
+    const f = smoothstep(0.0, 1.2, t);
+    targetLookY = lerp(-1.85, drillTipY + 0.8, f);
+    targetCamY  = lerp(-0.65, drillTipY + 1.9, f);
+    targetCamX  = lerp(1.1, 0.8, f);
+  } else if (t > 13.7) {
+    // GRAND FINALE REVEAL: pull smoothly back & lower gaze so BOTH the smoking melted drill (top 30%)
+    // AND the colossal yellow rubber duck + turquoise sea + bubbles (bottom 70%) fill the portrait screen!
+    const f = smoothstep(13.75, 15.15, t);
+    targetLookY = lerp(drillTipY + 0.4, -46.2, f);
+    targetCamY  = lerp(drillTipY + 1.6, -45.5, f);
+    targetCamZ  = lerp(baseZ, isPortrait ? 22.8 : 19.0, f);
+    targetCamX  = lerp(targetCamX, 1.55 * Math.sin((t - 13.7) * 0.45 + 0.35), f);
+  }
+
+  // Decay impact camera shake cleanly; total serene stillness after drill stops!
+  shakeAmp = Math.max(0, shakeAmp - dt * 1.25);
+  const activeShake = t > 14.6 ? 0.0 : (shakeAmp + (chewing ? 0.065 : 0.0));
+  const sx = (Math.sin(t * 61.0) + Math.cos(t * 89.0)) * 0.5 * activeShake;
+  const sy = (Math.cos(t * 73.0) + Math.sin(t * 97.0)) * 0.5 * activeShake;
+
+  camera.position.set(targetCamX + sx, targetCamY + sy, targetCamZ);
+  camera.lookAt(0 + sx * 0.3, targetLookY + sy * 0.3, t > 14.0 ? -1.4 : -0.3);
+  camera.updateMatrixWorld();
+
+  // ----------------------------------------------------------
+  // 8. PHASE-BLENDED LIGHTING, SHADOW TRACKING & SELECTIVE BLOOM
+  // ----------------------------------------------------------
+  const inSurface = 1.0 - smoothstep(3.2, 5.8, t);
+  const inCave    = smoothstep(4.8, 6.2, t) * (1.0 - smoothstep(8.2, 9.4, t));
+  const inLava    = smoothstep(8.4, 9.6, t) * (1.0 - smoothstep(13.6, 14.4, t));
+  const inFinale  = smoothstep(13.65, 14.65, t);
+
+  // Move directional shadow frustum smoothly with the camera's active vertical region!
+  keyLight.target.position.set(0, targetLookY, -0.5);
+  keyLight.position.set(11, targetLookY + 14, 15);
+  keyLight.target.updateMatrixWorld();
+
+  // Key daylight (warm surface sun -> moody dim underground -> rich sculpted open-space daylight!)
+  keyLight.intensity = lerp(0.55, 2.15, Math.max(inSurface * 1.05, inFinale * 0.92));
+  keyLight.color.setHex(inFinale > 0.5 ? 0xfff5de : 0xfff1d6);
+
+  hemiLight.intensity = lerp(0.28, 0.78, Math.max(inSurface * 0.82, inFinale * 0.95));
+  hemiLight.color.setHex(inFinale > 0.5 ? 0x7accff : (inCave > 0.4 ? 0x6655bb : 0xaad6ff));
+  hemiLight.groundColor.setHex(inFinale > 0.5 ? 0x18a8bc : (inLava > 0.4 ? 0x662208 : 0x3b2c20));
+
+  fillLight.intensity = lerp(0.30, 0.58, Math.max(inSurface * 0.78, inFinale * 0.85));
+
+  // Crystal cavern pulsing chromatic lights (deep jewel contrast!)
+  const cPulse = 1.0 + waveFlash * 0.65 + 0.14 * Math.sin(t * 6.0);
+  crystalLightA.intensity = inCave * 15.0 * cPulse;
+  crystalLightB.intensity = inCave * 15.0 * cPulse;
+  crystalLightC.intensity = inCave * 11.0 * cPulse;
+
+  // Lava chamber roaring under-glow (rich fiery contrast, no washed-out rock!)
+  const lPulse = 1.0 + 0.14 * Math.sin(t * 9.5);
+  lavaLightMain.intensity = inLava * 24.0 * lPulse;
+  lavaLightRim.intensity  = inLava * 14.0 * lPulse;
+
+  // Glowing incandescent point light riding right on the melting drill nose
+  drillTipLight.position.set(0, drillTipY + 0.4, 1.4);
+  drillTipLight.intensity = heat * lerp(18.0, 8.0, inFinale);
+  drillTipLight.color.setRGB(1.0, lerp(0.32, 0.68, heat), lerp(0.05, 0.28, heat));
+
+  // Turquoise ocean upward bounce light on colossal yellow rubber duck
+  duckBounceLight.intensity = inFinale * 9.0;
+
+  // Dynamic background color & disciplined selective bloom tuning per phase
+  if (inFinale > 0.5) {
+    scene.background.setHex(0x52b6f0);
+    scene.environmentIntensity = 1.05;
+  } else if (inSurface > 0.5) {
+    scene.background.setHex(0x4b87c6);
+    scene.environmentIntensity = 0.88;
+  } else {
+    scene.background.setHex(0x090b12);
+    scene.environmentIntensity = 0.68;
+  }
+  bloomPass.strength = 0.16 + inCave * 0.20 + inLava * 0.22 + waveFlash * 0.10;
+  bloomPass.threshold = inFinale > 0.5 ? 0.98 : 0.92;
+
+  // Update all 7 particle/debris pools
+  const cq = camera.quaternion;
+  debrisPool.update(dt, cq);
+  boneShardPool.update(dt, cq);
+  crystalShardPool.update(dt, cq);
+  sparkPool.update(dt, cq);
+  lavaGlobPool.update(dt, cq);
+  puffPool.update(dt, cq);
+  waterDropPool.update(dt, cq);
+
+  // Subtle seamless loop transition right at tail (17.55s -> 17.98s), NEVER dark at t = 0!
+  const endFade = smoothstep(17.55, 17.96, t);
+  loopFadeMat.opacity = endFade;
+}
+
+// ============================================================
+// RESIZE HANDLER
+// ============================================================
+function updateCameraAspect() {
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  camera.aspect = w / h;
+  camera.fov = camera.aspect < 0.72 ? 48 : 42;
+  camera.updateProjectionMatrix();
+  renderer.setSize(w, h);
+  composer.setSize(w, h);
+  bloomPass.resolution.set(Math.floor(w * 0.5), Math.floor(h * 0.5));
+}
+window.addEventListener('resize', updateCameraAspect);
+updateCameraAspect();
+
+// ============================================================
+// ANIMATION LOOP (PLAYS IMMEDIATELY, NEVER WAITS FOR CLICK)
+// ============================================================
+let startTime = null;
+let lastTime = null;
+let warmFrames = 0;
+
+function animate(now) {
+  requestAnimationFrame(animate);
+  if (warmFrames < 2) {
+    // Render t=0 cleanly while WebGL compiles shaders so first real frame starts at t=0.00s!
+    warmFrames++;
+    startTime = now;
+    lastTime = now;
+    if (typeof updateScene === 'function') updateScene(0.0, 0.016, 0.0);
+    composer.render();
+    return;
+  }
+  const dt = Math.min((now - lastTime) * 0.001, 0.05);
+  lastTime = now;
+  const elapsed = (now - startTime) * 0.001;
+  const t = elapsed % LOOP_DURATION;
+  if (typeof updateScene === 'function') {
+    updateScene(t, dt, elapsed);
+  }
+  composer.render();
+}
+requestAnimationFrame(animate);
+</script>
+</body>
+</html>
