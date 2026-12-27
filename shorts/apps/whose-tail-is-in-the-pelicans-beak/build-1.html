@@ -1,0 +1,1056 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#167bcd">
+<title>&#8203;</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:linear-gradient(#167bcd,#2387d2 15%,#3194d7 30%,#399dd9 45%,#4ca6da 60%,#72b6db 75%,#89bfdb 90%,#8cbfda);touch-action:none;cursor:none}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+</style>
+</head>
+<body>
+<script type="module">
+/* ------------------------------------------------------------------ core */
+let THREE;
+for (const u of ['https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.min.js',
+                 'https://unpkg.com/three@0.160.0/build/three.module.min.js',
+                 'https://cdnjs.cloudflare.com/ajax/libs/three.js/0.160.0/three.module.min.js']) {
+  try { THREE = await import(u); break; } catch (e) { /* next mirror */ }
+}
+const { Vector3: V3, Quaternion: Quat, Euler, Matrix4: M4, Color, Group, Mesh, BufferAttribute: BA } = THREE;
+const LOOP = 15;
+
+let _seed = 11;
+const rnd = () => (_seed = _seed * 16807 % 2147483647) / 2147483647;
+const rr = (a, b) => a + (b - a) * rnd();
+const clamp = (x, a = 0, b = 1) => x < a ? a : x > b ? b : x;
+const mix = (a, b, k) => a + (b - a) * k;
+const sst = (a, b, x) => { x = clamp((x - a) / (b - a)); return x * x * (3 - 2 * x); }; // smoothstep, also downhill
+const wrapT = t => ((t % LOOP) + LOOP) % LOOP;
+
+/* keyframes: K([time,value,ease],...) ; ease of the segment that arrives at the key */
+const EASE = {
+  s: x => x * x * (3 - 2 * x), l: x => x, o: x => 1 - (1 - x) ** 3, i: x => x * x * x, e: x => 1 - 2 ** (-9 * x) * (1 - x),
+  b: x => 1 + 2.7 * (x - 1) ** 3 + 1.7 * (x - 1) ** 2,
+  x: x => x < .5 ? 8 * x ** 4 : 1 - 8 * (1 - x) ** 4,
+};
+const K = (...k) => t => {
+  if (t <= k[0][0]) return k[0][1];
+  for (let i = 1; i < k.length; i++) if (t < k[i][0]) {
+    const a = k[i - 1], b = k[i];
+    return a[1] + (b[1] - a[1]) * EASE[b[2] || 's']((t - a[0]) / (b[0] - a[0]));
+  }
+  return k[k.length - 1][1];
+};
+/* ringing after a hit; wraps round the loop so the end always meets the beginning */
+const ring = (t, t0, f, d) => { const x = wrapT(t - t0); return x > 6 ? 0 : Math.exp(-d * x) * Math.sin(6.2832 * f * x); };
+const pulse = (t, a, b, c, d) => sst(a, b, t) * (1 - sst(c, d, t));
+
+/* linear-light colour literals for GLSL */
+const gl3 = h => { const c = new Color(h); return `vec3(${c.r.toFixed(4)},${c.g.toFixed(4)},${c.b.toFixed(4)})`; };
+
+/* ---- renderer */
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance', stencil: false, alpha: false });
+renderer.toneMapping = THREE.NoToneMapping;
+renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
+renderer.info.autoReset = false;
+renderer.setClearColor(0x000000, 1);
+const scene = new THREE.Scene();
+const cam = new THREE.PerspectiveCamera(30, .46, .5, 120);
+
+/* ---- tiling 3D noise, 4 independent channels, one tap each */
+const NN = 32;
+const noiseTex = (() => {
+  const d = new Uint16Array(NN ** 3 * 4);
+  for (let i = 0; i < d.length; i++) d[i] = THREE.DataUtils.toHalfFloat(rnd());
+  const t = new THREE.Data3DTexture(d, NN, NN, NN);
+  t.format = THREE.RGBAFormat; t.type = THREE.HalfFloatType;
+  t.wrapS = t.wrapT = t.wrapR = THREE.RepeatWrapping;
+  t.minFilter = t.magFilter = THREE.LinearFilter; t.needsUpdate = true;
+  return t;
+})();
+const GN = `
+precision highp sampler3D;
+uniform sampler3D uNoise; uniform float uT; uniform vec3 uSunW;
+vec4 n4(vec3 p){vec3 i=floor(p),f=p-i;f=f*f*(3.-2.*f);return texture(uNoise,(i+f+.5)/${NN}.);}
+float n1(vec3 p){return n4(p).x;}
+float fbm(vec3 p){return n1(p)*.55+n1(p*2.03+7.1)*.29+n1(p*4.1+3.7)*.16;}
+float sat(float x){return clamp(x,0.,1.);}
+vec3 rotAx(vec3 p,vec3 a,float g){float c=cos(g),s=sin(g);return p*c+cross(a,p)*s+a*dot(a,p)*(1.-c);}
+`;
+
+/* ---- the sun, its shadow map, and the analytic sky that also lights and mirrors everything */
+const SUN = new V3(.60, .66, .46).normalize(), SUNCOL = new Color(1.0, .925, .80);
+const SMAP = 2048, shRT = new THREE.WebGLRenderTarget(SMAP, SMAP, { minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter });
+shRT.depthTexture = new THREE.DepthTexture(SMAP, SMAP, THREE.UnsignedIntType);
+shRT.depthTexture.compareFunction = THREE.LessEqualCompare; shRT.depthTexture.minFilter = shRT.depthTexture.magFilter = THREE.LinearFilter;
+const shCam = new THREE.OrthographicCamera(-6, 6, 6, -6, 4, 60); shCam.layers.set(1);
+const U = { uNoise: { value: noiseTex }, uT: { value: 0 }, uSunW: { value: SUN }, uCam: { value: new V3 }, uSM: { value: new M4 }, uSh: { value: shRT.depthTexture }, uNb: { value: .02 } };
+const _tq = new V3;
+function aimSun(x, y, z, r) {
+  _tq.set(x, y, z); shCam.position.copy(SUN).multiplyScalar(30).add(_tq); shCam.lookAt(_tq);
+  shCam.left = shCam.bottom = -r; shCam.right = shCam.top = r; shCam.updateProjectionMatrix(); shCam.updateMatrixWorld();
+  U.uSM.value.set(.5, 0, 0, .5, 0, .5, 0, .5, 0, 0, .5, .5, 0, 0, 0, 1).multiply(shCam.projectionMatrix).multiply(shCam.matrixWorldInverse); U.uNb.value = r * .0042;
+}
+const SKYF = `vec3 sky(vec3 d){float h=clamp(d.y*.5+.5,0.,1.);vec3 z=${gl3('#1a62c4')},m=${gl3('#4b9ae8')},l=${gl3('#7fc2f7')};
+  vec3 c=mix(l,m,smoothstep(.38,.60,h));return mix(c,z,smoothstep(.55,.95,h));}`;
+const SC = `vec3(${(SUNCOL.r * 1.42).toFixed(4)},${(SUNCOL.g * 1.42).toFixed(4)},${(SUNCOL.b * 1.42).toFixed(4)})`; // sunlight / pi
+
+const VS = o => `${GN}varying vec3 vW,vNw;${o.vp || ''}
+void shape(out vec3 P,out vec3 N){${o.shape || 'P=position;N=normal;'}}
+void main(){vec3 P,N;shape(P,N);vec4 w=modelMatrix*vec4(P,1.);vW=w.xyz;vNw=mat3(modelMatrix)*N;gl_Position=projectionMatrix*viewMatrix*w;}`;
+const FS = o => `${GN}precision highp sampler2DShadow;uniform sampler2DShadow uSh;uniform mat4 uSM;uniform vec3 uCam;uniform float uNb;varying vec3 vW,vNw;
+${SKYF}
+vec3 bump(vec3 N,float h){vec3 a=dFdx(vW),b=dFdy(vW),r=cross(b,N),q=cross(N,a);float d=dot(a,r);return normalize(abs(d)*N-sign(d)*(dFdx(h)*r+dFdy(h)*q));}
+float lit(vec3 n){vec3 c=(uSM*vec4(vW+n*uNb,1.)).xyz;if(abs(c.x-.5)>.497||abs(c.y-.5)>.497)return 1.;float s=0.;
+  for(int i=0;i<9;i++)s+=texture(uSh,vec3(c.xy+(vec2(i%3,i/3)-1.)*${(1.45 / SMAP).toFixed(7)},c.z-.0004));return s/9.;}
+vec3 refl(vec3 d,float r){return mix(mix(${gl3('#e2cfa4')},${gl3('#c9ab78')},smoothstep(0.,-.8,d.y))*.95,sky(d)*1.25,smoothstep(-.03-r*.7,.02+r*.7,d.y));}
+float ggx(float nl,float nv,float nh,float a){float q=a*a,d=nh*nh*(q-1.)+1.,k=a*.5;return q/(3.1416*d*d)*.25/((nl*(1.-k)+k)*(nv*(1.-k)+k));}
+float ab(float r,float nv){vec4 q=r*vec4(-1.,-.0275,-.572,.022)+vec4(1.,.0425,1.04,-.04);float a=min(q.x*q.x,exp2(-9.28*nv))*q.x+q.y;return .04*(-1.04*a+q.z)+1.04*a+q.w;}
+${o.fp || ''}
+void main(){const vec3 SC=${SC};vec3 L=uSunW,V=normalize(uCam-vW),N=normalize(vNw);${o.two ? 'if(!gl_FrontFacing)N=-N;' : ''}
+  float sh=lit(N);vec3 N0=N,col=vec3(.8),wrap=vec3(0.),add=vec3(0.);float rough=.5,ao=1.,coat=0.,cr=.25,occ=1.;
+  {${o.surf || ''}}
+  float nl=dot(N,L),nv=max(dot(N,V),1e-3);vec3 H=normalize(L+V);float nh=sat(dot(N,H)),vh=sat(dot(V,H)),fs=pow(1.-vh,5.),n0=max(nl,0.);
+  vec3 wl=clamp((nl+wrap)/((1.+wrap)*(1.+wrap)),0.,1.)*mix(1.,sh,smoothstep(.02,.42,nl));
+  vec3 am=mix(vec3(.66,.50,.28),mix(vec3(.36,.68,1.10),vec3(.22,.50,1.02),sat(N.y)),.5+.5*N.y);
+  vec3 R=reflect(-V,N);
+  vec3 c=col*(max(wl,vec3(n0*sh))*SC*occ+am*ao)+add;
+  c+=SC*3.1416*n0*sh*ggx(n0,nv,nh,max(rough*rough,.02))*(.04+.96*fs)+refl(R,rough)*ab(rough,nv)*ao;
+  if(coat>0.){vec3 M=normalize(mix(N0,N,.4));float mv=max(dot(M,V),1e-3),ml=max(dot(M,L),0.),fc=(.04+.96*pow(1.-mv,5.))*coat; // varnish: smoother than what it covers
+    c=c*(1.-fc)+refl(reflect(-V,M),cr)*fc*ao+SC*3.1416*ml*sh*ggx(ml,mv,sat(dot(M,H)),max(cr*cr,.002))*(.04+.96*fs)*coat;}
+  gl_FragColor=vec4(c,1.);}`;
+/* mat({u,vp,shape,fp,surf,two}) : shape() writes object-space P,N ; surf edits col,rough,N,ao,wrap,add,coat,cr */
+const mat = o => { const m = new THREE.ShaderMaterial({ uniforms: { ...U, ...(o.u || {}) }, side: o.two || o.both ? THREE.DoubleSide : THREE.FrontSide, vertexShader: VS(o), fragmentShader: FS(o) }); m.userData.o = o; return m; };
+const depthMat = o => new THREE.ShaderMaterial({ uniforms: { ...U, ...(o.u || {}) }, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: 1.6, polygonOffsetUnits: 3, vertexShader: VS(o), fragmentShader: 'void main(){gl_FragColor=vec4(1.);}' });
+/* every shadow caster gets a twin that only the sun's camera sees */
+function put(parent, geo, m, cast = true) {
+  const n = geo.attributes.position.count, want = m.userData.o.attrs; // one vertex layout per program -> one pipeline per program
+  if (want) { for (const k in want) if (!geo.attributes[k]) { const a = new Float32Array(n * want[k].length); for (let i = 0; i < n; i++) a.set(want[k], i * want[k].length); geo.setAttribute(k, new BA(a, want[k].length)); }
+    for (const k in geo.attributes) if (!(k in want)) geo.deleteAttribute(k); }
+  const o = new Mesh(geo, m); o.frustumCulled = false; parent.add(o);
+  if (cast) { const t = new Mesh(geo, m.userData.dm || (m.userData.dm = depthMat(m.userData.o))); t.layers.set(1); t.frustumCulled = false; o.add(t); }
+  return o;
+}
+/* per-vertex tag: x sky occlusion, y bare skin, z local half width */
+const tag = (g, fn) => { const n = g.attributes.position.count, a = new Float32Array(n * 3); for (let i = 0; i < n; i++) a.set(fn(i), i * 3); g.setAttribute('aK', new BA(a, 3)); return g; };
+
+/* ---- signed distance pieces used to sculpt the animals */
+const el = (x, y, z, cx, cy, cz, rx, ry, rz) => {
+  x -= cx; y -= cy; z -= cz;
+  const a = x / rx, b = y / ry, c = z / rz, k0 = Math.sqrt(a * a + b * b + c * c), u = a / rx, v = b / ry, w = c / rz, k1 = Math.sqrt(u * u + v * v + w * w);
+  return k1 < 1e-6 ? -Math.min(rx, ry, rz) : k0 * (k0 - 1) / k1;
+};
+const ball = (x, y, z, cx, cy, cz, r) => Math.sqrt((x - cx) ** 2 + (y - cy) ** 2 + (z - cz) ** 2) - r;
+const cap = (x, y, z, ax, ay, az, bx, by, bz, ra, rb) => {
+  const px = x - ax, py = y - ay, pz = z - az, dx = bx - ax, dy = by - ay, dz = bz - az;
+  const h = clamp((px * dx + py * dy + pz * dz) / (dx * dx + dy * dy + dz * dz));
+  return Math.sqrt((px - dx * h) ** 2 + (py - dy * h) ** 2 + (pz - dz * h) ** 2) - (ra + (rb - ra) * h);
+};
+const su = (a, b, k) => { const h = Math.max(k - Math.abs(a - b), 0) / k; return Math.min(a, b) - h * h * k * .25; };
+const ss = (a, b, k) => -su(-a, b, k);
+
+/* naive surface nets with block skipping, then snapped onto the true surface */
+function sculpt(f, lo, hi, h) {
+  const n = [0, 1, 2].map(i => Math.ceil((hi[i] - lo[i]) / h) + 1), [nx, ny, nz] = n, sx = 1, sy = nx, sz = nx * ny;
+  const D = new Float32Array(nx * ny * nz), id = new Int32Array(nx * ny * nz).fill(-1), B = 6, act = [];
+  const lim = h * B * .87 + h;
+  for (let k = 0; k < nz; k += B) for (let j = 0; j < ny; j += B) for (let i = 0; i < nx; i += B) {
+    const d = f(lo[0] + (i + B / 2) * h, lo[1] + (j + B / 2) * h, lo[2] + (k + B / 2) * h), on = Math.abs(d) < lim * 1.5;
+    if (on) act.push([i, j, k]);
+    for (let c = k; c < Math.min(k + B, nz); c++) for (let b = j; b < Math.min(j + B, ny); b++) for (let a = i, q = i + sy * b + sz * c; a < Math.min(i + B, nx); a++, q++)
+      D[q] = on ? f(lo[0] + a * h, lo[1] + b * h, lo[2] + c * h) : d;
+  }
+  const P = [], E = [[0, 1], [2, 3], [4, 5], [6, 7], [0, 2], [1, 3], [4, 6], [5, 7], [0, 4], [1, 5], [2, 6], [3, 7]], O = [];
+  for (let c = 0; c < 8; c++) O.push((c & 1) * sx + (c >> 1 & 1) * sy + (c >> 2 & 1) * sz);
+  const each = fn => { for (const [i, j, k] of act) for (let c = k; c < Math.min(k + B, nz - 1); c++) for (let b = j; b < Math.min(j + B, ny - 1); b++) for (let a = i; a < Math.min(i + B, nx - 1); a++) fn(a, b, c, a + sy * b + sz * c); };
+  each((a, b, c, q) => {
+    let m = 0; for (let e = 0; e < 8; e++) if (D[q + O[e]] < 0) m |= 1 << e;
+    if (m === 0 || m === 255) return;
+    let X = 0, Y = 0, Z = 0, w = 0;
+    for (const [p, r] of E) {
+      if ((m >> p & 1) === (m >> r & 1)) continue;
+      const dp = D[q + O[p]], dr = D[q + O[r]], t = dp / (dp - dr);
+      X += mix(p & 1, r & 1, t); Y += mix(p >> 1 & 1, r >> 1 & 1, t); Z += mix(p >> 2 & 1, r >> 2 & 1, t); w++;
+    }
+    id[q] = P.length / 3; P.push(lo[0] + (a + X / w) * h, lo[1] + (b + Y / w) * h, lo[2] + (c + Z / w) * h);
+  });
+  const I = [];
+  const quad = (a, b, c, d, fl) => { if (a < 0 || b < 0 || c < 0 || d < 0) return; fl ? I.push(a, b, c, a, c, d) : I.push(a, c, b, a, d, c); };
+  each((a, b, c, q) => {
+    const s = D[q] < 0;
+    if (b && c && (D[q + sx] < 0) !== s) quad(id[q - sy - sz], id[q - sz], id[q], id[q - sy], s);
+    if (a && c && (D[q + sy] < 0) !== s) quad(id[q - sx - sz], id[q - sx], id[q], id[q - sz], s);
+    if (a && b && (D[q + sz] < 0) !== s) quad(id[q - sx - sy], id[q - sy], id[q], id[q - sx], s);
+  });
+  const p = new Float32Array(P), N = new Float32Array(p.length), e = h * .45;
+  for (let i = 0; i < p.length; i += 3) for (let pass = 0; pass < 2; pass++) {
+    const x = p[i], y = p[i + 1], z = p[i + 2];
+    const a = f(x + e, y - e, z - e), b = f(x - e, y - e, z + e), c = f(x - e, y + e, z - e), d = f(x + e, y + e, z + e);
+    let gx = a - b - c + d, gy = -a - b + c + d, gz = -a + b - c + d; const l = Math.hypot(gx, gy, gz) || 1; gx /= l; gy /= l; gz /= l;
+    N[i] = gx; N[i + 1] = gy; N[i + 2] = gz;
+    if (!pass) { const v = clamp((a + b + c + d) * .25, -h, h); p[i] -= gx * v; p[i + 1] -= gy * v; p[i + 2] -= gz * v; }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new BA(p, 3)); g.setAttribute('normal', new BA(N, 3)); g.setIndex(I);
+  return g;
+}
+/* per-vertex sky occlusion from the same distance field */
+function bakeAO(g, f, reach) {
+  const p = g.attributes.position.array, n = g.attributes.normal.array, a = new Float32Array(p.length / 3);
+  for (let i = 0, j = 0; i < p.length; i += 3, j++) {
+    let o = 0, w = 1;
+    for (let k = 1; k <= 4; k++) { const d = reach * k / 4; o += w * Math.max(0, d - f(p[i] + n[i] * d, p[i + 1] + n[i + 1] * d, p[i + 2] + n[i + 2] * d)) / d; w *= .7; }
+    a[j] = clamp(1 - o * .5, .12, 1);
+  }
+  g.setAttribute('aAO', new BA(a, 1));
+}
+/* evenly scattered points on a mesh */
+function scatter(g, count, accept) {
+  const p = g.attributes.position.array, n = g.attributes.normal.array, ix = g.index.array, nt = ix.length / 3, A = new Float32Array(nt + 1);
+  for (let t = 0; t < nt; t++) {
+    const a = ix[t * 3] * 3, b = ix[t * 3 + 1] * 3, c = ix[t * 3 + 2] * 3;
+    const ux = p[b] - p[a], uy = p[b + 1] - p[a + 1], uz = p[b + 2] - p[a + 2], vx = p[c] - p[a], vy = p[c + 1] - p[a + 1], vz = p[c + 2] - p[a + 2];
+    A[t + 1] = A[t] + Math.hypot(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx);
+  }
+  const out = [];
+  for (let tries = 0; out.length < count && tries < count * 8; tries++) {
+    const r = rnd() * A[nt]; let lo = 0, hi = nt; while (hi - lo > 1) { const m = lo + hi >> 1; A[m] <= r ? lo = m : hi = m; }
+    let u = rnd(), v = rnd(); if (u + v > 1) { u = 1 - u; v = 1 - v; }
+    const a = ix[lo * 3] * 3, b = ix[lo * 3 + 1] * 3, c = ix[lo * 3 + 2] * 3, w = 1 - u - v;
+    const P = new V3(p[a] * w + p[b] * u + p[c] * v, p[a + 1] * w + p[b + 1] * u + p[c + 1] * v, p[a + 2] * w + p[b + 2] * u + p[c + 2] * v);
+    const N = new V3(n[a] * w + n[b] * u + n[c] * v, n[a + 1] * w + n[b + 1] * u + n[c + 1] * v, n[a + 2] * w + n[b + 2] * u + n[c + 2] * v).normalize();
+    const q = accept(P, N); if (q) out.push(q);
+  }
+  return out;
+}
+/* grid surface from a function (u,v in 0..1) -> V3 ; normals by differences */
+function sheet(nu, nv, fn, closedV = false) {
+  const p = [], N = [], uv = [], ix = [], e = 1e-3, a = new V3, b = new V3, c = new V3, d = new V3;
+  for (let i = 0; i <= nu; i++) for (let j = 0; j <= nv; j++) {
+    const u = i / nu, v = j / nv, q = fn(u, v, new V3); p.push(q.x, q.y, q.z); uv.push(u, v);
+    const u0 = Math.max(u - e, 0), u1 = Math.min(u + e, 1), v0 = closedV ? v - e : Math.max(v - e, 0), v1 = closedV ? v + e : Math.min(v + e, 1);
+    a.copy(fn(u1, v, a)).sub(fn(u0, v, b)); c.copy(fn(u, v1, c)).sub(fn(u, v0, d)); a.cross(c).normalize(); N.push(a.x, a.y, a.z);
+    if (i < nu && j < nv) { const k = i * (nv + 1) + j; ix.push(k, k + nv + 1, k + 1, k + 1, k + nv + 1, k + nv + 2); }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new BA(new Float32Array(p), 3)); g.setAttribute('normal', new BA(new Float32Array(N), 3)); g.setAttribute('uv', new BA(new Float32Array(uv), 2)); g.setIndex(ix);
+  return g;
+}
+const flip = g => { const i = g.index.array; for (let k = 0; k < i.length; k += 3) { const a = i[k]; i[k] = i[k + 1]; i[k + 1] = a; } return g; };
+/* instanced attribute helper */
+function inst(base, attrs, n) {
+  const g = new THREE.InstancedBufferGeometry(); g.index = base.index; for (const k in base.attributes) g.setAttribute(k, base.attributes[k]);
+  for (const k in attrs) g.setAttribute(k, new THREE.InstancedBufferAttribute(attrs[k][0], attrs[k][1]));
+  g.instanceCount = n; return g;
+}
+/* ------------------------------------------------------------- sky and film */
+const skyMesh = new Mesh(new THREE.PlaneGeometry(2, 2), new THREE.ShaderMaterial({
+  depthTest: false, depthWrite: false, uniforms: { a: { value: 1 } },
+  vertexShader: 'varying vec2 q;void main(){q=position.xy;gl_Position=vec4(position.xy,1.,1.);}',
+  fragmentShader: `varying vec2 q;${SKYF}void main(){vec3 c=sky(normalize(vec3(q.x*.18,.20+q.y*.44,-1.)));
+    float g=length(q-vec2(1.25,1.15));c+=vec3(.9,.85,.7)*exp(-g*2.3)*.42;gl_FragColor=vec4(c*1.02,1.);}`,
+}));
+skyMesh.renderOrder = -10; skyMesh.frustumCulled = false; scene.add(skyMesh);
+
+/* film: HDR target with MSAA -> small bloom chain -> tone curve */
+const HF = { type: THREE.HalfFloatType, colorSpace: THREE.NoColorSpace };
+const rtMain = new THREE.WebGLRenderTarget(4, 4, { ...HF, samples: 4 });
+const rtB = [0, 1, 2, 3].map(() => [new THREE.WebGLRenderTarget(4, 4, { ...HF, depthBuffer: false }), new THREE.WebGLRenderTarget(4, 4, { ...HF, depthBuffer: false })]);
+const fsCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1), fsGeo = new THREE.PlaneGeometry(2, 2), fsScene = new THREE.Scene(), fsMesh = new Mesh(fsGeo); fsMesh.frustumCulled = false; fsScene.add(fsMesh);
+const FV = 'varying vec2 v;void main(){v=uv;gl_Position=vec4(position.xy,0.,1.);}';
+const fsMat = (u, f) => new THREE.ShaderMaterial({ uniforms: u, vertexShader: FV, fragmentShader: 'varying vec2 v;' + f, depthTest: false, depthWrite: false });
+const mDown = fsMat({ t: { value: null }, p: { value: new THREE.Vector2 }, k: { value: 0 } }, `uniform sampler2D t;uniform vec2 p;uniform float k;
+  void main(){vec3 c=(texture2D(t,v+p*vec2(-.5,-.5)).rgb+texture2D(t,v+p*vec2(.5,-.5)).rgb+texture2D(t,v+p*vec2(-.5,.5)).rgb+texture2D(t,v+p*vec2(.5,.5)).rgb)*.25;
+  if(k>0.){c=min(c,vec3(14.));float l=max(c.r,max(c.g,c.b));c*=smoothstep(1.15,2.6,l);}gl_FragColor=vec4(c,1.);}`);
+const mBlur = fsMat({ t: { value: null }, p: { value: new THREE.Vector2 } }, `uniform sampler2D t;uniform vec2 p;
+  void main(){vec3 c=texture2D(t,v).rgb*.227;c+=(texture2D(t,v+p*1.385).rgb+texture2D(t,v-p*1.385).rgb)*.316;c+=(texture2D(t,v+p*3.231).rgb+texture2D(t,v-p*3.231).rgb)*.0703;gl_FragColor=vec4(c,1.);}`);
+const mFilm = fsMat({ t: { value: null }, b0: { value: null }, b1: { value: null }, b2: { value: null }, b3: { value: null }, fl: { value: 0 }, px: { value: new THREE.Vector2 }, asp: { value: 1 } }, `
+  uniform sampler2D t,b0,b1,b2,b3;uniform float fl,asp;uniform vec2 px;
+  vec3 film(vec3 x){ // filmic shoulder that keeps orange orange
+    const mat3 A=mat3(.86,.07,.05, .10,.88,.10, .04,.05,.85), B=mat3(1.187,-.093,-.061, -.131,1.160,-.133, -.048,-.064,1.192);
+    x=A*x;x=(x*(2.51*x+.03))/(x*(2.43*x+.59)+.14);return clamp(B*x,0.,1.);}
+  void main(){vec2 c=v-.5;vec3 h=texture2D(t,v).rgb;
+    vec3 n=(texture2D(t,v+vec2(px.x,0.)).rgb+texture2D(t,v-vec2(px.x,0.)).rgb+texture2D(t,v+vec2(0.,px.y)).rgb+texture2D(t,v-vec2(0.,px.y)).rgb)*.25;
+    h=max(h+clamp(h-n,-.25,.25)*.35,0.);
+    h+=(texture2D(b0,v).rgb*.35+texture2D(b1,v).rgb*.30+texture2D(b2,v).rgb*.22+texture2D(b3,v).rgb*.16)*.55;
+    h*=1.-dot(c,c)*.34; h+=fl;
+    h=film(h*.74); h=pow(h,vec3(1./2.2)); h=mix(h,h*h*(3.-2.*h),.16);
+    gl_FragColor=vec4(h+(fract(sin(dot(gl_FragCoord.xy,vec2(12.9898,78.233)))*43758.5453)-.5)/255.,1.);}`);
+function pass(m, target) { fsMesh.material = m; renderer.setRenderTarget(target); renderer.render(fsScene, fsCam); }
+let RW = 0, RH = 0;
+function resize(scale) {
+  const w = Math.max(2, Math.round(innerWidth * scale)), h = Math.max(2, Math.round(innerHeight * scale));
+  if (w === RW && h === RH) return; RW = w; RH = h;
+  renderer.setPixelRatio(1); renderer.setSize(w, h, false); rtMain.setSize(w, h);
+  let a = w, b = h; for (const r of rtB) { a = Math.max(2, a >> 1); b = Math.max(2, b >> 1); r[0].setSize(a, b); r[1].setSize(a, b); }
+  mFilm.uniforms.px.value.set(1 / w, 1 / h); mFilm.uniforms.asp.value = w / h;
+}
+function draw() {
+  renderer.info.reset(); U.uCam.value.copy(cam.position);
+  renderer.setRenderTarget(shRT); renderer.render(scene, shCam);
+  renderer.setRenderTarget(rtMain); renderer.render(scene, cam);
+  let src = rtMain;
+  rtB.forEach((r, i) => {
+    mDown.uniforms.t.value = src.texture; mDown.uniforms.p.value.set(1 / src.width, 1 / src.height); mDown.uniforms.k.value = i ? 0 : 1; pass(mDown, r[0]);
+    mBlur.uniforms.t.value = r[0].texture; mBlur.uniforms.p.value.set(1 / r[0].width, 0); pass(mBlur, r[1]);
+    mBlur.uniforms.t.value = r[1].texture; mBlur.uniforms.p.value.set(0, 1 / r[0].height); pass(mBlur, r[0]);
+    src = r[0];
+  });
+  const u = mFilm.uniforms; u.t.value = rtMain.texture; rtB.forEach((r, i) => u['b' + i].value = r[0].texture); pass(mFilm, null);
+}
+
+/* ------------------------------------------------------------------ pelican
+   head space: +z runs down the beak, +y crown, +x his left.  Skull radius is about 1. */
+const spl = keys => s => { // smooth curve through (s,value) keys
+  const n = keys.length; let i = 0; while (i < n - 2 && s > keys[i + 1][0]) i++;
+  const [x0, y0] = keys[i], [x1, y1] = keys[i + 1], h = x1 - x0, t = clamp((s - x0) / h);
+  const m = j => j <= 0 ? (keys[1][1] - keys[0][1]) / (keys[1][0] - keys[0][0]) : j >= n - 1 ? (keys[n - 1][1] - keys[n - 2][1]) / (keys[n - 1][0] - keys[n - 2][0]) : (keys[j + 1][1] - keys[j - 1][1]) / (keys[j + 1][0] - keys[j - 1][0]);
+  const t2 = t * t, t3 = t2 * t;
+  return (2 * t3 - 3 * t2 + 1) * y0 + (t3 - 2 * t2 + t) * h * m(i) + (3 * t2 - 2 * t3) * y1 + (t3 - t2) * h * m(i + 1);
+};
+const BL = 4.35, BZ = .62, HINGE = new V3(0, -.24, .40);
+const beakW = spl([[0, .60], [.10, .52], [.25, .43], [.5, .355], [.72, .37], [.86, .40], [.94, .335], [1, .12]]);
+const beakH = spl([[0, .56], [.10, .43], [.25, .30], [.5, .205], [.75, .165], [.9, .14], [1, .06]]);
+const beakTop = (k, h) => k >= 1 ? 0 : h * (.62 * (1 - k ** 2.4) + .38 * Math.exp(-((k / .30) ** 2)) * (1 - k ** 4));
+const beakY = s => -.09 - .07 * s - .10 * s ** 5;
+const tipW = (s, a = .035, b = .02) => Math.sqrt(clamp((1 - s) / a + b));
+
+const pel = new Group(), head = new Group(), upper = new Group();
+scene.add(pel); pel.add(head); head.add(upper);
+const _a = new V3, _b = new V3, _c = new V3, _d = new V3, _q = new Quat;
+const V4 = THREE.Vector4;
+const PU = { // uniforms shared by everything that hangs on the head
+  uLagW: { value: new V3 }, uLagP: { value: new V3 }, uWind: { value: .6 }, uFluff: { value: 0 },
+  uRim: { value: Array.from({ length: 17 }, () => new V3) }, uC: { value: new V3(0, -1.6, 2.3) }, uR: { value: new V3(1.1, 1.1, 1.4) }, uF: { value: new THREE.Matrix3 },
+  uKd: { value: [new V4, new V4] }, uKr: { value: new THREE.Vector2 }, uKp: { value: new V3 },
+  uIc: { value: [new V3, new V3] }, uIa: { value: [new V3(0, 0, 1), new V3(0, 0, 1)] }, uIu: { value: [new V3(0, 1, 0), new V3(0, 1, 0)] }, uIp: { value: [new THREE.Vector2(0, .3), new THREE.Vector2(0, .5)] },
+  uIn: { value: Array.from({ length: 8 }, () => new V4) }, uSunH: { value: new V3 }, uEyeH: { value: new V3 }, uThin: { value: 0 }, uFlap: { value: 0 }, uLump: { value: .1 },
+};
+
+/* ---- skull */
+const EYE = new V3(.565, .27, .575), EAX = new V3(.72, .13, .68).normalize(), ER = .275;
+function headF(x, y, z) {
+  const ax = Math.abs(x);
+  let d = el(x, y, z, 0, .16, -.10, .80, .84, 1.05);
+  d = su(d, el(x, y, z, 0, -.28, .12, .67, .60, .88), .35);
+  d = su(d, el(x, y, z, 0, .00, .80, .585, .50, .46), .22);
+  d = su(d, cap(x, y, z, 0, -.05, -.45, 0, -1.1, -1.15, .76, .74), .4);
+  d = su(d, el(ax, y, z, .34, .74, .56, .22, .12, .24), .2);
+  d = ss(d, ball(ax, y, z, EYE.x + .10, EYE.y + .01, EYE.z + .095, .28), .10);
+  const qx = ax - EYE.x, qy = y - EYE.y, qz = z - EYE.z, a = qx * EAX.x + qy * EAX.y + qz * EAX.z, r = Math.sqrt(Math.max(qx * qx + qy * qy + qz * qz - a * a, 0));
+  return su(d, Math.hypot(r - .290, a - .070) - .044, .075);
+}
+const skinAt = (x, y, z) => { // bare orange skin round the eye, running into the beak
+  const ax = Math.abs(x), qx = ax - EYE.x, qy = y - EYE.y, qz = z - EYE.z, a = qx * EAX.x + qy * EAX.y + qz * EAX.z;
+  if (a < -.25 && z < .5) return 0;
+  const vx = qx - a * EAX.x, vy = qy - a * EAX.y, vz = qz - a * EAX.z, r = Math.max(Math.hypot(vx, vy, vz), 1e-4);
+  const i1 = Math.max(0, ((-vx * .69 + vz * .72) * .50 + vy * .87) / r), o1 = Math.max(0, ((vx * .69 - vz * .72) * .75 + vy * .66) / r);
+  const m = 1 - sst(0, .08, r - .385 - .15 * i1 * i1 + .035 * o1 * o1);
+  return Math.max(m, (1 - sst(.36, .50, Math.hypot(z - .95, (y + .10) * 1.1))) * sst(.30, .42, ax));
+};
+const headG = sculpt(headF, [-1.15, -2.1, -2.2], [1.15, 1.25, 1.45], .05);
+bakeAO(headG, headF, .35);
+{ const p = headG.attributes.position.array, o = headG.attributes.aAO.array; tag(headG, i => [o[i], skinAt(p[i * 3], p[i * 3 + 1], p[i * 3 + 2]), 1]); headG.deleteAttribute('aAO'); }
+const WHITE = gl3('#f5f1e9');
+/* one program for everything smooth on the bird: 0 white skin, 1 beak horn, 2 eyelid, 3 the pig's tail, 4 eyeball */
+const skinO = {
+  two: 1, attrs: { position: [0, 0, 0], normal: [0, 0, 1], uv: [0, 0], aK: [1, 0, 1] }, vp: 'attribute vec3 aK;varying vec3 vO,vK;varying vec2 vQ;uniform float uM;',
+  shape: 'P=position;N=normal;vO=position;vQ=uv;vK=aK;if(uM>3.5){vO=normalize(position);P=position*(1.+.055*smoothstep(.72,1.,vO.z));}',
+  fp: 'varying vec3 vO,vK;varying vec2 vQ;uniform float uM,uTl;uniform vec3 uC1,uC2,uC3;uniform vec4 uPu;',
+  surf: `float h=0.;
+  if(uM<.5){float sk=smoothstep(.35,.65,vK.y+(fbm(vO*9.)-.5)*.35);vec3 so=mix(${gl3('#f58a1f')},${gl3('#ffb347')},fbm(vO*5.));so=mix(so,${gl3('#e2574a')},smoothstep(.5,.75,fbm(vO*3.+4.))*.45);
+    col=mix(${WHITE}*.86,so*.95,sk)*mix(.55,1.,vK.x);rough=mix(.85,.46,sk);ao=mix(.5,1.,vK.x);wrap=mix(vec3(.18),vec3(.40,.16,.06),sk);h=sk*.014*(fbm(vO*30.)*.7+abs(n1(vO*vec3(22.,60.,22.))-.5)*.8);}
+  else if(uM<1.5){float gr=fbm(vec3(vO.x*13.,vO.y*13.,vO.z*1.3)),gf=n1(vec3(vO.x*60.,vO.y*60.,vO.z*3.)),s=vQ.x,e=abs(vO.x)/max(vK.z,.02);
+    vec3 c=mix(${gl3('#f07a16')},${gl3('#fb9a2a')},gr);c=mix(c,${gl3('#ffb743')},(1.-smoothstep(.0,.62,e))*.65*(1.-s*.5));c=mix(c,${gl3('#ee5d2b')},smoothstep(.62,1.,e)*.7);
+    c=mix(c,${gl3('#f7c25a')},smoothstep(.16,.0,s)*.65);c=mix(c,${gl3('#e2432a')},smoothstep(.90,.97,s)*.8);c*=.80+.30*n1(vO*2.6+3.)+.10*gf;
+    c=mix(c,${gl3('#7a3b1c')},smoothstep(.72,.80,fbm(vO*vec3(9.,9.,3.)+11.))*.30);float pl=(1.-uPu.x)*smoothstep(.25,.33,vQ.y)*smoothstep(.75,.67,vQ.y);c=mix(c,mix(${gl3('#e58466')},${gl3('#f2a585')},.5+.5*sin(vO.z*15.+abs(vO.x)*8.))*mix(.8,1.,smoothstep(.0,.10,abs(vO.x))),pl);
+    col=mix(c,mix(${gl3('#e2541d')},${gl3('#f7902c')},gr),uPu.x);rough=.34+.24*gr;coat=.5;cr=.26;wrap=vec3(.22,.09,.03);float fw=length(fwidth(vO.xy));h=.012*n1(vec3(vO.x*13.,vO.y*13.,vO.z*1.3))*smoothstep(.05,.015,fw)+.010*n1(vO*vec3(32.,32.,2.5))*smoothstep(.022,.007,fw)+pl*.005*sin(vO.z*15.+abs(vO.x)*8.);}
+  else if(uM<2.5){col=mix(uC1,uC2,fbm(vO*14.))*mix(.62,1.,smoothstep(.0,.05,abs(vO.y)));rough=.42;coat=.15;wrap=vec3(.35,.14,.06);h=(sin(vO.y*70.+3.*n1(vO*9.))*.35+fbm(vO*30.))*.018;}
+  else if(uM<3.5){float l=vQ.x*uTl;vec3 c=mix(${gl3('#f0958a')},${gl3('#fbc3b4')},n1(vec3(l*7.,vQ.y*3.,1.)));c=mix(c,${gl3('#e2706a')},.35*smoothstep(.5,.0,vQ.x));col=c*(.9+.1*sin(l*46.));rough=.4;coat=.4;cr=.22;wrap=vec3(.40,.16,.08);
+    h=sin(l*46.+n1(vec3(vQ.x*30.,vQ.y*4.,2.))*2.)*.010+n1(vec3(vQ.x*90.,vQ.y*9.,1.))*.005;}
+  else{float an=acos(clamp(vO.z,-1.,1.)),fi=atan(vO.y,vO.x);vec2 r=vec2(cos(fi),sin(fi));float fb=n1(vec3(r*7.,an*3.))*.6+n1(vec3(r*19.,an*5.))*.4;
+    vec3 c=mix(uC1,uC2,fb)*mix(.62,1.,smoothstep(uPu.x,uPu.x+.22,an));c=mix(c,mix(${gl3('#fbf1e6')},uC3,smoothstep(1.05,1.5,an)),smoothstep(uPu.y,uPu.y+.05,an));c*=1.-uPu.z*exp(-pow((an-uPu.y-.01)/uPu.w,2.));
+    col=mix(c,vec3(.004),smoothstep(uPu.x+.022,uPu.x-.012,an));rough=.35;coat=1.;cr=.07;wrap=vec3(.15);float up=smoothstep(.75,-.1,vO.y);occ=mix(.55,1.,up);ao=mix(.45,1.,up);}
+  N=bump(N,h);`,
+};
+const TL = { value: 1 };
+const skinM = (k, c1 = 0, c2 = 0, c3 = 0, pu = [0, 0, 0, 0]) => mat({ ...skinO, u: { uM: { value: k }, uTl: TL, uC1: { value: new Color(c1) }, uC2: { value: new Color(c2) }, uC3: { value: new Color(c3) }, uPu: { value: new V4(...pu) } } });
+const whiteM = skinM(0);
+put(head, headG, whiteM);
+
+/* ---- plumage: thousands of small curved blades combed along the body; the neck's follow a live curve */
+const blade = (() => {
+  const p = [], ix = [], rows = 4; for (let i = 0; i <= rows; i++) for (const x of [-1, 0, 1]) p.push(x, i / rows, 0);
+  for (let i = 0; i < rows; i++) for (let j = 0; j < 2; j++) { const k = i * 3 + j; ix.push(k, k + 1, k + 3, k + 1, k + 4, k + 3); }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new BA(new Float32Array(p), 3)); g.setIndex(ix); return g;
+})();
+const NK = Array.from({ length: 4 }, () => new V3);
+const plumeO = {
+  both: 1, vp: `attribute vec3 aP,aN,aD;attribute vec4 aS;uniform vec3 uLagW,uLagP,uN[4];uniform float uWind,uFluff,uNk,uLg;varying vec3 vF;varying float vSd;
+    float nR(float t){return mix(.72,.86,t)+.66*smoothstep(.55,1.05,t);}vec3 nP(float t){float s=1.-t;return uN[0]*s*s*s+uN[1]*3.*s*s*t+uN[2]*3.*s*t*t+uN[3]*t*t*t;}`,
+  shape: `float u=position.y,v=position.x,L=aS.x*(1.+uFluff*.25);vec3 p=aP,n=aN,d=aD;
+    if(uNk>.5){float t=aP.x;vec3 c=nP(t),e=nP(t+.04)-c,X,Y;d=normalize(e);X=normalize(vec3(1.,0.,0.)-d*d.x);Y=cross(d,X);vec3 m=X*cos(aP.y)+Y*sin(aP.y);p=c+m*nR(t);d=normalize(e+m*(nR(t+.04)-nR(t)));n=normalize(m-d*dot(m,d));}
+    vec3 t=normalize(d+n*uFluff*.55),b=normalize(cross(n,t));float w=aS.y*sqrt(max(1.-u*u*u*u,0.))*mix(.42,1.,smoothstep(0.,.45,u));
+    P=p+t*(u*L)+n*(aS.z*L*u*(1.75-u)+.004-v*v*w*.45)+b*(v*w);
+    float g=sin(uT*5.0265+aS.w*40.+p.y*2.)+.6*sin(uT*8.3776+aS.w*90.);P+=(b*g*.05+n*g*.025)*uWind*u*u*L;
+    P+=(cross(uLagW,P)+uLagP)*(u*u*min(L*L*2.6,.9)*uLg);
+    N=normalize(n+t*(aS.z*(u*1.2-.35))+b*v*.42);vF=vec3(v,u,L);vSd=aS.w;`,
+  fp: 'varying vec3 vF;varying float vSd;uniform vec3 uTint;',
+  surf: `float bar=.5+.5*sin((vF.y*vF.z*34.+abs(vF.x)*2.4)*3.);col=uTint*mix(.70,1.,smoothstep(-.05,.5,vF.y))*(.93+.09*fract(vSd*7.31))*(1.-.05*bar)*(1.-.04*smoothstep(.10,.0,abs(vF.x)));
+    rough=.8;ao=mix(.62,1.,smoothstep(0.,.6,vF.y));wrap=vec3(.26,.24,.22);`,
+};
+const plumeM = (nk, lg, tint) => mat({ ...plumeO, u: { uLagW: PU.uLagW, uLagP: PU.uLagP, uWind: PU.uWind, uFluff: PU.uFluff, uN: { value: NK }, uNk: { value: nk }, uLg: { value: lg }, uTint: { value: new Color(tint) } } });
+function packed(list) {
+  const n = list.length, a = { aP: [new Float32Array(n * 3), 3], aN: [new Float32Array(n * 3), 3], aD: [new Float32Array(n * 3), 3], aS: [new Float32Array(n * 4), 4] };
+  list.forEach((q, i) => { q.p.toArray(a.aP[0], i * 3); q.n.toArray(a.aN[0], i * 3); q.d.toArray(a.aD[0], i * 3); a.aS[0].set([q.l, q.w, q.f, q.r ?? rnd()], i * 4); });
+  return a;
+}
+const plumes = (parent, list, m, cast = false) => put(parent, inst(blade, packed(list), list.length), m, cast);
+const tang = (d, n) => d.addScaledVector(n, -d.dot(n)).normalize();
+{
+  const list = scatter(headG, 15000, (p, n) => {
+    if (p.y < -1.35 || skinAt(p.x, p.y, p.z) > .42 + rr(-.12, .12)) return null;
+    const bs = (p.z - .28) / 4.69; if (p.z > .60 && p.y < beakY(bs) + beakTop(Math.abs(p.x) / beakW(bs), beakH(bs)) - .05) return null;
+    const back = sst(.95, -.8, p.z), d = tang(new V3(rr(-.16, .16), -.30 - .5 * sst(.3, -.6, p.y) + rr(-.12, .12), -1), n);
+    return { p, n, d, l: mix(.10, .32, back) * rr(.7, 1.3), w: mix(.013, .034, back) * rr(.8, 1.25), f: rr(.02, .12) };
+  });
+  for (let i = 0; i < 560; i++) { // loose crest on the back of the crown
+    const a = rr(-1, 1), b = .28 + .72 * rnd() ** .8, p = new V3(a * .50, .16 + .84 * Math.cos(b * 1.35) * Math.sqrt(1 - a * a * .3), -.16 - 1.03 * Math.sin(b * 1.35) * .98);
+    const n = new V3(p.x / .64, (p.y - .16) / .7, (p.z + .1) / 1.1).normalize();
+    list.push({ p: p.addScaledVector(n, -.03), n, d: new V3(a * .9 + rr(-.35, .35), .62 - b * 1.0 + rr(-.35, .35), -1).normalize(), l: rr(.28, .74) * mix(.75, 1, b), w: rr(.006, .014), f: rr(-.30, .40) });
+  }
+  plumes(head, list, plumeM(0, 1, '#f5f1e9'));
+}
+
+/* ---- beak */
+const horn = hs => skinM(1, 0, 0, 0, [hs, 0, 0, 0]);
+const hornJ = horn(1);
+{
+  const g = sheet(90, 48, (s, v, o) => { // loft: v runs once round the section
+    const a = (.25 - v) * 6.28318, w = beakW(s) * tipW(s), h = beakH(s) * tipW(s, .05, .05), c = Math.cos(a), n = Math.sin(a);
+    const x = w * Math.sign(c) * Math.abs(c) ** .82, k = Math.abs(x) / Math.max(w, 1e-3);
+    return o.set(x, beakY(s) + (n > 0 ? beakTop(k, h) : -.035 * (1 - k ** 4) + .02 * n), BZ - .34 + (BL + .34) * s);
+  }, true);
+  tag(g, i => [1, 0, beakW(g.attributes.uv.array[i * 2])]);
+  put(upper, g, horn(0));
+  const nail = sculpt((x, y, z) => su(cap(x * .8, y, z, 0, .055, -.46, 0, .0, -.06, .03, .082), cap(x * .9, y, z, 0, .0, -.06, 0, -.17, -.02, .082, .028), .05), [-.25, -.35, -.6], [.25, .2, .2], .026);
+  nail.setAttribute('uv', new BA(new Float32Array(nail.attributes.position.count * 2).fill(.5), 2)); tag(nail, () => [1, 0, 1]);
+  const nm = put(upper, nail, hornJ); nm.position.set(0, beakY(1) + .035, BZ + BL + .03);
+}
+/* lower jaw: two springy bones that bow apart when the beak gapes */
+const JW = 8, JS = 64, jawG = tag(sheet(JS, JW, (s, v, o) => o.set(s, v, 0)), () => [1, 0, 1]);
+put(head, jawG, hornJ);
+function rimAt(s, gape, bow, o) { // his left jaw bone in head space
+  o.set(Math.max(beakW(s) * tipW(s) - .005, .03) * sst(1, .965, s), beakY(s) - .085, BZ - .30 + (BL + .30) * s - .03);
+  o.x += bow * Math.max(0, Math.sin(Math.min(s * 1.06 + .02, 1) * 3.1416)) ** .75; o.z -= bow * .35 * s * s;
+  const c = Math.cos(gape), n = Math.sin(gape), y = o.y - HINGE.y, z = o.z - HINGE.z;
+  o.y = HINGE.y + y * c - z * n; o.z = HINGE.z + y * n + z * c; return o;
+}
+function poseJaw(gape, bow) {
+  for (let i = 0; i < 17; i++) rimAt(i / 16, gape, bow, PU.uRim.value[i]);
+  const p = jawG.attributes.position.array, N = jawG.attributes.normal.array;
+  for (let i = 0; i <= JS; i++) {
+    const f = i / JS * 2 - 1, s = 1 - Math.abs(f) ** 1.15; rimAt(s, gape, bow, _a); _a.x *= f < 0 ? -1 : 1; if (Math.abs(f) < .02) _a.x = 0;
+    const f2 = Math.min(f + .01, 1), s2 = 1 - Math.abs(f2) ** 1.15; rimAt(s2, gape, bow, _b); _b.x *= f2 < 0 ? -1 : 1; _b.sub(_a).normalize(); if (f > .985) _b.set(-.1, 0, -1);
+    _c.set(0, 1, 0).addScaledVector(_b, -_b.y).normalize(); _d.crossVectors(_b, _c);
+    const ra = .058 + .03 * Math.abs(f), rb = .082 + .05 * Math.abs(f);
+    for (let j = 0; j <= JW; j++) {
+      const a = j / JW * 6.28318, k = (i * (JW + 1) + j) * 3, c = Math.cos(a), n = Math.sin(a);
+      p[k] = _a.x + _d.x * c * ra + _c.x * n * rb; p[k + 1] = _a.y + _d.y * c * ra + _c.y * n * rb; p[k + 2] = _a.z + _d.z * c * ra + _c.z * n * rb;
+      N[k] = _d.x * c + _c.x * n; N[k + 1] = _d.y * c + _c.y * n; N[k + 2] = _d.z * c + _c.z * n;
+    }
+  }
+  jawG.attributes.position.needsUpdate = jawG.attributes.normal.needsUpdate = true;
+}
+
+/* ---- pouch: a membrane pinned to the jaw bones, inflated, pressed from inside by a hoof (0) or a snout (1) */
+const PRESS = `uniform vec3 uIc[2],uIa[2],uIu[2];uniform vec2 uIp[2];
+vec3 toP(vec3 P,int i){vec3 a=uIa[i],r=cross(uIu[i],a),d=P-uIc[i];return vec3(dot(d,r)/uIp[i].y,dot(d,uIu[i])/uIp[i].y,dot(d,a));}
+vec2 hoofH(vec2 q){q.y-=.05;float t=.80-.26*smoothstep(-.6,1.,q.y);vec2 a=vec2(abs(q.x)-.45,q.y);float e=length(a/vec2(.43*t/.8,.88))-1.;
+  return vec2(1.-.10*dot(a,a)-.34*exp(-pow(q.x/.13,2.))*smoothstep(.9,.1,abs(q.y+.1))*step(e,1.5),e<0.?1.:exp(-e*1.9));}
+vec2 snoutH(vec2 q){float e=length(q/vec2(1.,.80))-1.;vec2 n=mat2(.96,.28,-.28,.96)*vec2(abs(q.x)-.37,q.y-.02);float no=length(n/vec2(.185,.27));
+  return vec2(1.+.10*exp(-pow((e+.10)/.11,2.))-.75*exp(-no*no*no*1.3)*step(e,.2),e<0.?1.:exp(-e*1.35));}
+vec2 press(vec3 P,int i){vec3 q=toP(P,i);vec2 h=i==0?hoofH(q.xy):snoutH(q.xy);float m=h.y*smoothstep(-1.3,-.35,q.z);float f=smoothstep(0.,.32,uIp[i].x);return vec2(max(uIp[i].x*h.x-q.z,0.)*m*f,m*f*min(uIp[i].x*2.,1.));}
+`;
+const pouchO = {
+  two: 1, u: PU,
+  vp: `uniform vec3 uRim[17],uC,uR,uKp;uniform mat3 uF;uniform vec4 uKd[2];uniform vec2 uKr;uniform float uFlap,uLump;varying vec3 vD,vPre,vL;varying vec2 vQ;varying float vP;
+${PRESS}
+vec3 rimP(float s){float x=clamp(s,0.,1.)*16.,i=min(floor(x),15.),f=x-i;int k=int(i);vec3 a=uRim[max(k-1,0)],b=uRim[k],c=uRim[k+1],d=uRim[min(k+2,16)];
+  return .5*((2.*b)+(c-a)*f+(2.*a-5.*b+4.*c-d)*f*f+(3.*b-a-3.*c+d)*f*f*f);}
+vec3 dirOf(vec2 q){float p=q.x*1.5708,t=q.y*2.66;return vec3(sin(t)*cos(p),-cos(t)*cos(p),sin(p));}
+vec3 skin(vec2 q){vec3 d=dirOf(q);
+  float g=1.+uLump*(sin(d.x*2.6+uKp.x)*sin(d.y*2.2+1.+uKp.y)+.7*sin(d.z*3.7+uKp.z)*sin(d.x*3.1+2.));
+  vec2 k=vec2(dot(d,uKd[0].xyz),dot(d,uKd[1].xyz));g+=uKd[0].w*exp((k.x-1.)*1.3)*cos((1.-k.x)*4.-uKr.x)+uKd[1].w*exp((k.y-1.)*1.3)*cos((1.-k.y)*4.-uKr.y);
+  g+=uFlap*.30*sin(q.x*9.+uT*61.)*sin(q.y*7.-uT*47.);
+  vec3 b=uC+uF*(d*uR*g),r=rimP(smoothstep(-1.02,.92,q.x));r.x*=q.y<0.?-1.:1.;return mix(b,r,smoothstep(.50,1.,abs(q.y)));}
+`,
+  shape: `vec2 q=position.xy;vec3 a=skin(q);float e=.006;vec2 s=vec2(q.x>.97?-1.:1.,q.y>.97?-1.:1.);vec3 da=(skin(q+vec2(e*s.x,0.))-a)*s.x,db=(skin(q+vec2(0.,e*s.y))-a)*s.y;
+    N=normalize(cross(db,da)+vec3(0.,0.,1e-7));vec2 h0=press(a,0),h1=press(a,1);P=a+uIa[0]*h0.x+uIa[1]*h1.x;vPre=a;vD=dirOf(q);vQ=q;vP=max(h0.y,h1.y);vL=P;`,
+  fp: `varying vec3 vD,vPre,vL;varying vec2 vQ;varying float vP;uniform vec4 uIn[8];uniform vec3 uSunH,uEyeH;uniform float uThin;${PRESS}
+float vein(vec3 p,float w){return smoothstep(w,w*.12,abs(n1(p)-.5));}
+float veins(vec3 p){vec4 q=n4(p*1.05);p+=(q.xyz-.5)*1.1;float w=.012+.050*q.w;return max(max(vein(p*1.15+3.,w),.62*vein(p*2.6+11.,w*.9)),.40*vein(p*5.3+5.,w)*smoothstep(.35,.6,q.y));}
+/* how much of what is in the bag lies between p and the light arriving along d */
+float inside(vec3 p,vec3 d){float o=1.;for(int i=0;i<8;i++){vec3 c=uIn[i].xyz-p;float r=uIn[i].w;o*=r>0.?smoothstep(r*.55,r*1.22,length(c-d*max(dot(c,d),0.))):1.;}return 1.-o;}`,
+  surf: `vec3 rs=vD*vec3(1.7,1.9,2.2);float ve=veins(rs),mo=fbm(rs*1.5+2.),rk=smoothstep(.52,.98,abs(vQ.y)),pk=smoothstep(.45,1.,vP),gz=1.-abs(dot(N,V));
+    float oc=inside(vL,uSunH),ov=inside(vL,-uEyeH)*float(gl_FrontFacing);
+    vec3 c=mix(${gl3('#ee7f1c')},${gl3('#ffab3a')},smoothstep(.25,.7,mo));c=mix(c,${gl3('#ffbb58')},uThin*.22);c=mix(c,${gl3('#e65a22')},rk*.55);
+    c=mix(c,${gl3('#d9480f')},gz*gz*(.35+.45*uThin));c=mix(c,${gl3('#b5321a')},ve*(.36+.30*uThin));c=mix(c,${gl3('#ffb08a')},pk*.55);
+    c=mix(c,c*vec3(.62,.33,.26),ov*(.20+.62*uThin)*(1.-pk*.6));if(!gl_FrontFacing)c=mix(c,${gl3('#c2402f')},.65);
+    col=c*(.92+.16*n1(rs*7.));rough=mix(.42,.30,max(uThin,pk));coat=.4;cr=.28;wrap=vec3(.38,.15,.05);
+    N=bump(N,press(vPre,0).x+press(vPre,1).x);
+    float fo=(n1(vec3(vQ.x*26.,vQ.y*2.6,1.))+.5*n1(vec3(vQ.x*60.,vQ.y*5.,3.)))*(1.-.8*uThin)*(.10+.9*rk)*smoothstep(.022,.006,fwidth(vQ.x))*smoothstep(1.,.90,abs(vQ.x));
+    N=bump(N,fo*.035+fbm(rs*8.)*.020*(1.-.45*uThin)+ve*.008+n1(rs*30.)*.0035);
+    float bk=clamp(.62-dot(N,L)*.62,0.,1.);vec3 T=mix(vec3(.95,.205,.022),vec3(1.,.31,.055),uThin)*mix(1.,.5,ve);
+    add=T*SC*(bk*(.60+.12*uThin)*(1.-.86*oc)+.09)*mix(1.,.45,rk)*mix(1.,.72,pk)*(1.-ov*.75*uThin);occ=1.-.30*oc*uThin;ao=mix(1.,.55,rk);`,
+};
+const pouch = put(head, flip(new THREE.PlaneGeometry(2, 2, 180, 200)), mat(pouchO));
+
+/* ---- eyes */
+function eyeSet(parent, C, AX, r, i1, i2, rim, pu, la, lb) {
+  const eM = skinM(4, i1, i2, rim, pu), lM = skinM(2, la, lb);
+  const bg = new THREE.SphereGeometry(r, 40, 30), lg = new THREE.SphereGeometry(r * 1.075, 36, 14, 0, 6.28318, 0, 1.45);
+  const set = [1, -1].map(sd => {
+    const g = new Group(); g.position.set(C.x * sd, C.y, C.z); g.quaternion.setFromUnitVectors(new V3(0, 0, 1), new V3(AX.x * sd, AX.y, AX.z)); parent.add(g);
+    return { g, sd, eb: put(g, bg, eM, false), up: put(g, lg, lM), lo: put(g, lg, lM) };
+  });
+  set.pupil = v => { eM.uniforms.uPu.value.x = v; }; return set;
+}
+const eyes = eyeSet(head, EYE, EAX, ER, '#fff3cf', '#e9d28f', '#e7a24a', [.30, .90, .93, .055], '#f39231', '#ffbb5c');
+/* dir: where to look, in the parent's space; lid: 0 shut .. 1 calm .. 1.6 startled */
+function poseEye(e, dir, lid, big = 1, tilt = 0, m = .80) {
+  _q.copy(e.g.quaternion).invert(); _a.copy(dir).applyQuaternion(_q).normalize();
+  const l = Math.hypot(_a.x, _a.y); if (_a.z < Math.cos(m) || l > Math.sin(m)) { const k = Math.sin(m) / Math.max(l, 1e-4); _a.set(_a.x * k, _a.y * k, Math.cos(m)); }
+  e.eb.quaternion.setFromUnitVectors(_b.set(0, 0, 1), _a); e.eb.scale.setScalar(big);
+  e.up.scale.setScalar(big); e.lo.scale.setScalar(big);
+  e.up.rotation.set(mix(1.05, -.62, clamp(lid / 1.6)), 0, -tilt * e.sd, 'ZXY'); e.lo.rotation.set(Math.PI + mix(-.10, .52, clamp(lid / 1.4)), 0, -tilt * .5 * e.sd, 'ZXY');
+}
+
+/* ---- neck */
+const nkP = (t, o) => { const s = 1 - t; return o.set(0, 0, 0).addScaledVector(NK[0], s * s * s).addScaledVector(NK[1], 3 * s * s * t).addScaledVector(NK[2], 3 * s * t * t).addScaledVector(NK[3], t * t * t); };
+const nkR = t => mix(.72, .86, t) + .66 * sst(.55, 1.05, t);
+const NU = 18, NV = 24, neckG = tag(flip(sheet(NU, NV, (u, v, o) => o.set(u, v, 0))), () => [.9, 0, 1]);
+put(pel, neckG, whiteM);
+function poseNeck() {
+  const p = neckG.attributes.position.array, n = neckG.attributes.normal.array;
+  for (let i = 0; i <= NU; i++) {
+    const t = i / NU, r = nkR(t); nkP(t, _a); nkP(t + .02, _b).sub(nkP(t - .02, _c)).normalize(); _c.set(1, 0, 0).addScaledVector(_b, -_b.x).normalize(); _d.crossVectors(_b, _c);
+    for (let j = 0; j <= NV; j++) { const a = j / NV * 6.28318, c = Math.cos(a), s = Math.sin(a), k = (i * (NV + 1) + j) * 3; for (let m = 0; m < 3; m++) { const w = _c.getComponent(m) * c + _d.getComponent(m) * s; n[k + m] = w; p[k + m] = _a.getComponent(m) + w * r; } }
+  }
+  neckG.attributes.position.needsUpdate = neckG.attributes.normal.needsUpdate = true;
+}
+plumes(pel, Array.from({ length: 3600 }, () => { const t = rnd() ** .8; return { p: new V3(t, rnd() * 6.28318, 0), n: new V3, d: new V3, l: mix(.30, .62, t) * rr(.8, 1.2), w: mix(.050, .115, t) * rr(.8, 1.2), f: rr(.05, .15) }; }), plumeM(1, 0, '#f5f1e9'));
+
+/* ---- torso */
+const torso = new Group(); pel.add(torso);
+{
+  const f = (x, y, z) => su(su(el(x, y, z, 0, 0, 0, 2.05, 2.35, 2.7), el(x, y, z, 0, 1.0, .7, 1.45, 1.6, 1.7), .8), el(Math.abs(x), y, z, 1.35, .75, -.3, .8, 1.3, 1.5), .5);
+  const g = tag(sculpt(f, [-2.6, -2.8, -3.2], [2.6, 3.0, 3.0], .16), () => [.9, 0, 1]);
+  put(torso, g, whiteM);
+  plumes(torso, scatter(g, 3000, (p, n) => ({ p, n, d: tang(new V3(rr(-.12, .12), -1, -.35 + rr(-.1, .1)), n), l: rr(.55, .85), w: rr(.10, .16), f: rr(.05, .13) })), plumeM(0, 0, '#f3efe6'));
+}
+
+/* ---- wings: long quills on a three-joint arm, black at the tips as white pelicans have */
+const WG = { b: [], w: [] };
+for (const s of [1, -1]) {
+  for (let i = 0; i < 11; i++) WG.b.push({ s, k: 2 + i / 10, l: mix(1.9, 2.5, Math.sin(i / 10 * 2.4)), w: .17, fan: i / 10, up: 0 });
+  for (let i = 0; i < 15; i++) WG.w.push({ s, k: .15 + 1.85 * i / 14, l: mix(1.55, 1.8, i / 14), w: .19, fan: -.25 * (1 - i / 14), up: 0 });
+  for (let r = 1; r < 4; r++) for (let i = 0; i < 24; i++) WG.w.push({ s, k: 3 * (i + .5 * (r & 1)) / 24, l: [0, 1.05, .72, .46][r], w: .15, fan: sst(2, 3, 3 * i / 24) * .75, up: r });
+}
+const wingMk = (L, tint) => { const g = inst(blade, packed(L.map(q => ({ p: new V3, n: new V3, d: new V3, l: q.l, w: q.w, f: q.up ? .06 : .10 }))), L.length); return put(pel, g, plumeM(0, 0, tint), true); };
+const wingB = wingMk(WG.b, '#17171a'), wingW = wingMk(WG.w, '#f5f1e9');
+/* lift: angle of the arm above the horizon; k: how far unfolded */
+function poseWings(k, lift, ox, oy, oz) {
+  wingB.visible = wingW.visible = k > .02; if (k <= .02) return;
+  const J = [new V3, new V3, new V3, new V3];
+  for (const [mesh, L] of [[wingB, WG.b], [wingW, WG.w]]) {
+    const A = mesh.geometry.attributes; let ps = 0;
+    L.forEach((q, i) => {
+      if (q.s !== ps) { // joints of this side
+        ps = q.s; const l = lift[ps > 0 ? 0 : 1], d = (a, len) => new V3(ps * Math.cos(a) * len * k, Math.sin(a) * len * k, -.10 * len);
+        J[0].set(ox + ps * 1.0, oy, oz); J[1].copy(J[0]).add(d(l + .45, 1.25)); J[2].copy(J[1]).add(d(l - .25, 1.45)); J[3].copy(J[2]).add(d(l + .35, .85));
+      }
+      const e = Math.min(2, Math.floor(q.k)), u = q.k - e, l = lift[ps > 0 ? 0 : 1];
+      _a.copy(J[e]).lerp(J[e + 1], u);
+      const tr = l - 1.75 + .15 * q.k, an = q.up ? mix(tr, l + .30, q.fan) : mix(tr + q.fan * .5, l + .42, q.fan > 0 ? q.fan ** .85 : 0); // trailing edge .. straight on
+      _b.set(ps * Math.cos(an), Math.sin(an), -.12).normalize(); _c.set(ps * .10, .05, 1).addScaledVector(_b, -_b.z).normalize();
+      _a.z += q.up * .045 + i * .0012; A.aP.setXYZ(i, _a.x, _a.y, _a.z); A.aN.setXYZ(i, _c.x, _c.y, _c.z); A.aD.setXYZ(i, _b.x, _b.y, _b.z); A.aS.setX(i, q.l * mix(.45, 1, k));
+    });
+    A.aP.needsUpdate = A.aN.needsUpdate = A.aD.needsUpdate = A.aS.needsUpdate = true;
+  }
+}
+renderer.compile(pel, cam, scene); // the driver builds these while the pig is being sculpted
+
+/* ------------------------------------------------------------------ pig
+   head space: +z out of the snout, +y crown.  Skull radius is about 1, cheeks already stuffed. */
+const pig = new Group(), pigHead = new Group(); scene.add(pig); pig.add(pigHead);
+const PIV = new V3(0, -.45, -.75), V2 = THREE.Vector2;
+const GU = { uSz: { value: new V3(-9, 0, 0) }, uHr: { value: new V3 }, uHl: { value: new V3 }, uCh: { value: new V2 }, uPk: { value: new V4 }, uFlush: { value: 0 }, uSq: { value: 0 }, uJig: { value: new V3 } };
+const PEYE = new V3(.50, .49, .80), PAX = new V3(.46, .16, .87).normalize(), PR = .225;
+const pigF = (open, solid) => {
+  const ca = Math.cos(open), sa = Math.sin(open), st = Math.sin(.14), ct = Math.cos(.14), op = open > 0;
+  return (x, y, z) => {
+    const ax = Math.abs(x);
+    let d = el(x, y, z, 0, .24, -.25, .98, .94, 1.05);
+    d = su(d, el(x, y, z, 0, .34, .36, .70, .50, .60), .35);
+    d = su(d, cap(x, y, z, 0, -.08, .45, 0, -.13, 1.24, .51, .36), .28);
+    d = op ? su(d, el(ax, y, z, .70, -.62, .20, .50, .86, .60), .26) : su(d, el(ax, y, z, .77, -.40, .38, .70, .66, .72), .20);
+    d = su(d, el(ax, y, z, .15, -.38, 1.06, .25, .14, .32), .12);
+    // neck, chest, belly: upright below the head, shoulders and haunches flow into the legs
+    d = su(d, cap(x, y, z, 0, -.15, -.65, 0, -1.7, -1.25, 1.02, 1.36), .35);
+    d = su(d, el(x, y, z, 0, -3.35, -1.35, 1.72, 1.95, 1.55), .7);
+    d = su(d, cap(ax, y, z, .95, -1.95, -.95, 1.20, -2.45, -.05, .66, .46), .45);
+    d = su(d, cap(ax, y, z, 1.00, -4.25, -1.0, 1.30, -4.70, -.05, .80, .52), .5);
+    // eye sockets with a fleshy rim, soft brows
+    d = ss(d, ball(ax, y, z, PEYE.x + .055, PEYE.y + .01, PEYE.z + .10, .235), .10);
+    const qx = ax - PEYE.x, qy = y - PEYE.y, qz = z - PEYE.z, a = qx * PAX.x + qy * PAX.y + qz * PAX.z, r = Math.sqrt(Math.max(qx * qx + qy * qy + qz * qz - a * a, 0));
+    d = su(d, Math.hypot(r - .240, a - .050) - .042, .07);
+    d = su(d, el(ax, y, z, .47, .80, .66, .25, .085, .16), .12);
+    // lower jaw
+    const jy = y + .28, ry = jy * ca + z * sa - .28, rz = -jy * sa + z * ca;
+    d = su(d, el(x, ry, rz, 0, op ? -.60 : -.65, op ? .56 : .70, op ? .50 : .36, op ? .19 : .19, op ? .60 : .55), op ? .30 : .16);
+    if (op) {
+      if (solid) return d;
+      d = ss(d, el(x, y, z, 0, -.76, .86, .47, .50, .98), .09);
+      d = su(d, el(x, ry, rz, 0, -.45, .50, .24, .09, .44), .07); // tongue
+    } else { // mouth pressed shut between the cheeks: a shallow valley here, the crease itself is drawn in the skin
+      d = su(d, el(x, y, z, 0, -.50, .98, .40, .15, .30), .10);
+      d += .016 * (1 - sst(.30, .52, ax)) * Math.exp(-(((y + .535 + x * x * .22) / .06) ** 2)) * sst(.7, 1.0, z);
+      d = ss(d, ball(ax, y, z, .47, -.575, 1.10, .02), .09);
+    }
+    // the snout disc
+    const cy = y + .10, cz = z - 1.42, yy = cy * ct - cz * st, zz = cy * st + cz * ct, rd = Math.hypot(x, yy / .82);
+    const q0 = rd - .355, q1 = Math.abs(zz) - .05;
+    d = su(d, Math.min(Math.max(q0, q1), 0) + Math.hypot(Math.max(q0, 0), Math.max(q1, 0)) - .062, .10);
+    d = su(d, Math.hypot(rd - .365, zz - .085) - .032, .05);
+    return ss(d, el((ax - .150) * .966 + (yy + .01) * .26, -(ax - .150) * .26 + (yy + .01) * .966, zz, 0, 0, .12, .070, .106, .18), .045);
+  };
+};
+/* skin: moving parts live in the vertex shader so that light and shadow follow */
+const PIGV = `uniform vec3 uHr,uHl,uJig;uniform vec2 uCh;uniform vec3 uSz;uniform vec4 uPk;uniform float uSq;
+vec3 turn(vec3 p,vec3 w){float a=length(w);return a<1e-5?p:rotAx(p,w/a,a);}
+vec3 pigP(vec3 o){vec3 p=o,a=o-vec3(.70,-.30,.22),b=o-vec3(-.70,-.30,.22);float x=smoothstep(-.10,.35,o.x),y=smoothstep(.10,-.35,o.x),ra=length(a)+1e-4,rb=length(b)+1e-4;
+  p+=a/ra*uCh.x*exp(-pow(ra/.98,4.))*x*(.55+.45*a.x/ra)+b/rb*uCh.y*exp(-pow(rb/.98,4.))*y*(.55-.45*b.x/rb);
+  vec3 e=o-uPk.xyz;p+=normalize(uPk.xyz-vec3(uPk.x*.62,-.34,-.10))*uPk.w*exp(-dot(e,e)*30.);
+  float ck=exp(-pow(min(ra,rb)/.95,4.))*smoothstep(.1,.6,abs(o.x)),hw=smoothstep(-2.0,-.55,o.y+o.z*.55);const vec3 pv=vec3(${PIV.x},${PIV.y},${PIV.z});
+  p-=pv;p*=mix(vec3(1.),vec3(1.+uSq*.5,1.-uSq,1.+uSq*.5),hw);p=pv+turn(turn(p,uHl*ck*hw),uHr*hw);
+  float sz=uSz.y*smoothstep(-.3,1.2,uSz.x-o.y);p.xz=mix(p.xz,vec2(0.,uSz.z)+(p.xz-vec2(0.,-1.1))*.55,sz); // still squeezing out of the beak
+  return p+uJig*(1.-hw)*smoothstep(-1.,-3.6,o.y);}
+`;
+const pigO = {
+  attrs: { position: [0, 0, 0], normal: [0, 0, 1], aAO: [1, 0] }, u: GU, vp: 'attribute vec2 aAO;varying vec2 vA;varying vec3 vO;uniform float uLeg;' + PIGV,
+  shape: `P=position;N=normal;vA=aAO;vO=position;if(uLeg<.5){vec3 a=normalize(cross(normal,abs(normal.y)<.9?vec3(0,1,0):vec3(1,0,0))),b=cross(normal,a);P=pigP(position);N=cross(pigP(position+a*.012)-P,pigP(position+b*.012)-P);}`,
+  fp: `varying vec2 vA;varying vec3 vO;uniform float uFlush,uLeg,uOp;
+    float mud(vec3 p){float a=fbm(p*1.15+vec3(3.1,8.,1.7)),b=n1(p*6.3+2.),c=n1(p*17.);float m=max(smoothstep(.625,.65,a+.05*(c-.5)),smoothstep(.82,.86,b+.04*c)*smoothstep(.45,.55,a));
+      return m*(1.-exp(-pow(length((p-vec3(0.,-.60,.95))/vec3(1.0,.95,1.1)),4.)));}`,
+  surf: `float ax=abs(vO.x),mo=fbm(vO*2.1),fi=fbm(vO*11.),bd=1.-uLeg;
+    float sn=bd*smoothstep(1.28,1.44,vO.z)*smoothstep(.58,.46,length(vO.xy+vec2(0.,.11))),ck=bd*exp(-pow(length(vec3(ax,vO.y,vO.z)-vec3(1.02,-.42,.62))/.64,4.)),ey=bd*exp(-pow(length(vec3(ax,vO.y,vO.z)-vec3(.53,.49,.86))/.31,4.));
+    vec3 c=mix(${gl3('#f0a898')},${gl3('#fbd0c0')},smoothstep(.3,.72,mo));c=mix(c,${gl3('#ec9084')},ey*.55);
+    c=mix(c,${gl3('#ea7a74')},ck*(.40+.5*uFlush));c=mix(c,${gl3('#e58079')},sn*.75);
+    c=mix(c,${gl3('#c9453f')},smoothstep(.05,.0,abs(n1(vO*4.2+5.)-.5))*ck*(.20+.4*uFlush));
+    c*=.93+.12*fi;c=mix(c*c*.9,c,mix(.35,1.,vA.x));
+    float hf=uLeg*smoothstep(-1.62,-1.68,vO.y+.03*n1(vO*9.)),md=max(mud(vO+uLeg*4.),uLeg*smoothstep(.52,.58,fbm(vO*2.+4.)+smoothstep(-.7,-1.6,vO.y)*.14));
+    c=mix(c,mix(${gl3('#5a3b23')},${gl3('#8d6742')},fi),md*.93);c=mix(c,mix(${gl3('#4b3a30')},${gl3('#8f7560')},fbm(vO*vec3(14.,3.,14.))),hf);
+    float iw=vA.y;c=mix(c,mix(${gl3('#6d1417')},${gl3('#dc5f5a')},smoothstep(-.1,.9,vO.z)),iw);md*=1.-iw;
+    float ln=bd*(1.-uOp)*(1.-smoothstep(.34,.47,ax))*smoothstep(.7,.95,vO.z)*exp(-pow((vO.y+.535+vO.x*vO.x*.22+.006*sin(vO.x*30.))/.013,2.));c=mix(c,vec3(.10,.012,.012),ln*.88);
+    col=c;ao=vA.x;wrap=vec3(.42,.17,.09)*(1.-md);rough=mix(mix(.50,.30,max(sn,iw)),.62-.34*n1(vO*3.),md);rough=mix(rough,.34,max(ck*.6,hf));
+    float wr=bd*smoothstep(.5,.95,vO.z)*smoothstep(1.42,1.2,vO.z)*smoothstep(-.1,.25,vO.y),fw=bd*smoothstep(.45,.75,vO.y)*smoothstep(.2,.7,vO.z),nk=bd*smoothstep(-.6,-1.1,vO.y)*smoothstep(-2.4,-1.6,vO.y);
+    float pr=bd*smoothstep(.30,.0,length((vO-vec3(0.,-.535,1.22))/vec3(1.6,.8,1.)));
+    N=bump(N,fbm(vO*20.)*.010+n1(vO*58.)*.0038+wr*.030*sin(vO.z*46.+3.*n1(vO*5.))*(.4+n1(vO*4.))+md*(.030+fi*.03)+sn*n1(vO*30.)*.010+fw*.022*sin(vO.y*38.+4.*n1(vO*3.))+nk*.05*sin(vO.y*13.+3.5*n1(vO*1.6))+pr*.014*sin(vO.x*52.)-ln*.03);
+    float nv0=1.-sat(dot(N,V));add=vec3(1.,.90,.82)*SC*nv0*nv0*nv0*(1.-md)*(1.-sn)*.26*(.25+.75*sh)*sat(dot(N,L)+.55);`,
+};
+const pigM = (leg, op) => mat({ ...pigO, u: { ...GU, uLeg: { value: leg }, uOp: { value: op } } });
+const pigFc = pigF(0), pigFo = pigF(.86), PB = [[-2.2, -5.1, -3.1], [2.2, 1.4, 1.75]];
+const pigGc = sculpt(pigFc, ...PB, .062); bakeAO(pigGc, pigFc, .42);
+const pigGo = sculpt(pigFo, ...PB, .075); bakeAO(pigGo, pigFo, .42);
+const pigFs = pigF(.86, true), withMouth = (g, f) => { const p = g.attributes.position.array, o = g.attributes.aAO.array, a = new Float32Array(o.length * 2); for (let i = 0; i < o.length; i++) { a[i * 2] = o[i]; if (f && p[i * 3 + 2] > -.3 && p[i * 3 + 1] > -1.7) a[i * 2 + 1] = sst(.015, .06, -f(p[i * 3], p[i * 3 + 1], p[i * 3 + 2])); } g.setAttribute('aAO', new BA(a, 2)); };
+withMouth(pigGc); withMouth(pigGo, pigFs);
+const pigClosed = put(pig, pigGc, pigM(0, 0)), pigOpen = put(pig, pigGo, pigM(0, 1));
+
+/* ---- hair: bristles (0) grow on the moving skin, lashes (1) sit on a lid, the tuft (2) ends the tail */
+const wire = (() => { const g = new THREE.BufferGeometry(); g.setAttribute('position', new BA(new Float32Array([-1, 0, 0, 1, 0, 0, -.7, .5, 0, .7, .5, 0, 0, 1, 0]), 3)); g.setIndex([0, 1, 2, 1, 3, 2, 2, 3, 4]); return g; })();
+const TU = { uB: { value: new V3 }, uD: { value: new V3 } };
+const hairO = {
+  both: 1, vp: 'attribute vec3 aP,aN,aD;attribute vec4 aS;varying float vU;uniform float uK;uniform vec3 uB,uD;' + PIGV, fp: 'varying float vU;uniform vec3 uTint;',
+  shape: `float u=position.y;vec3 r=aP,n=aN,t=aD;if(uK<.5){r=pigP(aP);n=normalize(pigP(aP+aN*.05)-r);t=normalize(pigP(aP+aD*.05)-r);}else if(uK>1.5){r=uB;t=normalize(uD+aD*.55);n=normalize(aN+.01);}
+    vec3 b=normalize(cross(n,t));P=r+t*(aS.x*u)+n*(aS.z*aS.x*u*(1.6-u*.8)-.004)+b*(position.x*aS.y+u*u*aS.x*(aS.w-.5)*.6);N=normalize(n+t*.35);vU=u;`,
+  surf: 'col=uTint*mix(.75,1.15,vU);rough=.8;wrap=vec3(.45,.40,.34);',
+};
+const hairM = (k, tint) => mat({ ...hairO, u: { ...GU, uB: TU.uB, uD: TU.uD, uK: { value: k }, uTint: { value: new Color(tint) } } });
+const bristleM = hairM(0, '#fff0dc');
+for (const [g, mesh, n] of [[pigGc, pigClosed, 10000], [pigGo, pigOpen, 3000]]) {
+  const L = scatter(g, n, (p, N) => {
+    if (p.z > 1.30 || p.y < -4.2 || p.z < -2.2 || N.z < -.75 || (p.z > .55 && p.y < -.3 && Math.abs(p.x) < .5) || Math.hypot(Math.abs(p.x) - PEYE.x, p.y - PEYE.y, p.z - PEYE.z) < .31 || (p.y < -1 && rnd() < .55)) return null;
+    const d = tang(new V3(p.x * .25 + rr(-.25, .25), -.35 - sst(.6, -1, p.y) * .7 + rr(-.2, .2), p.y > -1 ? -1 : -.2), N);
+    return { p, n: N, d, l: rr(.06, .14) * (p.z > .8 ? .6 : 1), w: rr(.0030, .0052), f: rr(.18, .55) };
+  });
+  put(mesh, inst(wire, packed(L), L.length), bristleM, false);
+}
+
+/* ---- ears: thin leaves, the sun shines through */
+const EU = { uE: { value: [new V3, new V3] }, uEb: { value: new V2(1.0, 1.0) } };
+const earO = {
+  two: 1, u: EU, vp: `attribute vec2 aQ;uniform vec3 uE[2];uniform vec2 uEb;varying vec2 vQ;varying vec3 vO;
+  vec3 earP(vec2 q,float s){float u=q.x,v=q.y,w=.60*pow(sin(3.1416*(pow(u,.62)*.915+.082)),1.25),be=s>0.?uEb.x:uEb.y,a=be*u*u,r=1.30*u;
+    vec3 p=vec3(v*w*(1.-.12*abs(v)),r*(1.-a*a*.17),r*a*.52+v*v*w*.60*(1.-u*.45)-.12*sin(u*3.14)+.03*sin(v*7.+u*9.)*u);
+    vec3 ww=s>0.?uE[0]:uE[1];float an=length(ww)*u*(.45+.55*u);return an>1e-5?rotAx(p,normalize(ww),an):p;}`,
+  shape: `float s=aQ.y>1.5?-1.:1.;vec2 q=vec2(aQ.x,position.y);P=earP(q,s);vec2 r=vec2(clamp(q.x,.02,.93),q.y);vec3 B=earP(r,s);N=normalize(cross(earP(r+vec2(0.,.02),s)-B,earP(r+vec2(.02,0.),s)-B)+vec3(0.,0.,1e-5));vQ=q;vO=P+vec3(s*3.,0.,0.);`,
+  fp: 'varying vec2 vQ;varying vec3 vO;',
+  surf: `float ve=smoothstep(.07,.0,abs(n1(vec3(vQ.x*3.2,vQ.y*2.6+vQ.x,vO.x))-.5))+.6*smoothstep(.06,.0,abs(n1(vec3(vQ.x*8.,vQ.y*6.,vO.x+4.))-.5));
+    vec3 c=mix(${gl3('#ee9c8e')},${gl3('#f9c4b4')},fbm(vO*4.));c=mix(c,${gl3('#e07a72')},(1.-abs(vQ.y))*.45*float(gl_FrontFacing));c=mix(c,${gl3('#b8433f')},ve*.20);
+    float md=smoothstep(.63,.67,fbm(vO*2.2+9.))*step(.2,vQ.x);col=mix(c,${gl3('#5a3a22')},md*.9);rough=.55;wrap=vec3(.40,.16,.08);ao=mix(.45,1.,smoothstep(.0,.35,vQ.x));
+    N=bump(N,fbm(vO*16.)*.014+ve*.004);float nv0=1.-abs(dot(N,V));add=SC*(vec3(1.,.20,.10)*sat(.12-dot(N,L)*.9)*(.95-.35*ve)*(1.-md*.9)+vec3(1.,.85,.75)*nv0*nv0*nv0*.18);`,
+};
+const earM = mat(earO);
+const ears = [1, -1].map(s => {
+  const g = sheet(30, 22, (u, v, o) => o.set(0, v * 2 - 1, 0)), q = new Float32Array(g.attributes.uv.count * 2);
+  for (let i = 0; i < q.length / 2; i++) { q[i * 2] = g.attributes.uv.array[i * 2]; q[i * 2 + 1] = s < 0 ? 2 : 0; }
+  g.setAttribute('aQ', new BA(q, 2));
+  const m = put(pigHead, g, earM); m.position.set(.56 * s, .80, -.02); m.rotation.set(.02, .34 * s, -.50 * s, 'YXZ'); return m;
+});
+
+/* ---- eyes with pale lashes */
+const pigEyes = eyeSet(pigHead, PEYE, PAX, PR, '#6b3d1c', '#b98345', '#e59a92', [.34, .60, .55, .05], '#eb998b', '#f8c3b3');
+const lashM = hairM(1, '#fff6e4');
+for (const e of pigEyes) put(e.up, inst(wire, packed(Array.from({ length: 34 }, (_, i) => {
+  const a = mix(-1.25, 1.25, i / 33) + rr(-.03, .03), d = new V3(Math.sin(a) * .97, .10, Math.cos(a) * .97).normalize();
+  return { p: d.clone().multiplyScalar(PR * 1.08), n: new V3(0, 1, 0), d, l: rr(.11, .17), w: .0055, f: rr(.3, .8) };
+})), 34), lashM, false);
+
+/* ---- legs with cloven trotters, hanging from the origin down -y */
+const legF = (x, y, z) => {
+  const ax = Math.abs(x);
+  let d = su(cap(x, y, z, 0, .1, 0, 0, -.85, .04, .50, .30), cap(x, y, z, 0, -.85, .04, 0, -1.55, .0, .285, .235), .2);
+  d = su(d, el(x, y, z, 0, -1.58, .02, .27, .14, .27), .10);
+  d = su(d, Math.max(el(ax, y, z, .135, -1.80, .10, .135, .26, .24), -(y + 1.99)), .035);
+  return su(d, el(ax, y, z, .16, -1.52, -.25, .07, .13, .08), .04);
+};
+const legG = sculpt(legF, [-.75, -2.15, -.75], [.75, .8, .75], .05); bakeAO(legG, legF, .25);
+withMouth(legG); const legM = pigM(1, 0);
+const legs = [[1, 0], [-1, 0], [1, 1], [-1, 1]].map(([s, hind]) => { const m = put(pig, legG, legM); m.scale.setScalar(hind ? 1.1 : 1); return { m, s, hind }; });
+
+/* ---- the tail that slips out: drawn in the pelican's head space */
+const TN = 84, TW = 9, tailG = sheet(TN, TW, (u, v, o) => o.set(u, v, 0));
+const tail = put(head, tailG, skinM(3));
+const tuft = put(head, inst(wire, packed(Array.from({ length: 46 }, () => ({ p: new V3, n: new V3(rr(-1, 1), rr(-1, 1), rr(-1, 1)), d: new V3(rr(-1, 1), rr(-1, 1), rr(-1, 1)), l: rr(.14, .26), w: .008, f: .2 }))), 46), hairM(2, '#ffe9cf'), false);
+/* path(l) -> point at arc distance l from where it leaves the beak; len = how much is outside */
+function poseTail(path, len) {
+  const on = len > .02; tail.visible = tuft.visible = on; if (!on) return;
+  const p = tailG.attributes.position.array, N = tailG.attributes.normal.array; TL.value = len;
+  for (let i = 0; i <= TN; i++) {
+    const l = len * i / TN, toTip = len - l, r = (.026 + .076 * (1 - Math.exp(-toTip / .55))) * Math.min(1, Math.sqrt(toTip * 14 + .02));
+    path(l, _a); path(l + .012, _b).sub(_a).normalize(); _c.set(.2, 1, .1).addScaledVector(_b, -_b.dot(_c)).normalize(); _d.crossVectors(_b, _c);
+    for (let j = 0; j <= TW; j++) { const a = j / TW * 6.28318, c = Math.cos(a), n = Math.sin(a), k = (i * (TW + 1) + j) * 3; N[k] = _d.x * c + _c.x * n; N[k + 1] = _d.y * c + _c.y * n; N[k + 2] = _d.z * c + _c.z * n; p[k] = _a.x + N[k] * r; p[k + 1] = _a.y + N[k + 1] * r; p[k + 2] = _a.z + N[k + 2] * r; }
+    if (i === TN) { TU.uB.value.copy(_a); TU.uD.value.copy(_b); }
+  }
+  tailG.attributes.position.needsUpdate = tailG.attributes.normal.needsUpdate = true;
+}
+
+/* ------------------------------------------------------------------ debris
+   every piece is a closed-form flight (drag + gravity) from its birth time, so the loop can never drift */
+const FLY = `attribute vec4 aA,aR,aC;attribute vec3 aO,aVl;uniform vec3 uCam;
+float slow(float a){return a-.30*smoothstep(.07,.72,a);}
+bool fly(float g,out vec3 p,out vec3 v,out float w,out float s){float a=mod(uT-aA.x,${LOOP}.);w=aR.w>99.?slow(a):a;float k=aA.z;vec3 e=vec3(.25,-g/k,.0);float x=exp(-k*w);
+  p=aO+e*w+(aVl-e)*(1.-x)/k;v=e+(aVl-e)*x;s=smoothstep(0.,.05,a)*(1.-smoothstep(aA.y*.86,aA.y,a))*smoothstep(3.5,8.,distance(p,uCam));return a<aA.y;}
+`;
+const flock = (parent, geo, m, L, cast) => {
+  const n = L.length, A = { aA: [new Float32Array(n * 4), 4], aO: [new Float32Array(n * 3), 3], aVl: [new Float32Array(n * 3), 3], aR: [new Float32Array(n * 4), 4], aC: [new Float32Array(n * 4), 4] };
+  L.forEach((q, i) => { A.aA[0].set([wrapT(q.t), q.life, q.k, rnd()], i * 4); q.o.toArray(A.aO[0], i * 3); q.v.toArray(A.aVl[0], i * 3); const a = new V3(rr(-1, 1), rr(-1, 1), rr(-1, 1)).normalize(); A.aR[0].set([a.x, a.y, a.z, q.sp + (q.slow ? 100 : 0)], i * 4); A.aC[0].set(q.c, i * 4); });
+  return m.userData.o ? put(parent, inst(geo, A, n), m, cast) : (() => { const o = new Mesh(inst(geo, A, n), m); o.frustumCulled = false; parent.add(o); return o; })();
+};
+/* 0 water, 1 mud, 2 straw are lumps; 3 is a feather */
+const debrisO = {
+  attrs: { position: [0, 0, 0], aA: [0, 0, 0, 0], aO: [0, 0, 0], aVl: [0, 0, 0], aR: [0, 0, 0, 0], aC: [0, 0, 0, 0] }, both: 1, vp: FLY + 'varying vec3 vO;varying float vT;uniform float uQ;', fp: 'varying vec3 vO;varying float vT;uniform float uQ;',
+  shape: `vec3 c,v;float w,s;vT=aC.w;
+  if(uQ<.5){bool on=fly(aC.w<.5?13.:aC.w<1.5?15.:7.,c,v,w,s);vec3 d=normalize(position);
+    if(aC.w<.5){float l=length(v);vec3 t=v/max(l,1e-3);float al=dot(d,t),st=1.+min(l*.055,1.2),r=aC.x*s*(1.+.18*sin(w*30.+aA.w*40.));P=(d+t*al*(st-1.))*r/sqrt(st);N=normalize(d-t*al*(1.-1./st));}
+    else{vec3 h=aC.xyz,q=d*h;if(aC.w<1.5)q*=1.+1.25*(n1(d*1.5+aA.w*30.)-.5)+.7*(n1(d*3.6+aA.w*9.)-.5);else q.y+=aC.x*.12*d.x*d.x*sin(aA.w*20.);float an=mod(aR.w,100.)*w+aA.w*6.;P=rotAx(q,aR.xyz,an)*s;N=rotAx(normalize(d/h),aR.xyz,an);}
+    P=on?P+c:vec3(0.,-900.,0.);vO=d*3.+aA.w*20.;}
+  else{bool on=fly(aC.z,c,v,w,s);float u=position.y,x=position.x,L=aC.x,W=aC.y*sqrt(max(1.-pow(abs(u*1.04-.52)*1.93,2.6),0.))*smoothstep(0.,.16,u),cu=aC.w;
+    vec3 q=vec3(x*W,(u-.5)*L,-cu*L*(u-.5)*(u-.5)*1.6-abs(x)*W*.38),n=normalize(vec3(.35*x,cu*(u-.5)*3.2,1.));
+    float ph=aA.w*6.28,sw=sin(w*3.1+ph),a1=ph+mod(aR.w,100.)*(1.-exp(-1.6*w))/1.6+sw*.55;c+=vec3(sw*.32,abs(sw)*.10,cos(w*2.3+ph)*.2)*min(w,1.);
+    vec3 b=normalize(vec3(aR.y,aR.z,aR.x));q=rotAx(rotAx(q,aR.xyz,a1),b,w*.9+ph);n=rotAx(rotAx(n,aR.xyz,a1),b,w*.9+ph);P=on?q*s+c:vec3(0.,-900.,0.);N=n;vO=vec3(x,u,aA.w);}`,
+  surf: `float hb=0.;if(uQ>.5){float a=abs(vO.x),nt=n1(vec3(vO.y*8.-a*2.2,vO.z*50.,sign(vO.x)*4.)),fz=n1(vec3(vO.y*70.-a*22.,vO.z*9.,1.));if(a>1.02-.13*fz-.62*smoothstep(.70,.80,nt)||(vO.y<.12&&a>.45+.4*fz))discard;if(!gl_FrontFacing)N=-N;
+      col=${WHITE}*(.96+.04*sin((vO.y+a*.30)*130.))*mix(1.,.86,smoothstep(.09,.03,a));rough=.7;wrap=vec3(.5,.47,.42);add=SC*${WHITE}*sat(-dot(N,L))*.42;}
+    else if(vT<.5){vec3 r=refract(-V,N,.76);add=refl(r,.04)*.80*(.4+.6*sat(dot(N,V)))+SC*.16;col=vec3(.02);rough=.08;coat=1.;cr=.09;}
+    else if(vT<1.5){float f=fbm(vO*1.6);col=mix(${gl3('#3f2716')},${gl3('#83603c')},f);rough=mix(.85,.45,smoothstep(.45,.7,n1(vO*.7)));wrap=vec3(.1);hb=.12*f+.05*n1(vO*4.);}
+    else{col=mix(${gl3('#c98a2b')},${gl3('#f6d57a')},n1(vec3(vO.y*3.,vO.z*3.,vO.x*.6)));rough=.45;wrap=vec3(.4,.32,.18);add=SC*col*sat(-dot(N,L))*.35;}
+    N=bump(N,hb);`,
+};
+const bitsM = mat({ ...debrisO, u: { uQ: { value: 0 } } }), featherM = mat({ ...debrisO, u: { uQ: { value: 1 } } });
+const quillG = (() => { const g = sheet(9, 6, (u, v, o) => o.set(v * 2 - 1, u, 0)); g.deleteAttribute('uv'); return g; })();
+/* spray: a few soft sunlit puffs */
+const mistM = new THREE.ShaderMaterial({
+  uniforms: U, transparent: true, depthWrite: false, blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
+  vertexShader: GN + FLY + `varying vec2 q;varying float vA,vS;void main(){vec3 c,v;float w,s;bool on=fly(1.5,c,v,w,s);q=position.xy;float r=aC.x*(.25+1.6*(1.-exp(-3.*w)));vA=on?aC.y*(1.-w/aA.y)*smoothstep(0.,.05,w):0.;vS=aA.w;
+    vec4 m=viewMatrix*vec4(c,1.);m.xy+=position.xy*r;gl_Position=on?projectionMatrix*m:vec4(2.,2.,2.,1.);}`,
+  fragmentShader: GN + `varying vec2 q;varying float vA,vS;void main(){float d=length(q);float a=vA*smoothstep(1.,.1,d+.55*(fbm(vec3(q*2.2,vS*40.))-.45));gl_FragColor=vec4(vec3(1.25,1.18,1.08)*a,a);}`,
+});
+const bits = [], fluff = [], mist = [];
+const cone = (dir, spread, a, b) => !dir ? halo(spread[0], spread[1], a, b, .14) : new V3(dir[0] + rr(-1, 1) * spread, dir[1] + rr(-1, 1) * spread, dir[2] + rr(-1, 1) * spread).normalize().multiplyScalar(rr(a, b));
+/* a burst that opens like a flower round the line of sight and leaves the middle clear */
+const halo = (lo, hi, a, b, up = 0) => { const f = rnd() * 6.28318, q = rr(lo, hi) * Math.PI / 180, v = rr(a, b); return new V3(Math.cos(f) * Math.sin(q) * v, (Math.sin(f) * Math.sin(q) + up) * v, Math.cos(q) * v); };
+const at = (c, r) => new V3(c[0] + rr(-r, r), c[1] + rr(-r, r), c[2] + rr(-r, r));
+function drops(n, t, c, r, dir, sp, a, b, s = 1, slow = 0, dt = .05) { while (n--) bits.push({ t: t + rr(0, dt), life: rr(.8, 1.7), k: rr(.15, .7), o: at(c, r), v: cone(dir, sp, a, b), sp: 0, slow, c: [rr(.018, .06) * s * (rnd() < .12 ? 1.9 : 1), 0, 0, 0] }); }
+function clods(n, t, c, r, dir, sp, a, b, s = 1, slow = 0) { while (n--) { const z = rr(.035, .10) * s * (rnd() < .18 ? 2 : 1); bits.push({ t: t + rr(0, .05), life: rr(1.2, 2.2), k: rr(.12, .4), o: at(c, r), v: cone(dir, sp, a, b), sp: rr(3, 14), slow, c: [z * rr(.8, 1.3), z * rr(.6, 1), z, 1] }); } }
+function straws(n, t, c, r, dir, sp, a, b, s = 1, slow = 0) { while (n--) bits.push({ t: t + rr(0, .06), life: rr(1.6, 2.8), k: rr(1.0, 2.0), o: at(c, r), v: cone(dir, sp, a, b), sp: rr(4, 13), slow, c: [rr(.22, .62) * s, .014 * s, .017 * s, 2] }); }
+function feathers(n, t, c, r, dir, sp, a, b, s = 1, slow = 0, life = [2.2, 3.6]) { while (n--) { const l = rr(.28, .75) * s; fluff.push({ t: t + rr(0, .07), life: rr(...life), k: rr(1.5, 3.0), o: at(c, r), v: cone(dir, sp, a, b), sp: rr(2, 9), slow, c: [l, l * rr(.11, .18), rr(1.6, 3.6), rr(.2, .7)] }); } }
+function puffs(n, t, c, r, dir, sp, a, b, s, al, slow = 0) { while (n--) mist.push({ t: t + rr(0, .05), life: rr(.45, .9), k: 3, o: at(c, r), v: cone(dir, sp, a, b), sp: 0, slow, c: [s * rr(.6, 1.3), al * rr(.6, 1.2), 0, 0] }); }
+function ringOf(n, t, c, r, lo, hi, a, b, s, life) { while (n--) { const l = rr(.30, .72) * s; fluff.push({ t: t + rr(0, .07), life: rr(...life), k: rr(1.6, 3.2), o: at(c, r), v: halo(lo, hi, a, b, .12), sp: rr(2, 9), slow: 1, c: [l, l * rr(.11, .18), rr(1.8, 3.8), rr(.2, .7)] }); } }
+/* ------------------------------------------------------------------ the performance
+   0.9 kick - 1.9 "no" - 3.0 kick, snout shows - 4.4 tail slips out - 5.2 slurp - 6.0 "no" - 6.6 swell - 7.6 HIC, pig - 9.7 "no" - 11 swell - 12.25 HIC, pelican - 15 = 0 */
+const DEG = Math.PI / 180, HIC = 7.62, HIC2 = 12.25;
+const slow = a => a - .30 * sst(.07, .72, a);
+const shake = (t, a, b, amp, cyc) => { const x = (t - a) / (b - a); return x <= 0 || x >= 1 ? 0 : amp * Math.sin(6.2832 * cyc * x) * sst(0, .10, x) * (1 - sst(.70, 1, x)); };
+const punch = (t, t0, a = .045, h = .13, r = .16) => { const x = t - t0; return x <= 0 ? 0 : sst(0, a, x) * (1 - sst(h, h + r, x)); };
+const blink = (t, t0) => 1 - pulse(t, t0, t0 + .06, t0 + .09, t0 + .19);
+const breathe = t => Math.sin(t / LOOP * 6.28318 * 5);
+
+/* ---- the pelican's head */
+const kYaw = K([0, -26], [1.5, -26], [1.84, -5], [2.84, -5], [3.0, -25, 'o'], [4.12, -24], [4.42, -9], [6.6, -8], [7.2, -4], [12.2, -6], [13.0, -9], [13.75, -26]);
+const kPit = K([0, 40], [.9, 40], [1.25, 44], [1.6, 38], [1.86, 33], [2.84, 34], [3.1, 42], [4.1, 41], [4.42, 36], [5.22, 37], [5.86, 29], [6.02, 33], [6.55, 34], [6.8, 24], [7.3, 11], [7.61, 13], [7.71, -9, 'o'], [8.3, -48], [12.2, 22], [12.6, 30], [13.2, 47], [13.7, 39], [14.1, 40]);
+const kHY = K([0, 0], [6.58, 0], [7.28, 1.15], [7.61, 1.05], [7.72, 1.9, 'o'], [8.2, 1.2], [12, .3], [13.1, .3], [13.4, -.12], [13.8, 0]);
+const kHZ = K([0, 0], [6.58, 0], [7.28, -.9], [8.2, -1.2], [12, 0]);
+const KICK = [[.88, 1.35], [1.10, 1.0], [3.02, 1.65]];
+function headAt(t, o) {
+  let yaw = kYaw(t) + shake(t, 1.86, 2.86, 25, 2.5) + shake(t, 6.0, 6.62, 21, 2), pit = kPit(t), rol = 0, x = 0, y = kHY(t), z = kHZ(t);
+  for (const [k, a] of KICK) { const r = ring(t, k + .02, 5.2, 7) * a; x -= r * .13; y += r * .20; yaw -= r * 6; pit -= r * 6; rol += r * 5; }
+  yaw += 2.0 * Math.sin(t / LOOP * 6.28318 * 2) * (1 - sst(6.4, 7, t) * (1 - sst(13, 14, t))); pit += breathe(t) * .8; y += breathe(t) * .025;
+  rol += (shake(t, 1.90, 2.90, 5, 2.5) + shake(t, 6.03, 6.65, 5, 2));
+  const sl = pulse(t, 5.2, 5.32, 5.76, 5.9); pit += sl * 3.2 * Math.sin(t * 34); y += sl * .04 * Math.sin(t * 34);       // slurping
+  pit += ring(t, 5.90, 3.6, 8) * 7;                                                                                    // gulp
+  for (const p of [6.62, 6.86, 7.10]) { const r = ring(t, p, 4.6, 8); y += r * .22; pit -= r * 5; rol += r * 4 * (p === 6.86 ? -1 : 1); }
+  const tr = pulse(t, 7.25, 7.45, 7.6, 7.62); x += tr * .025 * Math.sin(t * 151); y += tr * .02 * Math.sin(t * 173);
+  pit += ring(t, 13.18, 3.0, 5.5) * 9; y -= ring(t, 13.18, 3.0, 5) * .30; rol += ring(t, 13.15, 2.4, 5) * 5;
+  o.p.set(x, y, z); o.q.setFromEuler(_e.set(pit * DEG, yaw * DEG, rol * DEG, 'YXZ')); return o;
+}
+const _e = new Euler, H0 = { p: new V3, q: new Quat }, H1 = { p: new V3, q: new Quat }, H2 = { p: new V3, q: new Quat };
+const _i = new Quat, _w = new V3, _x = new V3, _y = new V3, _z = new V3, _dn = new V3, _C = new V3, _q3 = new Quat, _t = new V3;
+const rotVec = (q, o) => { if (q.w < 0) q.set(-q.x, -q.y, -q.z, -q.w); const s = Math.hypot(q.x, q.y, q.z); return s < 1e-6 ? o.set(0, 0, 0) : o.set(q.x, q.y, q.z).multiplyScalar(2 * Math.atan2(s, q.w) / s); };
+
+const R0 = [1.46, 1.50, 1.68];
+const kR = [K([0, R0[0]], [6.60, R0[0]], [6.72, 1.75, 'o'], [6.86, 1.72], [6.98, 2.25, 'o'], [7.10, 2.2], [7.24, 2.95, 'o'], [7.62, 2.98], [7.72, 2.85], [7.84, 2.5], [8.0, .7], [12, .9], [12.7, 1.5], [13.2, R0[0]]),
+  K([0, R0[1]], [6.60, R0[1]], [6.72, 1.95, 'o'], [6.86, 1.92], [6.98, 2.70, 'o'], [7.10, 2.66], [7.24, 3.62, 'o'], [7.62, 3.66], [7.72, 3.45], [7.84, 2.9], [8.0, .6], [12, .9], [12.7, 1.5], [13.2, R0[1]]),
+  K([0, R0[2]], [6.60, R0[2]], [6.72, 1.95, 'o'], [6.86, 1.92], [6.98, 2.40, 'o'], [7.10, 2.36], [7.24, 2.98, 'o'], [7.62, 3.0], [7.72, 2.9], [7.84, 2.6], [8.0, 1.4], [12, 1.4], [13.2, R0[2]])];
+const kGape = K([0, 0], [4.36, 0], [4.42, .075, 'o'], [5.80, .06], [5.9, 0, 'o'], [7.62, 0], [7.70, .95, 'o'], [7.9, .75], [8.6, .5], [8.7, 0]);
+const kUp = K([0, 0], [4.36, 0], [4.42, -.05, 'o'], [5.80, -.045], [5.9, 0, 'o'], [7.62, 0], [7.70, -.66, 'o'], [7.80, -.55], [8.0, -.1], [8.7, 0]);
+const kBow = K([0, 0], [7.62, 0], [7.71, 1.55, 'o'], [8.1, 1.1], [8.7, 0]);
+const kThin = K([0, 0], [6.55, 0], [7.25, 1], [7.7, 1], [7.9, 0]);
+
+/* ---- where he looks: weight on "at us", otherwise a direction in head space */
+const gUs = K([0, 1], [.30, 1], [.38, 0], [.62, 0], [.70, 1], [.94, 1], [1.0, 0], [1.52, 0], [1.62, 1], [3.06, 1], [3.12, 0], [3.72, 0], [3.80, 1], [4.46, 1], [4.54, 0], [4.98, 0], [5.06, 1], [5.26, 1], [5.34, 0], [5.92, 0], [5.98, 1], [6.64, 1], [6.70, 0], [7.28, 0], [7.36, 1]);
+const gX = K([0, -.5], [.8, -.5], [.85, .15], [2.9, .15], [3.0, .3], [4.3, .3], [4.35, -.9], [5.95, -.9], [6.0, 0]);
+const gY = K([0, .25], [.8, .25], [.85, -.62], [4.3, -.62], [4.35, -.25], [5.95, -.25], [6.0, -.62]);
+const kLid = K([0, 1.30], [.88, 1.30], [.93, 1.6], [1.4, 1.55], [1.62, 1.28], [2.9, 1.28], [3.04, 1.6], [3.7, 1.6], [3.84, 1.32], [4.40, 1.30], [4.46, 1.6], [5.0, 1.5], [5.22, 1.4], [5.34, .72], [5.85, .62], [5.98, 1.35], [6.55, 1.25], [6.68, 1.6], [12.2, .3], [13.12, .25], [13.22, 1.6], [13.9, 1.3]);
+const kPup = K([0, .30], [.88, .30], [.94, .19], [1.7, .29], [3.02, .29], [3.08, .18], [3.8, .27], [4.42, .27], [4.48, .19], [5.3, .27], [6.6, .29], [7.2, .15], [12.3, .16], [13.4, .20], [14.0, .30]);
+
+/* ---- the slipped tail: a springy corkscrew, in head space, against the sky */
+const kLen = K([4.40, 0], [4.50, 1.55, 'o'], [4.66, 2.15], [4.80, 2.0], [5.22, 2.06], [5.30, 2.2], [5.86, 0, 'i']);
+const kCurl = K([4.40, .1], [4.52, .3], [4.72, 1.25], [4.86, .92], [5.0, 1.04], [5.24, 1], [5.36, .35], [5.7, .10]);
+const tailBase = new V3;
+function tailPath(t) {
+  rimAt(.50, 0, 0, tailBase); const S = _t.set(-tailBase.x - .02, tailBase.y + .03, tailBase.z).clone();
+  const cu = kCurl(t), len = kLen(t), wh = pulse(t, 5.24, 5.4, 5.84, 5.86) * .34 + ring(t, 4.42, 5, 5) * .35;
+  return (l, o) => {
+    const e = clamp(l / .35), ph = l * 9.2 - 1.2 + Math.sin(t * 9) * .15, rr_ = .235 * cu * sst(.12, .8, l), un = l * mix(1, .62, clamp(cu));
+    const w = wh * Math.sin(t * 46 - l * 4.2) * l * .75;
+    const up_ = mix(.62, .30, clamp(cu)); return o.set(S.x - un * mix(.70, .86, clamp(cu)) + rr_ * Math.sin(ph) * .35, S.y + un * up_ * e - l * l * .02 + rr_ * Math.cos(ph) + w, S.z + un * .12 + rr_ * Math.sin(ph) + w * .4);
+  };
+}
+
+/* ---- the pig */
+const pU = t => HIC + slow(Math.max(t - HIC, 0)), kPS = K([7.60, .50], [7.71, .72, 'o'], [7.79, 1.02], [7.88, 1.78], [7.98, 2.46, 'o'], [8.25, 2.26], [8.5, 2.34]);
+const kPY = K([7.60, -2.4], [7.71, .85, 'o'], [7.80, 1.45], [7.91, .60], [8.02, -.10], [8.30, -.35], [8.55, -.10]);
+const kSz = K([7.6, 1], [7.82, 1], [7.93, 0]);
+const kPZ = K([7.60, .0], [7.72, .15], [7.80, .9], [7.93, 4.2], [8.05, 4.2], [8.45, .8]);
+const kPR = K([7.60, -.55], [7.9, -.30], [8.05, .10], [8.3, -.05], [8.55, 0]);
+function pigHeadAt(t, o) {
+  let yaw = shake(t, 9.72, 10.98, 25, 2.75) + K([8.4, 0], [8.8, -5], [9.2, -5], [9.6, 0])(t), pit = K([7.6, -34], [7.80, -20], [7.98, -5], [8.22, 11], [8.5, 4], [9.7, 3], [11.0, 4], [11.9, 0], [12.24, 5], [12.32, -48, 'o'], [12.6, -40])(t), rol = shake(t, 9.78, 11.04, 7, 2.75);
+  for (const p of [11.02, 11.32, 11.64]) { const r = ring(t, p, 4.4, 7); pit -= r * 4; rol += r * (p === 11.32 ? -4 : 4); }
+  pit += Math.sin(t * 2.1) * .7; const tr = pulse(t, 11.7, 11.95, 12.2, 12.25); yaw += tr * .7 * Math.sin(t * 160); rol += tr * .6 * Math.sin(t * 139);
+  o.q.setFromEuler(_e.set(pit * DEG, yaw * DEG, rol * DEG, 'YXZ')); return o;
+}
+const kCh = K([7.6, -.05], [8.0, .12], [11.0, .08], [11.14, .26, 'o'], [11.30, .22], [11.44, .42, 'o'], [11.62, .38], [11.78, .60, 'o'], [12.24, .64], [12.26, 0]);
+const kFl = K([10.9, 0], [12.1, 1]);
+const G0 = { q: new Quat }, G1 = { q: new Quat }, G2 = { q: new Quat };
+const pUs = K([8.0, 1], [8.62, 1], [8.70, 0], [9.42, 0], [9.50, 1], [11.75, 1], [11.83, 0], [12.1, 0]);
+const pX = K([8.6, .85], [8.95, .85], [9.02, -.9], [9.2, -.9], [9.24, .8], [11.7, .8], [11.72, 0]), pYy = K([8.6, .1], [9.2, .1], [9.24, -.45], [11.7, -.45], [11.72, -.15]);
+const pLid = K([7.6, 1.6], [8.5, 1.55], [8.7, 1.35], [9.2, 1.35], [9.3, 1.6], [9.7, 1.4], [10.9, 1.3], [11.1, 1.6], [12.2, 1.6], [12.28, .15], [12.5, .4]);
+function poseLegs(t, hit) {
+  legs.forEach(({ m, s, hind }, i) => {
+    const w = Math.sin(t * 3.1 + i * 1.9) * .06 + hit * (hind ? .5 : -.7) + ring(t, 8.05, 2.6, 3.2) * .5 * (i & 1 ? 1 : .8) + ring(t, 9.8, 2.2, 2) * .12 * s;
+    m.visible = !(hind && t < 7.87); if (hind) m.scale.setScalar(1.1 * mix(.35, 1, sst(7.87, 7.95, t)));
+    m.position.set(s * (hind ? 1.24 : 1.14), hind ? -4.62 : -2.38, hind ? -.30 : -.25); m.rotation.set((hind ? -.75 : -.95) + w, 0, s * ((hind ? .42 : .38) + hit * .5) + w * .3 * s, 'ZXY');
+  });
+}
+
+/* ---- camera and light */
+const kD = K([0, 16.6], [.86, 16.6], [.95, 16.0, 'o'], [1.4, 16.6], [1.9, 17.2], [2.9, 17.2], [3.1, 15.9, 'o'], [4.1, 15.5], [4.5, 17.3], [5.2, 16.6], [5.9, 16.4], [6.5, 17.3], [7.3, 27.8], [7.58, 27.2], [7.72, 28.6, 'o'], [8.2, 31.0], [8.8, 29.6], [9.6, 28.6], [11, 29.4], [12.25, 28.6], [12.38, 30.5, 'o'], [13.12, 15.6], [13.6, 16.9], [14.2, 16.6]);
+const kTX = K([0, -.40], [1.5, -.40], [1.86, -.08], [2.9, -.08], [3.05, -.36], [4.1, -.36], [4.45, -.66], [5.7, -.70], [6.02, -.16], [7.3, -.08], [8, 0], [12.9, 0], [13.75, -.40]);
+const kTY = K([0, -1.80], [2.9, -1.85], [3.1, -2.05], [4.1, -2.05], [4.45, -1.75], [6.5, -1.8], [7.3, -2.35], [7.62, -2.3], [8.1, -1.75], [8.6, -1.75], [12.2, -1.75], [13.1, -1.75], [14.2, -1.80]);
+const kSR = K([0, 6.6], [6.5, 6.8], [7.2, 9.6], [7.7, 12.5], [12.3, 12.5], [13.1, 7], [13.6, 6.6]);
+
+const REST = new V3(1.0, -6.6, -3.4), _to = new V3;
+const kWK = K([0, 0], [6.62, 0], [6.95, 1, 'o'], [8.7, 1], [8.75, 0], [12.25, 0], [12.35, .8, 'o'], [12.6, 1], [13.15, 1], [13.62, 0, 'i']);
+
+function poseBird(t) {
+  headAt(t, H0); headAt(t - .055, H1); headAt(t - .085, H2);
+  head.position.copy(H0.p); head.quaternion.copy(H0.q); _i.copy(H0.q).invert();
+  rotVec(_q3.copy(_i).multiply(H2.q), PU.uLagW.value); PU.uLagP.value.copy(H2.p).sub(H0.p).applyQuaternion(_i);
+  const sc = pel.scale.x, gape = kGape(t), hb = sst(6.6, 7.3, t) * (1 - sst(7.7, 7.9, t));
+  poseJaw(gape, kBow(t)); upper.rotation.x = kUp(t); upper.position.set(0, -.24 + .24 * Math.cos(upper.rotation.x) , 0);
+  PU.uFluff.value = pulse(t, .9, .96, 1.2, 1.6) * .4 + pulse(t, 3.02, 3.1, 3.4, 3.9) * .45 + pulse(t, 6.65, 7.2, 7.6, 8) * .9 + pulse(t, 13.1, 13.2, 13.4, 14) * .5;
+  PU.uWind.value = .6 + 5 * pulse(t, 12.3, 12.5, 13, 13.5) + 2 * pulse(t, 7.62, 7.66, 8, 8.4);
+  // the pouch hangs from the middle of the beak, late by a few hundredths of a second
+  const suck = pulse(t, 5.24, 5.34, 5.80, 5.92), wob = ring(t, 5.92, 4.2, 5) * .05 + ring(t, 13.2, 3.1, 3.6) * .16 + (ring(t, .90, 4.6, 5) + ring(t, 3.04, 4.6, 4.5) * 1.3) * .05 + breathe(t) * .012;
+  const mid = mix(.43, .50, hb), R = kR.map((k, i) => k(t) * (1 - suck * (.09 + .05 * Math.sin(t * 34))) * (1 + (i === 1 ? wob * 1.3 : -wob * .8)));
+  _x.set(0, beakY(mid) - .1, BZ + BL * mid); if (gape > .1) { _x.sub(HINGE); const c = Math.cos(gape), s = Math.sin(gape); _x.set(0, _x.y * c - _x.z * s, _x.y * s + _x.z * c).add(HINGE); }
+  _C.copy(_x).applyQuaternion(H1.q).add(H1.p).lerp(_y.copy(_x).applyQuaternion(H0.q).add(H0.p), .15);
+  _dn.set(0, -1, 0).applyQuaternion(H1.q).multiplyScalar(mix(.7, .12, hb)); _dn.y -= mix(.3, .88, hb); _dn.normalize();
+  _C.addScaledVector(_dn, R[1] * mix(1.02, .99, hb)); _C.x += (ring(t, .90, 3.4, 4.5) - ring(t, 1.12, 3.4, 4.5) + ring(t, 3.04, 3.2, 4) * 1.4) * .24 + hb * (ring(t, 6.62, 3, 4) - ring(t, 6.88, 3, 4) + ring(t, 7.12, 3, 4)) * .28;
+  _C.sub(H0.p).applyQuaternion(_i); PU.uC.value.copy(_C); PU.uR.value.set(...R);
+  _y.copy(_dn).negate().applyQuaternion(_i); _z.set(0, 0, 1).addScaledVector(_y, -_y.z).normalize(); _x.crossVectors(_y, _z);
+  PU.uF.value.set(_x.x, _y.x, _z.x, _x.y, _y.y, _z.y, _x.z, _y.z, _z.z);
+  PU.uSunH.value.copy(SUN).applyQuaternion(_i); PU.uThin.value = kThin(t); PU.uFlap.value = pulse(t, 7.76, 7.88, 8.2, 8.7);
+  PU.uKp.value.set(Math.sin(t * 6.28318 * 3 / LOOP) * 1.2 + 6 * hb * Math.sin(t * 5), Math.sin(t * 6.28318 * 4 / LOOP + 1) * 1.1, Math.sin(t * 6.28318 * 5 / LOOP + 2) * 1.2 + 4 * hb * Math.sin(t * 7)); PU.uLump.value = .13 + .03 * hb;
+  // things pushing from inside: directions are given towards the camera, in world space
+  const local = (v, o) => o.set(...v).normalize().applyQuaternion(_i), onBall = (d, o) => { _t.set(d.dot(_x), d.dot(_y), d.dot(_z)); const r = 1 / Math.hypot(_t.x / R[0], _t.y / R[1], _t.z / R[2]); return o.copy(d).multiplyScalar(r).add(_C); };
+  const K1 = punch(t, .88), K2 = punch(t, 1.10), K3 = punch(t, 3.02, .04, .20, .22), K4 = punch(t, 6.70, .06, .10, .14), K5 = punch(t, 6.94, .06, .10, .14), K6 = punch(t, 7.16, .06, .16, .20), kd = t < 1.04 ? [.62, -.05, 1] : t < 2 ? [.30, -.62, 1] : t < 6.6 ? [.80, .12, .9] : t < 6.94 ? [-.58, -.30, .9] : t < 7.16 ? [.66, -.10, .8] : [-.50, -.45, .9];
+  local(kd, PU.uIa.value[0]); onBall(PU.uIa.value[0], PU.uIc.value[0]); local([t < 2 ? .25 : -.35, 1, 0], _w); PU.uIu.value[0].copy(_w).addScaledVector(PU.uIa.value[0], -_w.dot(PU.uIa.value[0])).normalize();
+  PU.uIp.value[0].set(Math.max(K1 * .92, K2 * .78, K3 * 1.08, K4 * 1.0, K5 * 1.15, K6 * 1.2), t < 2 ? .37 : t < 6.6 ? .41 : t < 7.1 ? .52 : .62);
+  const sn = pulse(t, 3.30, 3.46, 4.18, 4.36) + pulse(t, 7.22, 7.34, 7.60, 7.66) * 1.7, sx = K([3.3, .70], [3.7, .52], [4.2, .30], [6.9, .30], [7.0, .22], [7.6, .16])(t), sy = K([3.3, -.75], [3.75, -.30], [4.2, -.42], [6.9, -.42], [7.0, -.10], [7.6, .02])(t);
+  local([sx + .02 * Math.sin(t * 40), sy + .035 * Math.sin(t * 31), 1], PU.uIa.value[1]); onBall(PU.uIa.value[1], PU.uIc.value[1]); local([.12 * Math.sin(t * 5), 1, 0], _w); PU.uIu.value[1].copy(_w).addScaledVector(PU.uIa.value[1], -_w.dot(PU.uIa.value[1])).normalize();
+  PU.uIp.value[1].set(sn * (.36 + .06 * Math.sin(t * 27)), t < 6 ? .56 : 1.02);
+  const kv = (i, d, t0, a) => { const x = wrapT(t - t0); _w.copy(local(d, _t)); PU.uKd.value[i].set(_w.dot(_x), _w.dot(_y), _w.dot(_z), x > 2 ? 0 : a * Math.exp(-4.6 * x) * sst(0, .03, x)); PU.uKr.value.setComponent(i, x * 24); };
+  kv(0, t < 1.10 ? [.62, -.05, 1] : t < 2.9 ? [.30, -.62, 1] : [.80, .12, .9], t < .88 || t > 13.1 ? 13.18 : t < 1.10 ? .88 : t < 2.9 ? 1.10 : 3.02, .13); kv(1, [0, -1, .4], t < 6 ? 5.90 : t < 6.86 ? 6.62 : t < 7.10 ? 6.86 : 7.10, .08);
+  const I = PU.uIn.value, put4 = (k, a, b, c, r) => { _w.set(a * R[0], b * R[1], c * R[2]); I[k].set(_C.x + _x.x * _w.x + _y.x * _w.y + _z.x * _w.z, _C.y + _x.y * _w.x + _y.y * _w.y + _z.y * _w.z, _C.z + _x.z * _w.x + _y.z * _w.y + _z.z * _w.z, r * R[0]); };
+  // the lump inside: body, head, two ears, snout, three trotters, tossing about
+  const tw = Math.sin(t * 5.02655) * .30 * (hb + .15), ct_ = Math.cos(tw), st_ = Math.sin(tw), sp_ = (k, a, b, c, r) => put4(k, a * ct_ - b * st_, a * st_ + b * ct_, c, r), q1 = .07 * hb * Math.sin(t * 13), q2 = .07 * hb * Math.sin(t * 11 + 2);
+  sp_(0, .04, -.36, -.1, .50); sp_(1, .02, .18, .1, .37); sp_(2, -.26 + q1, .43, .1, .19); sp_(3, .32, .42 + q1, .1, .19); sp_(4, .10 + q2, .10, .45, .20); sp_(5, -.40, -.14 + q2, .2, .22); sp_(6, .46 + q1, -.18, .2, .22); sp_(7, -.24, -.64 + q1, .1, .27);
+  PU.uEyeH.value.copy(cam.position).sub(head.position).applyQuaternion(_i).normalize();
+  // eyes
+  pel.updateMatrixWorld(true);
+  const us = gUs(t), lid = kLid(t) * blink(t, .56) * blink(t, 1.46) * blink(t, 2.88) * blink(t, 5.02) * blink(t, 14.25), big = 1 + .09 * pulse(t, .9, .96, 1.2, 1.5) + .10 * pulse(t, 3.02, 3.08, 3.5, 3.7) + .20 * pulse(t, 6.65, 7.25, 7.62, 7.8) + .14 * pulse(t, 13.18, 13.26, 13.4, 13.8);
+  eyes.pupil(kPup(t));
+  for (const e of eyes) { e.g.getWorldPosition(_w); _w.sub(cam.position).negate().normalize().applyQuaternion(_i); _y.set(gX(t), gY(t), .8).normalize(); _w.multiplyScalar(us).addScaledVector(_y, 1 - us); poseEye(e, _w, lid, big, .30, mix(.46, .80, us)); }
+  // neck, body, wings, tail
+  _to.copy(REST); _to.lerp(_w.set(.35, -3.2, -4.6), hb + (t > 7.6 && t < 12 ? 1 - hb : 0)); _to.lerp(_w.set(.1, -2.2, -4.4), pulse(t, 12, 12.1, 12.95, 13.55)); _to.y += breathe(t) * .02 - ring(t, 13.4, 2.4, 5) * .25;
+  torso.position.copy(_to); torso.rotation.x = -.5 * hb - .9 * pulse(t, 12, 12.1, 12.95, 13.55);
+  NK[0].set(0, -.35, -.55).applyQuaternion(H0.q).add(H0.p); NK[3].copy(_to).add(_w.set(-.1, 1.35, .55)); NK[1].copy(NK[0]).add(_w.set(0, -1.0, -1.3).applyQuaternion(H0.q)); NK[2].copy(NK[3]).add(_w.set(0, 1.4, -.3)); poseNeck();
+  const wk = kWK(t), fl = t < 9 ? t * 30 : (t - 12.3) * 17, am = t < 9 ? .42 : .60, ba = t < 9 ? .95 : .55;
+  poseWings(wk, [ba + am * Math.sin(fl), ba + am * Math.sin(fl + (t < 9 ? .7 : .15))], _to.x, _to.y + 1.0, _to.z + .7);
+  const ln = kLen(t); poseTail(ln > .02 ? tailPath(t) : null, ln);
+}
+
+function posePig(t) {
+  const q = pU(t), u2 = slow(Math.max(t - HIC2, 0)), op = t >= HIC2 + .005; pigClosed.visible = !op; pigOpen.visible = op;
+  const s = kPS(q) * (1 + .010 * Math.sin(t * 2.3));
+  pig.scale.setScalar(s); pig.position.set(mix(-.2, 0, sst(7.6, 8, t)) + shake(t, 9.75, 11.05, -.16, 2.75), kPY(q) + Math.sin(t * 2.1) * .05 - u2 * 1.0 - 25 * u2 * u2, kPZ(q) - 13 * sst(0, .8, u2));
+  pig.rotation.set(kPR(q) - .55 * sst(0, .5, u2), shake(t, 9.80, 11.1, .07, 2.75), ring(t, 8.0, 1.7, 3) * .05 + u2 * .25);
+  pigHeadAt(t, G0); pigHeadAt(t - .06, G1); pigHeadAt(t - .10, G2);
+  const sq = -ring(t, 8.05, 3.0, 4.5) * .16 + [11.02, 11.32, 11.64].reduce((a, p) => a - ring(t, p, 4.2, 7) * .05, 0) - (op ? .16 * Math.exp(-u2 * 9) : 0);
+  GU.uSq.value = sq; GU.uSz.value.set((-.2 - pig.position.y) / s, kSz(t), (mix(.0, 1.5, sst(7.74, 7.86, t)) - pig.position.z) / s); rotVec(_q3.copy(G0.q), GU.uHr.value); _i.copy(G0.q).invert(); rotVec(_q3.copy(_i).multiply(G1.q), GU.uHl.value).multiplyScalar(.85);
+  const cw = ring(t, 8.02, 3.6, 3.4) * .16, sw = shake(t, 9.80, 11.12, .10, 2.75) + ring(t, 11.0, 3.4, 5) * .05;
+  GU.uCh.value.set(kCh(t) + cw + sw, kCh(t) + cw - sw); GU.uFlush.value = kFl(t); GU.uJig.value.set(sw * .6, -cw * .6, 0);
+  // the tip of a beak travelling under the skin of a cheek
+  const pk = pulse(t, 9.04, 9.16, 9.54, 9.68) + pulse(t, 11.08, 11.18, 11.32, 11.42) + pulse(t, 11.50, 11.60, 11.92, 12.04), side = t > 11 && t < 11.46 ? -1 : 1, ps = t < 11 ? sst(9.1, 9.6, t) : sst(11.5, 12, t);
+  GU.uPk.value.set(side * mix(.98, .72, ps), mix(-.52, -.12, ps) + .05 * Math.sin(t * 23), 1.05, pk * .40);
+  _z.set(1 + sq * .5, 1 - sq, 1 + sq * .5); pigHead.quaternion.copy(G0.q); pigHead.scale.copy(_z); pigHead.position.copy(PIV).multiply(_z).negate().applyQuaternion(G0.q).add(PIV);
+  rotVec(_q3.copy(_i).multiply(G2.q), _w).multiplyScalar(1.7);
+  ears.forEach((e, i) => { EU.uE.value[i].copy(_w).applyQuaternion(_q3.copy(e.quaternion).invert()); EU.uEb.value.setComponent(i, 1.0 - 1.9 * pulse(t, 7.6, 7.64, 7.95, 8.2) + ring(t, 8.15, 3.2, 3.6) * .9 + Math.sin(t * 2.2 + i * 2) * .06 + (op ? -1.6 * Math.exp(-u2 * 3) : 0) + pulse(t, 9.06, 9.12, 9.2, 9.4) * -.35); });
+  poseLegs(t, pulse(t, 7.6, 7.65, 8.0, 8.45) + (op ? sst(0, .1, u2) : 0));
+  pig.updateMatrixWorld(true); _i.copy(pig.quaternion).multiply(G0.q).invert();
+  const us = pUs(t), lid = pLid(t) * blink(t, 8.58) * blink(t, 9.66) * blink(t, 11.0); pigEyes.pupil(.34 - .13 * pulse(t, 9.1, 9.2, 9.5, 9.7) - .14 * pulse(t, 11.1, 11.8, 12.2, 12.3));
+  for (const e of pigEyes) { e.g.getWorldPosition(_w); _w.sub(cam.position).negate().normalize().applyQuaternion(_i); _y.set(t > 11.7 ? -e.sd * .55 : pX(t), pYy(t), .8).normalize(); _w.multiplyScalar(us).addScaledVector(_y, 1 - us); poseEye(e, _w, lid, 1 + .16 * pulse(t, 11.1, 11.9, 12.2, 12.26) + .06 * pulse(t, 9.1, 9.2, 9.5, 9.7), .22, mix(.55, .80, us)); }
+}
+
+const kFS = K([12.25, .30], [12.40, .50, 'o'], [13.05, 1.06], [13.25, .97], [13.5, 1]), kFY = K([12.25, 1.5], [12.45, 1.75, 'o'], [12.75, .45], [12.98, -.45], [13.25, -.35], [13.55, 0]), kFZ = K([12.25, 2.3], [12.5, 6.4, 'o'], [13.1, .6], [13.4, 0]);
+function camera(t) {
+  let sx = 0, sy = 0; for (const [k, a] of [[.88, .09], [1.1, .06], [3.02, .12], [6.62, .05], [6.86, .06], [7.1, .08], [HIC, .42], [8.05, .16], [HIC2, .46], [13.18, .10]]) { sx += ring(t, k, 9, 8) * a; sy += ring(t, k + .012, 11, 8) * a; }
+  const a = innerWidth / innerHeight, D = kD(t), tx = kTX(t) + sx, ty = kTY(t) + sy, d6 = t / LOOP * 6.28318;
+  cam.fov = 2 * Math.atan(Math.tan(14.5 * DEG) * Math.max(1, .4621 / a)) / DEG; cam.aspect = a;
+  cam.position.set(tx + .28 + Math.sin(d6 * 2) * .10, ty + .30 + Math.sin(d6 * 3 + 1) * .06, D); cam.up.set(Math.sin(d6) * .006 + sx * .05, 1, 0); cam.lookAt(tx, ty, 0); cam.updateProjectionMatrix(); cam.updateMatrixWorld();
+  const r = kSR(t); aimSun(tx, ty - .3, r > 9 ? 0 : -.4, r);
+}
+function update(t) {
+  U.uT.value = t; camera(t);
+  const bird = t < 8.7 || t >= HIC2, hog = t >= HIC - .02 && t < 13.35; pel.visible = bird; pig.visible = hog;
+  if (bird) {
+    pel.scale.setScalar(1); pel.position.set(0, 0, 0); pel.rotation.set(0, 0, 0);
+    if (t > HIC && t < 9) { const u = slow(t - HIC); pel.position.set(-.3 * u, 1.2 * u - 74 * u * u, -9.5 * sst(0, .5, u)); pel.rotation.x = -.5 * sst(0, .5, u); }
+    else if (t >= HIC2) { const u = HIC2 + slow(t - HIC2); pel.scale.setScalar(kFS(u)); pel.position.set(.12 * ring(t, HIC2, 1.2, 3), kFY(u), kFZ(u)); pel.rotation.z = ring(t, 12.3, 1.3, 2.6) * .22; }
+    poseBird(t);
+  }
+  if (hog) posePig(t);
+}
+
+/* ---- who throws what, when */
+drops(16, .89, [.5, -2.6, 2.2], .35, [.6, .3, .9], .8, 2.5, 6, .8); feathers(7, .90, [.1, .5, .3], .6, [.1, .8, .5], .9, 1.5, 3.5, .55);
+drops(12, 1.11, [.2, -3.4, 2.0], .35, [.2, -.2, 1], .8, 2.5, 5, .8);
+drops(22, 3.03, [.8, -2.3, 2.0], .35, [.8, .4, .8], .8, 3, 7, .9); feathers(9, 3.04, [.2, .4, .3], .7, [.2, .8, .4], .9, 1.5, 4, .6);
+drops(16, 4.42, [-.7, -1.8, 2.6], .12, [-.9, .5, .4], .6, 2, 5, .7); drops(26, 5.84, [-.7, -1.8, 2.6], .12, [-.7, .5, .7], .9, 2, 6, .8); feathers(5, 6.1, [0, .8, .1], .6, [0, .7, .5], 1, 1.5, 3, .5);
+feathers(14, 6.9, [0, .4, -1.2], 1.2, [0, .8, .4], 1, 2, 6, .8);
+// HIC: the pig
+drops(150, HIC, [0, .6, 1.6], .9, 0, [34, 104], 9, 28, 1.8, 1, .08); clods(48, HIC + .01, [0, .5, 1.4], .9, 0, [40, 104], 10, 25, 1.6, 1); straws(120, HIC, [0, .6, 1.4], 1.0, 0, [38, 108], 12, 34, 1.7, 1);
+feathers(60, HIC, [0, .8, .2], 1.4, 0, [40, 110], 10, 27, 1.7, 1, [1.6, 2.6]); puffs(18, HIC, [0, .6, 1.6], .9, 0, [40, 100], 9, 20, 1.9, .13, 1);
+clods(12, 8.1, [0, -1.5, 3.0], 2.4, [0, .1, .5], 1, 3, 8, 1.3); straws(14, 8.1, [0, 1, 2.4], 2.6, [0, .3, .5], 1, 4, 10, 1.5);
+for (const [t, d] of [[9.93, 1], [10.16, -1], [10.38, 1], [10.6, -1]]) { clods(9, t, [d * 2.6, -.9, 3.0], .8, [d, .35, .25], .35, 6, 13, 1.3); drops(9, t, [d * .6, -.2, 4.4], .5, [d, .4, .3], .4, 6, 13, 1.5); straws(4, t, [d * 1.8, 2.2, 2.4], .8, [d, .6, .2], .4, 5, 10, 1.5); }
+// HIC: the pelican
+ringOf(150, HIC2, [0, 1.5, 2.6], .8, 58, 100, 12, 36, 2.0, [1.1, 1.9]); ringOf(90, HIC2, [0, 1.5, 1.6], 1, 92, 140, 10, 30, 2.1, [1.5, 2.4]); feathers(10, HIC2, [0, 1.5, 3], .8, [0, .2, .3], 1, 5, 14, 1.3, 1, [1.0, 1.7]);
+drops(130, HIC2, [0, 1.4, 3.0], .8, 0, [40, 104], 9, 28, 1.6, 1, .08); puffs(20, HIC2, [0, 1.5, 2.8], .8, 0, [42, 100], 9, 22, 2.1, .14, 1); straws(36, HIC2, [0, 1.4, 2.6], .8, 0, [45, 105], 10, 28, 1.6, 1); clods(20, HIC2, [0, 1.4, 2.6], .8, 0, [45, 105], 9, 22, 1.4, 1);
+feathers(16, 13.12, [0, .3, .2], 1.2, [0, .6, .1], 1, 2, 7, .6, 0, [1.3, 1.9]); drops(22, 13.19, [-1.4, -2.6, 3.0], .3, [-.2, .3, .7], .9, 2, 6, .8);
+const junk = new Group(); scene.add(junk);
+const mBits = flock(junk, new THREE.IcosahedronGeometry(1, 1), bitsM, bits, true), mFluff = flock(junk, quillG, featherM, fluff, true), mMist = flock(junk, new THREE.PlaneGeometry(2, 2), mistM, mist, false); mMist.renderOrder = 5;
+
+/* ------------------------------------------------------------------ clock */
+resize(Math.min(devicePixelRatio || 1, 2));
+update(0);
+
+/* the pelican starts as soon as his own shaders are built; the pig's are built and warmed up behind his back */
+const settle = () => { const gl = renderer.getContext(); renderer.setRenderTarget(null); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4)); };
+mMist.visible = false; head.remove(tuft);
+await renderer.compileAsync(pel, cam, scene); await renderer.compileAsync(junk, cam, scene);
+draw(); settle();
+document.body.appendChild(renderer.domElement); // until now the page itself was plain sky
+const backstage = new THREE.Scene(); let warm = []; head.add(tuft);
+renderer.compileAsync(pig, cam, scene).then(() => {
+  const seen = new Set();
+  for (const root of [pig, tuft, wingB, mMist]) root.traverse(o => { if (!o.material) return; const k = o.material.vertexShader + o.material.fragmentShader; if (!seen.has(k)) { seen.add(k); warm.push(o); } });
+  mMist.visible = true;
+});
+function warmOne() {
+  const o = warm.shift(), m = new Mesh(o.geometry, o.material); m.frustumCulled = false; m.layers.mask = o.layers.mask; backstage.clear(); backstage.add(m);
+  if (o.layers.mask === 2) { renderer.setRenderTarget(shRT); renderer.render(backstage, shCam); } else { renderer.setRenderTarget(rtMain); renderer.render(backstage, cam); }
+}
+
+const DPR = () => Math.min(devicePixelRatio || 1, 2, Math.sqrt(2.5e6 / (innerWidth * innerHeight)));
+let quality = 1, clock = 0, played = 0, last = 0;
+const HOLDS = [[.02, .8], [1.45, 1.8], [3.7, 4.3], [4.9, 5.2]]; // he stands still: a late shader cannot be noticed here
+const fit = () => resize(DPR() * quality);
+addEventListener('resize', fit); fit();
+renderer.domElement.addEventListener('webglcontextrestored', () => location.reload());
+/* keep it fluid: when frames run late try fewer pixels, and keep that only if it really helped
+   (a 30 Hz screen or recorder is not a slow machine) */
+let sum = 0, cnt = 0, before = 0, rest = 0;
+function tune(ms) {
+  if (rest > 0) { rest--; return; }
+  sum += ms; if (++cnt < 40) return;
+  const avg = sum / cnt; sum = cnt = 0;
+  if (before) { if (avg > before * .90) { quality /= .8; rest = 1e9; fit(); } before = 0; }
+  else if (avg > 21 && quality > .42) { before = avg; quality *= .8; rest = 6; fit(); }
+}
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = last ? Math.min((now - last) / 1000, 1) : 0; last = now; clock = (clock + dt) % LOOP; played += dt;
+  if (dt > 0 && dt < .2 && !warm.length) tune(dt * 1000);
+  if (warm.length && (played > 6 || HOLDS.some(h => clock > h[0] && clock < h[1]))) warmOne();
+  update(clock); draw();
+}
+
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
