@@ -1,0 +1,1869 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#fd923a">
+<title>Swish</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #fd923a; }
+  body { display: grid; place-items: center; background: linear-gradient(#fd9541, #fc8f33); }
+  canvas { display: block; touch-action: none; }
+</style>
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.min.js" crossorigin>
+</head>
+<body>
+<canvas id="c" role="img" aria-label="A polar bear irons a raisin, a pug and a big heap of wrinkles with a penguin, until the penguin irons with the bear"></canvas>
+<script type="module">
+const RIG = {hips: [0, 0.8, 0], spine: [0, 1.0, 0], neck: [0, 1.66, 0.02], head: [0, 1.92, 0.1], face: [0, 2.0, 0.15], faceScale: 1.12, shoulder: [0.37, 1.5, 0.02], elbow: [0.56, 1.2, 0.16], wrist: [0.48, 0.98, 0.46]};
+/* ------------------------------------------------------------------ *
+ *  THE SCULPTOR: runs in a worker while three.js is still on its way.
+ *  Every body is a handful of soft volumes melted together (signed
+ *  distances), meshed, relaxed onto the surface, and given bone
+ *  weights, baked occlusion and combed fur.
+ * ------------------------------------------------------------------ */
+function sculptor() {
+  const { sqrt, abs, min, max, sin, cos, exp, pow, floor, ceil, PI, hypot, atan2 } = Math;
+  const clamp = (x, a = 0, b = 1) => (x < a ? a : x > b ? b : x);
+  const mix = (a, b, t) => a + (b - a) * t;
+  const sstep = (a, b, x) => { x = clamp((x - a) / (b - a)); return x * x * (3 - 2 * x); };
+  const random = s => () => {
+    s = (s + 0x6d2b79f5) | 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const add = (a, b, s = 1) => [a[0] + b[0] * s, a[1] + b[1] * s, a[2] + b[2] * s];
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const norm = a => { const l = hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+
+  // ---- gradient noise ------------------------------------------------
+  const perm = new Uint8Array(512);
+  {
+    const r = random(11), p = Array.from({ length: 256 }, (_, i) => i);
+    for (let i = 255; i > 0; i--) { const j = floor(r() * (i + 1)); [p[i], p[j]] = [p[j], p[i]]; }
+    for (let i = 0; i < 512; i++) perm[i] = p[i & 255];
+  }
+  const gr = (h, x, y, z) => {
+    h &= 15;
+    const u = h < 8 ? x : y, v = h < 4 ? y : h === 12 || h === 14 ? x : z;
+    return (h & 1 ? -u : u) + (h & 2 ? -v : v);
+  };
+  function noise(x, y, z) {
+    const xi = floor(x), yi = floor(y), zi = floor(z);
+    const X = xi & 255, Y = yi & 255, Z = zi & 255;
+    x -= xi; y -= yi; z -= zi;
+    const u = x * x * x * (x * (x * 6 - 15) + 10), v = y * y * y * (y * (y * 6 - 15) + 10), w = z * z * z * (z * (z * 6 - 15) + 10);
+    const A = perm[X] + Y, B = perm[X + 1] + Y;
+    const AA = perm[A] + Z, AB = perm[A + 1] + Z, BA = perm[B] + Z, BB = perm[B + 1] + Z;
+    return mix(
+      mix(mix(gr(perm[AA], x, y, z), gr(perm[BA], x - 1, y, z), u), mix(gr(perm[AB], x, y - 1, z), gr(perm[BB], x - 1, y - 1, z), u), v),
+      mix(mix(gr(perm[AA + 1], x, y, z - 1), gr(perm[BA + 1], x - 1, y, z - 1), u), mix(gr(perm[AB + 1], x, y - 1, z - 1), gr(perm[BB + 1], x - 1, y - 1, z - 1), u), v), w);
+  }
+  // soft rolls with tight creases between them, the way loose skin lies
+  const roll = (n, p = 0.55) => pow(min(1, abs(n) * 2.1), p);
+
+  // ---- frames: local axes for heads, paws ... -------------------------
+  const ID = { o: [0, 0, 0], x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1], s: 1 };
+  const pt = (M, p) => [0, 1, 2].map(i => M.o[i] + M.s * (M.x[i] * p[0] + M.y[i] * p[1] + M.z[i] * p[2]));
+  const vc = (M, p) => [0, 1, 2].map(i => M.x[i] * p[0] + M.y[i] * p[1] + M.z[i] * p[2]);
+  const euler = (rx, ry, rz) => { // columns of Ry * Rx * Rz
+    const f = v => {
+      let [x, y, z] = v;
+      [x, y] = [x * cos(rz) - y * sin(rz), x * sin(rz) + y * cos(rz)];
+      [y, z] = [y * cos(rx) - z * sin(rx), y * sin(rx) + z * cos(rx)];
+      [x, z] = [x * cos(ry) + z * sin(ry), -x * sin(ry) + z * cos(ry)];
+      return [x, y, z];
+    };
+    return [f([1, 0, 0]), f([0, 1, 0]), f([0, 0, 1])];
+  };
+  const frame = (o, rx = 0, ry = 0, rz = 0, s = 1) => { const [x, y, z] = euler(rx, ry, rz); return { o, x, y, z, s }; };
+
+  // ---- a body made of soft volumes -------------------------------------
+  const S = 20;
+  class Body {
+    constructor() { this.v = []; this.M = ID; this.bone = 0; }
+    at(M, bone) { this.M = M; if (bone !== undefined) this.bone = bone; return this; }
+    ball(c, r, k = 0.08, o = {}) {
+      const M = this.M, [ex, ey, ez] = euler(...(o.rot || [0, 0, 0]));
+      this.v.push({ t: 0, a: pt(M, c), r: r.map(q => q * M.s), ax: [vc(M, ex), vc(M, ey), vc(M, ez)], k: k * M.s, bone: this.bone, ...o, flow: o.flow && vc(M, o.flow) });
+      return this;
+    }
+    limb(a, b, r1, r2, k = 0.08, o = {}) {
+      const M = this.M, A = pt(M, a), B = pt(M, b), z = norm(add(B, A, -1));
+      const hint = o.hint ? vc(M, o.hint) : M.z;
+      const x = norm(cross(abs(dot(hint, z)) > 0.95 ? M.x : hint, z)), y = cross(z, x);
+      this.v.push({ t: 1, a: A, b: B, r: [r1 * M.s, r2 * M.s, hypot(...add(B, A, -1))], ax: [x, y, z], k: k * M.s, bone: this.bone, ...o, flow: o.flow ? vc(M, o.flow) : z });
+      return this;
+    }
+    both(fn) { for (const s of [1, -1]) fn(s); return this; }
+    seal() {
+      const n = this.v.length, T = (this.T = new Float64Array(n * S));
+      this.K = new Float64Array(n); this.sub = new Uint8Array(n); this.n = n;
+      this.all = Int32Array.from({ length: n }, (_, i) => i);
+      this.v.forEach((p, i) => {
+        const o = i * S;
+        this.K[i] = p.k; this.sub[i] = p.sub ? 1 : 0;
+        T[o] = p.t; T.set(p.a, o + 1);
+        if (p.t === 0) {
+          T.set(p.ax[0], o + 4); T.set(p.ax[1], o + 7); T.set(p.ax[2], o + 10);
+          T.set(p.r.map(r => 1 / r), o + 13); T[o + 16] = min(...p.r);
+        } else {
+          const d = add(p.b, p.a, -1);
+          T.set(d, o + 4); T[o + 7] = 1 / dot(d, d); T[o + 8] = p.r[0]; T[o + 9] = p.r[1] - p.r[0];
+        }
+      });
+      return this;
+    }
+    one(i, x, y, z) {
+      const T = this.T, o = i * S;
+      x -= T[o + 1]; y -= T[o + 2]; z -= T[o + 3];
+      if (T[o] === 0) {
+        const a = (x * T[o + 4] + y * T[o + 5] + z * T[o + 6]) * T[o + 13];
+        const b = (x * T[o + 7] + y * T[o + 8] + z * T[o + 9]) * T[o + 14];
+        const c = (x * T[o + 10] + y * T[o + 11] + z * T[o + 12]) * T[o + 15];
+        const k0 = sqrt(a * a + b * b + c * c);
+        const p = a * T[o + 13], q = b * T[o + 14], r = c * T[o + 15];
+        const k1 = sqrt(p * p + q * q + r * r);
+        return k1 > 1e-7 ? (k0 * (k0 - 1)) / k1 : -T[o + 16];
+      }
+      const dx = T[o + 4], dy = T[o + 5], dz = T[o + 6];
+      const h = clamp((x * dx + y * dy + z * dz) * T[o + 7]);
+      x -= dx * h; y -= dy * h; z -= dz * h;
+      return sqrt(x * x + y * y + z * z) - T[o + 8] - T[o + 9] * h;
+    }
+    d(L, x, y, z) {
+      let d = 1e3;
+      for (let j = 0; j < L.length; j++) {
+        const i = L[j], e = this.one(i, x, y, z), k = this.K[i];
+        if (this.sub[i]) { const h = max(k - abs(d + e), 0) / k; d = max(d, -e) + h * h * k * 0.25; }
+        else { const h = max(k - abs(d - e), 0) / k; d = min(d, e) - h * h * k * 0.25; }
+      }
+      if (this.cut) d = this.cut(d, x, y, z);
+      return d;
+    }
+    grad(L, x, y, z, e, out) {
+      const a = this.d(L, x + e, y - e, z - e), b = this.d(L, x - e, y - e, z + e), c = this.d(L, x - e, y + e, z - e), d = this.d(L, x + e, y + e, z + e);
+      let gx = a - b - c + d, gy = -a - b + c + d, gz = -a + b - c + d;
+      const l = sqrt(gx * gx + gy * gy + gz * gz) || 1;
+      out[0] = gx / l; out[1] = gy / l; out[2] = gz / l;
+    }
+    near(x, y, z, rad) { // which volumes can matter inside this little cell of space?
+      const e = [], n = this.n; let m = 1e9;
+      for (let i = 0; i < n; i++) { e[i] = this.one(i, x, y, z); if (!this.sub[i] && e[i] < m) m = e[i]; }
+      const L = [];
+      for (let i = 0; i < n; i++) if (this.sub[i] ? e[i] < rad * 1.4 + this.K[i] : e[i] < m + rad * 2.8 + this.K[i]) L.push(i);
+      return Int32Array.from(L);
+    }
+    onto(L, p, times = 3, e = 0.004) { // slide a point onto the surface
+      const g = [0, 0, 0];
+      for (let q = 0; q < times; q++) {
+        const d = this.d(L, p[0], p[1], p[2]);
+        this.grad(L, p[0], p[1], p[2], e, g);
+        p[0] -= g[0] * d; p[1] -= g[1] * d; p[2] -= g[2] * d;
+      }
+      return g;
+    }
+    ao(L, p, n, reach = 0.22) {
+      let o = 0, w = 1;
+      for (let i = 1; i <= 5; i++) {
+        const h = (reach * i * i) / 25 + 0.004;
+        o += max(0, h - this.d(L, p[0] + n[0] * h, p[1] + n[1] * h, p[2] + n[2] * h)) / h * w;
+        w *= 0.82;
+      }
+      return clamp(1 - o * 0.33, 0.12, 1);
+    }
+
+    mesh(h) { // surface nets on a sparse grid
+      this.seal();
+      let lo = [1e9, 1e9, 1e9], hi = [-1e9, -1e9, -1e9];
+      for (const p of this.v) {
+        if (p.sub) continue;
+        const r = p.t ? max(p.r[0], p.r[1]) : max(...p.r);
+        for (const q of p.t ? [p.a, p.b] : [p.a]) for (let i = 0; i < 3; i++) { lo[i] = min(lo[i], q[i] - r); hi[i] = max(hi[i], q[i] + r); }
+      }
+      const B = 8, N = [0, 1, 2].map(i => ceil((hi[i] - lo[i] + 6 * h) / h / B) * B);
+      lo = lo.map(q => q - 3 * h);
+      const [nx, ny, nz] = N, sx = nx + 1, sxy = sx * (ny + 1);
+      const F = new Float32Array(sxy * (nz + 1)).fill(1), I = new Int32Array(nx * ny * nz).fill(-1);
+      const rad = B * h * 0.8661, blocks = [];
+      for (let k = 0; k < nz; k += B) for (let j = 0; j < ny; j += B) for (let i = 0; i < nx; i += B) {
+        const c = [lo[0] + (i + B / 2) * h, lo[1] + (j + B / 2) * h, lo[2] + (k + B / 2) * h];
+        const d = this.d(this.all, ...c);
+        if (abs(d) < rad * 1.45) blocks.push({ i, j, k, L: this.near(...c, rad) });
+        else if (d < 0) for (let c2 = 0; c2 <= B; c2++) for (let b = 0; b <= B; b++) F.fill(-1, i + (j + b) * sx + (k + c2) * sxy, i + (j + b) * sx + (k + c2) * sxy + B + 1);
+      }
+      for (const { i, j, k, L } of blocks) for (let c = 0; c <= B; c++) for (let b = 0; b <= B; b++) for (let a = 0; a <= B; a++)
+        F[i + a + (j + b) * sx + (k + c) * sxy] = this.d(L, lo[0] + (i + a) * h, lo[1] + (j + b) * h, lo[2] + (k + c) * h);
+
+      const pos = [], own = [];
+      const off = [0, 1, sx, sx + 1, sxy, sxy + 1, sxy + sx, sxy + sx + 1];
+      const E = [[0, 1], [2, 3], [4, 5], [6, 7], [0, 2], [1, 3], [4, 6], [5, 7], [0, 4], [1, 5], [2, 6], [3, 7]];
+      blocks.forEach((bl, bi) => {
+        for (let c = bl.k; c < bl.k + B; c++) for (let b = bl.j; b < bl.j + B; b++) for (let a = bl.i; a < bl.i + B; a++) {
+          const f = a + b * sx + c * sxy;
+          let m = 0;
+          for (let q = 0; q < 8; q++) if (F[f + off[q]] < 0) m++;
+          if (m === 0 || m === 8) continue;
+          let x = 0, y = 0, z = 0, n = 0;
+          for (const [p, q] of E) {
+            const u = F[f + off[p]], v = F[f + off[q]];
+            if (u < 0 === v < 0) continue;
+            const t = u / (u - v);
+            x += (p & 1) + t * ((q & 1) - (p & 1)); y += ((p >> 1) & 1) + t * (((q >> 1) & 1) - ((p >> 1) & 1)); z += (p >> 2) + t * ((q >> 2) - (p >> 2)); n++;
+          }
+          I[a + b * nx + c * nx * ny] = own.length;
+          own.push(bi);
+          pos.push(lo[0] + (a + x / n) * h, lo[1] + (b + y / n) * h, lo[2] + (c + z / n) * h);
+        }
+      });
+      const idx = [], nxy = nx * ny;
+      const quad = (a, b, c, d, flip) => {
+        if (a < 0 || b < 0 || c < 0 || d < 0) return;
+        if (flip) idx.push(a, c, b, a, d, c); else idx.push(a, b, c, a, c, d);
+      };
+      for (const bl of blocks) for (let c = max(1, bl.k); c < bl.k + B; c++) for (let b = max(1, bl.j); b < bl.j + B; b++) for (let a = max(1, bl.i); a < bl.i + B; a++) {
+        const g = a + b * nx + c * nxy;
+        if (I[g] < 0) continue;
+        const f = a + b * sx + c * sxy, s = F[f] < 0;
+        if (s !== F[f + 1] < 0) quad(I[g], I[g - nx], I[g - nx - nxy], I[g - nxy], !s);
+        if (s !== F[f + sx] < 0) quad(I[g], I[g - nxy], I[g - nxy - 1], I[g - 1], !s);
+        if (s !== F[f + sxy] < 0) quad(I[g], I[g - 1], I[g - 1 - nx], I[g - nx], !s);
+      }
+      const n = own.length, P = new Float32Array(pos), Nn = new Float32Array(n * 3), ao = new Float32Array(n);
+      const wide = blocks.map(b => this.near(lo[0] + (b.i + 4) * h, lo[1] + (b.j + 4) * h, lo[2] + (b.k + 4) * h, rad + 0.1));
+      for (let i = 0; i < n; i++) {
+        const L = blocks[own[i]].L, p = [P[i * 3], P[i * 3 + 1], P[i * 3 + 2]];
+        this.onto(L, p, 2, h * 0.5);
+        P.set(p, i * 3);
+        const g = [0, 0, 0];
+        this.grad(L, p[0], p[1], p[2], h * 0.35, g);
+        Nn.set(g, i * 3);
+        ao[i] = this.ao(wide[own[i]], p, g);
+      }
+      return { pos: P, nor: Nn, idx: new Uint32Array(idx), ao, lists: i => blocks[own[i]].L, n };
+    }
+
+    share(L, p, s = 0.035) { // how much each volume owns this point
+      let m = 1e9;
+      const e = [];
+      for (let j = 0; j < L.length; j++) { e[j] = this.sub[L[j]] ? 1e3 : this.one(L[j], ...p); m = min(m, e[j]); }
+      let t = 0;
+      const w = e.map(d => { const q = d > 100 ? 0 : exp(-(d - m) / s); t += q; return q; });
+      return w.map(q => q / t);
+    }
+    bones(mesh, s) {
+      const si = new Uint8Array(mesh.n * 4), sw = new Float32Array(mesh.n * 4);
+      for (let i = 0; i < mesh.n; i++) {
+        const L = mesh.lists(i), w = this.share(L, [mesh.pos[i * 3], mesh.pos[i * 3 + 1], mesh.pos[i * 3 + 2]], s), b = {};
+        w.forEach((q, j) => { const k = this.v[L[j]].bone; b[k] = (b[k] || 0) + q; });
+        const top = Object.entries(b).sort((x, y) => y[1] - x[1]).slice(0, 4), t = top.reduce((a, c) => a + c[1], 0);
+        top.forEach(([k, q], j) => { si[i * 4 + j] = +k; sw[i * 4 + j] = q / t; });
+      }
+      mesh.skinIndex = si; mesh.skinWeight = sw;
+      return mesh;
+    }
+  }
+
+  function meshNormals(pos, idx) {
+    const n = new Float32Array(pos.length);
+    for (let i = 0; i < idx.length; i += 3) {
+      const a = idx[i] * 3, b = idx[i + 1] * 3, c = idx[i + 2] * 3;
+      const ux = pos[b] - pos[a], uy = pos[b + 1] - pos[a + 1], uz = pos[b + 2] - pos[a + 2];
+      const vx = pos[c] - pos[a], vy = pos[c + 1] - pos[a + 1], vz = pos[c + 2] - pos[a + 2];
+      const x = uy * vz - uz * vy, y = uz * vx - ux * vz, z = ux * vy - uy * vx;
+      for (const q of [a, b, c]) { n[q] += x; n[q + 1] += y; n[q + 2] += z; }
+    }
+    for (let i = 0; i < n.length; i += 3) { const l = hypot(n[i], n[i + 1], n[i + 2]) || 1; n[i] /= l; n[i + 1] /= l; n[i + 2] /= l; }
+    return n;
+  }
+
+  // ---- fur: strands rooted in the skin, combed and clumped --------------
+  function fur(body, mesh, count, seed, { keep, long, flow }) {
+    const { pos, nor, idx } = mesh, r = random(seed), T = idx.length / 3, acc = new Float64Array(T);
+    let sum = 0;
+    const len = new Float32Array(mesh.n), fl = new Float32Array(mesh.n * 3), g = [0, 0, 0];
+    for (let i = 0; i < mesh.n; i++) {
+      const L = mesh.lists(i), p = [pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]], n = [nor[i * 3], nor[i * 3 + 1], nor[i * 3 + 2]];
+      const w = body.share(L, p, 0.03);
+      let l = 0, f = [0, 0, 0];
+      w.forEach((q, j) => { const v = body.v[L[j]]; l += q * (v.fur ?? 0.05); if (v.flow) f = add(f, v.flow, q); });
+      if (flow) f = flow(p, n, f);
+      f = norm(add(f, n, -dot(f, n)));
+      if (long) l = long(p, n, l);
+      len[i] = keep && !keep(p, n) ? 0 : l;
+      fl.set(f, i * 3);
+    }
+    for (let t = 0; t < T; t++) {
+      const a = idx[t * 3], b = idx[t * 3 + 1], c = idx[t * 3 + 2], l = (len[a] + len[b] + len[c]) / 3;
+      const u = [0, 1, 2].map(i => pos[b * 3 + i] - pos[a * 3 + i]), v = [0, 1, 2].map(i => pos[c * 3 + i] - pos[a * 3 + i]);
+      sum += l > 0.002 && len[a] && len[b] && len[c] ? hypot(...cross(u, v)) * clamp(0.05 / l, 0.75, 4.2) : 0;
+      acc[t] = sum;
+    }
+    const root = new Float32Array(count * 3), up = new Float32Array(count * 3), dir = new Float32Array(count * 3), misc = new Float32Array(count * 4);
+    const si = new Uint8Array(count * 4), sw = new Float32Array(count * 4), CL = 0.042;
+    let t = 0;
+    for (let n0 = 0; n0 < count; n0++) {
+      const i = (n0 * 7919) % count, goal = ((n0 + r()) / count) * sum;
+      while (t < T - 1 && acc[t] < goal) t++;
+      const ia = idx[t * 3], ib = idx[t * 3 + 1], ic = idx[t * 3 + 2];
+      let a = sqrt(r()), b = r(); const wa = 1 - a, wb = a * (1 - b), wc = a * b;
+      const mixAt = (A, k) => A[ia * 3 + k] * wa + A[ib * 3 + k] * wb + A[ic * 3 + k] * wc;
+      const p = [mixAt(pos, 0), mixAt(pos, 1), mixAt(pos, 2)], n = norm([mixAt(nor, 0), mixAt(nor, 1), mixAt(nor, 2)]);
+      const f = [mixAt(fl, 0), mixAt(fl, 1), mixAt(fl, 2)];
+      const l = (len[ia] * wa + len[ib] * wb + len[ic] * wc) * (0.72 + 0.5 * r());
+      // tips lean towards a clump centre
+      const cx = floor(p[0] / CL), cy = floor(p[1] / CL), cz = floor(p[2] / CL);
+      let bd = 1e9, bc = p;
+      for (let q = 0; q < 27; q++) {
+        const X = cx + (q % 3) - 1, Y = cy + (floor(q / 3) % 3) - 1, Z = cz + floor(q / 9) - 1;
+        const h1 = perm[(perm[(perm[X & 255] + Y) & 255] + Z) & 255], h2 = perm[h1], h3 = perm[h2];
+        const c = [(X + h1 / 255) * CL, (Y + h2 / 255) * CL, (Z + h3 / 255) * CL], d = (c[0] - p[0]) ** 2 + (c[1] - p[1]) ** 2 + (c[2] - p[2]) ** 2;
+        if (d < bd) { bd = d; bc = c; }
+      }
+      let tw = add(bc, p, -1); tw = add(tw, n, -dot(tw, n));
+      const wig = 0.32, j = [noise(p[0] * 9, p[1] * 9, p[2] * 9), noise(p[1] * 9 + 40, p[2] * 9, p[0] * 9), noise(p[2] * 9 + 80, p[0] * 9, p[1] * 9)];
+      let d = add(add(f, j, 0.75), [r() - 0.5, r() - 0.5, r() - 0.5], wig);
+      d = norm(add(d, n, -dot(d, n)));
+      d = add(d, tw, min(1, 0.62 / (l + 0.01)));
+      root.set(add(p, n, -0.004), i * 3); up.set(n, i * 3); dir.set(d.map(q => q * l), i * 3);
+      const ao = mesh.ao[ia] * wa + mesh.ao[ib] * wb + mesh.ao[ic] * wc;
+      misc.set([r(), l, ao, noise(p[0] * 5 + 9, p[1] * 5, p[2] * 5)], i * 4);
+      if (mesh.skinIndex) { const q = wa > wb && wa > wc ? ia : wb > wc ? ib : ic; for (let k = 0; k < 4; k++) { si[i * 4 + k] = mesh.skinIndex[q * 4 + k]; sw[i * 4 + k] = mesh.skinWeight[q * 4 + k]; } }
+    }
+    return { root, up, dir, misc, skinIndex: si, skinWeight: sw, count };
+  }
+
+  const smax = (a, b, k) => { const h = max(k - abs(a - b), 0) / k; return max(a, b) + h * h * k * 0.25; };
+  const look = (o, dir, up = [0, 1, 0], s = 1) => { const z = norm(dir), x = norm(cross(up, z)); return { o, x, y: cross(z, x), z, s }; };
+  const local = (M, p) => { const q = add(p, M.o, -1); return [dot(q, M.x) / M.s, dot(q, M.y) / M.s, dot(q, M.z) / M.s]; };
+
+  // ================= polar bear =================
+  function bearHead(B, M, bone) {
+    B.at(M, bone)
+      .ball([0, 0.07, 0], [0.225, 0.195, 0.235], 0.09, { fur: 0.034 })
+      .ball([0, -0.03, -0.07], [0.215, 0.2, 0.2], 0.1, { fur: 0.05 })
+      .both(s => B.ball([s * 0.125, -0.02, 0.06], [0.125, 0.12, 0.135], 0.07, { fur: 0.042 }))
+      .limb([0, 0.0, 0.14], [0, -0.03, 0.365], 0.132, 0.092, 0.07, { fur: 0.018 })
+      .limb([0, 0.085, 0.14], [0, 0.034, 0.375], 0.07, 0.05, 0.06, { fur: 0.017 })
+      .limb([0, -0.085, 0.1], [0, -0.108, 0.315], 0.105, 0.06, 0.03, { fur: 0.018 })
+      .both(s => B.ball([s * 0.092, 0.128, 0.16], [0.06, 0.032, 0.05], 0.05, { fur: 0.02 }))
+      .both(s => B.ball([s * 0.182, 0.235, -0.05], [0.075, 0.082, 0.04], 0.04, { fur: 0.03, rot: [0, s * 0.35, -s * 0.3], flow: [s * 0.5, 1, 0] }))
+      .both(s => B.ball([s * 0.192, 0.242, -0.004], [0.045, 0.05, 0.032], 0.02, { sub: 1, rot: [0, s * 0.35, -s * 0.3] }))
+      .both(s => B.ball([s * 0.1, 0.058, 0.224], [0.032, 0.03, 0.03], 0.04, { sub: 1 }));
+  }
+  const headFlow = M => (p, n, f) => { // hair streams away from the nose
+    const q = local(M, p), w = sstep(0.52, 0.34, hypot(...q));
+    return w > 0 ? add(f.map(v => v * (1 - w)), norm(vc(M, [q[0], q[1] + 0.02, q[2] - 0.52])), w) : f;
+  };
+  const lips = (B, M) => [1, -1].map(s => Array.from({ length: 19 }, (_, i) => {
+    const t = i / 18, a = mix(PI / 2, 1.02, t), y = -0.066 + 0.04 * t * t * t, d = [s * cos(a), 0, sin(a)];
+    let r = 0.62;
+    for (let q = 0; q < 60; q++) r -= B.d(B.all, ...pt(M, [d[0] * r, y, 0.08 + d[2] * r])) * 0.7 / M.s;
+    return [d[0] * (r + 0.001), y, 0.08 + d[2] * (r + 0.001)];
+  }));
+  function pawOn(B, M, bone) {
+    B.at(M, bone).ball([0, 0, 0.07], [0.115, 0.08, 0.13], 0.06, { fur: 0.026 });
+    for (const [x, z] of [[-0.078, 0.158], [-0.027, 0.182], [0.027, 0.182], [0.078, 0.158]]) B.ball([x, -0.012, z], [0.033, 0.042, 0.05], 0.022, { fur: 0.016 });
+  }
+
+  function bear() {
+    const R = RIG, B = new Body(), M = frame(R.face, 0, 0, 0, R.faceScale);
+    B.at(ID, 0)
+      .ball([0, 0.78, 0], [0.47, 0.45, 0.42], 0.14, { fur: 0.062, flow: [0, -1, 0] })
+      .both(s => B.limb([s * 0.24, 0.62, 0.02], [s * 0.27, 0.3, 0.06], 0.25, 0.185, 0.1, { fur: 0.058 })
+        .ball([s * 0.28, 0.09, 0.15], [0.155, 0.095, 0.235], 0.07, { fur: 0.03, flow: [0, -0.2, 1] }));
+    B.at(ID, 1)
+      .ball([0, 1.07, 0.05], [0.5, 0.46, 0.43], 0.14, { fur: 0.062, flow: [0, -1, 0] })
+      .ball([0, 1.4, 0.01], [0.43, 0.38, 0.35], 0.14, { fur: 0.06, flow: [0, -1, 0.1] })
+      .both(s => B.ball([s * 0.27, 1.53, -0.01], [0.2, 0.19, 0.2], 0.12, { fur: 0.058, flow: [s * 0.5, -1, 0] }));
+    B.at(ID, 2).limb([0, 1.9, 0.1], [0, 1.58, 0.0], 0.235, 0.295, 0.12, { fur: 0.058 });
+    bearHead(B, M, 3);
+    B.both(s => {
+      const m = q => [q[0] * s, q[1], q[2]], b = s > 0 ? 4 : 7, sh = m(R.shoulder), el = m(R.elbow), wr = m(R.wrist);
+      B.at(ID, b).limb(sh, el, 0.17, 0.135, 0.08, { fur: 0.056 });
+      B.at(ID, b + 1).limb(el, wr, 0.135, 0.1, 0.05, { fur: 0.054 });
+      pawOn(B, look(wr, add(wr, el, -1)), b + 2);
+    });
+    const mesh = B.bones(B.mesh(0.0155), 0.05);
+    const strands = fur(B, mesh, 118000, 5, {
+      keep: (p, n) => n[2] > -0.62 && !(p[1] < 0.55 && n[2] < -0.1),
+      flow: headFlow(M),
+    });
+    return { mesh, strands, lips: lips(B, M) };
+  }
+
+  function bearIron() { // flat out, arms pinned, chin up: a very large iron
+    const B = new Body(), M = { o: [1.0, 0.61, 0], x: [0, 0, -1], y: [0, 1, 0], z: [1, 0, 0], s: RIG.faceScale };
+    B.at(ID, 0)
+      .ball([-0.36, 0.38, 0], [0.47, 0.35, 0.42], 0.14, { fur: 0.06, flow: [-1, 0, 0] })
+      .ball([0.02, 0.38, 0], [0.5, 0.37, 0.45], 0.14, { fur: 0.06, flow: [-1, 0, 0] })
+      .ball([0.4, 0.39, 0], [0.42, 0.35, 0.4], 0.14, { fur: 0.06, flow: [-1, 0, 0] })
+      .limb([0.88, 0.54, 0], [0.58, 0.44, 0], 0.235, 0.29, 0.12, { fur: 0.056 });
+    bearHead(B, M, 0);
+    B.at(ID, 0).both(s => {
+      B.limb([0.5, 0.4, s * 0.38], [0.1, 0.33, s * 0.49], 0.165, 0.13, 0.08, { fur: 0.05 })
+        .limb([0.1, 0.33, s * 0.49], [-0.26, 0.29, s * 0.485], 0.13, 0.1, 0.05, { fur: 0.05 });
+      pawOn(B, look([-0.26, 0.29, s * 0.485], [-1, -0.05, 0.0]), 0);
+      B.at(ID, 0).limb([-0.52, 0.33, s * 0.21], [-0.9, 0.27, s * 0.215], 0.245, 0.17, 0.1, { fur: 0.056 })
+        .limb([-0.9, 0.27, s * 0.215], [-1.18, 0.22, s * 0.21], 0.17, 0.125, 0.06, { fur: 0.05 })
+        .ball([-1.31, 0.23, s * 0.21], [0.105, 0.19, 0.13], 0.06, { fur: 0.028, flow: [-1, 0, 0], rot: [0, 0, 0.25] });
+    });
+    B.cut = (d, x, y) => smax(d, 0.03 - y, 0.07);
+    const mesh = B.mesh(0.0165);
+    const strands = fur(B, mesh, 104000, 9, {
+      keep: (p, n) => n[1] > (p[0] > 0.1 ? -0.97 : -0.8) && !(n[2] < -0.75 && p[0] < 0.6),
+      long: (p, n, l) => l * mix(0.5, 1, sstep(0.04, 0.2, p[1])),
+      flow: headFlow(M),
+    });
+    return { mesh, strands, lips: lips(B, M) };
+  }
+
+  // ================= penguin =================
+  function finish(B, mesh, paint) {
+    mesh.head = new Float32Array(mesh.n);
+    for (let i = 0; i < mesh.n * 4; i++) if (mesh.skinIndex[i] === 1) mesh.head[i >> 2] += mesh.skinWeight[i];
+    delete mesh.skinIndex; delete mesh.skinWeight;
+    mesh.pat = new Float32Array(mesh.n * 2);
+    for (let i = 0; i < mesh.n; i++) mesh.pat.set(paint([mesh.pos[i * 3], mesh.pos[i * 3 + 1], mesh.pos[i * 3 + 2]]), i * 2);
+    return { mesh };
+  }
+  function penguinIron() { // x: straight ahead, belly flat on y = 0
+    const B = new Body();
+    B.at(ID, 0)
+      .ball([0, 0.155, 0], [0.34, 0.15, 0.17], 0.06)
+      .ball([0.16, 0.155, 0], [0.2, 0.142, 0.152], 0.06)
+      .ball([-0.2, 0.14, 0], [0.18, 0.115, 0.13], 0.06)
+      .limb([0.26, 0.17, 0], [0.4, 0.205, 0], 0.115, 0.1, 0.06)
+      .limb([-0.3, 0.13, 0], [-0.47, 0.095, 0], 0.07, 0.018, 0.05);
+    B.at(ID, 1).ball([0.43, 0.225, 0], [0.122, 0.106, 0.108], 0.05);
+    B.at(ID, 0).both(s => B.ball([-0.03, 0.18, s * 0.172], [0.235, 0.066, 0.021], 0.014, { rot: [s * 0.2, 0, 0.07] }));
+    B.cut = (d, x, y) => smax(d, 0.012 - y, 0.05);
+    const mesh = B.bones(B.mesh(0.0082), 0.04);
+    return finish(B, mesh, p => [
+      min(0.118 + 0.03 * sstep(0.1, 0.34, p[0]) - p[1], (0.37 - p[0]) * 0.8 + 0.25 * (0.1 - p[1])),
+      0.075 - hypot(p[0] - 0.33, (p[1] - 0.11) * 1.1),
+    ]);
+  }
+  function penguinUp() { // on its feet, flippers forward on its new iron
+    const B = new Body();
+    B.at(ID, 0)
+      .ball([0, 0.4, -0.01], [0.175, 0.33, 0.16], 0.06)
+      .ball([0, 0.28, 0.02], [0.188, 0.2, 0.175], 0.06)
+      .limb([0, 0.62, 0], [0, 0.76, 0.02], 0.13, 0.1, 0.06)
+      .limb([0, 0.15, -0.1], [0, 0.03, -0.25], 0.07, 0.02, 0.05);
+    B.at(ID, 1).ball([0, 0.815, 0.035], [0.108, 0.106, 0.122], 0.05);
+    B.both(s => {
+      const a = [s * 0.15, 0.61, 0.03], b = [s * 0.215, 0.4, 0.29], d = add(b, a, -1), M = look(add(a, d, 0.5), d, [s, 0.35, 0]);
+      B.at(M, s > 0 ? 2 : 3).ball([0, 0, 0], [0.062, 0.021, 0.19], 0.02);
+    });
+    const mesh = B.bones(B.mesh(0.0082), 0.035);
+    return finish(B, mesh, p => [
+      min(p[2] - 0.035 + 0.35 * (0.62 - p[1]) * 0.1 - 0.35 * max(0, abs(p[0]) - 0.1), 0.655 - p[1] - 0.6 * abs(p[0]) * abs(p[0]) * 4),
+      0.085 - hypot(p[0], (p[1] - 0.6) * 1.1),
+    ]);
+  }
+  function penguinFeet() {
+    const B = new Body().at(ID, 0);
+    B.both(s => {
+      const o = [s * 0.075, 0.018, 0];
+      B.limb([s * 0.07, 0.045, -0.05], o, 0.028, 0.024, 0.03);
+      for (const a of [-0.45, 0, 0.45]) B.limb(o, [s * 0.075 + sin(a + s * 0.12) * 0.105, 0.012, cos(a) * 0.105], 0.018, 0.012, 0.028);
+    });
+    return { mesh: B.mesh(0.006) };
+  }
+
+  // ================= pug / greyhound: the same dog, before and after =================
+  const PUG = {
+    rump: [[-0.17, 0.3, 0], [0.137, 0.128, 0.13], 0], loin: [[-0.02, 0.285, 0], [0.17, 0.135, 0.14], 0], chest: [[0.13, 0.3, 0], [0.145, 0.155, 0.147], 0],
+    neck: [[0.17, 0.36, 0], [0.245, 0.445, 0], 0.13, 0.122], head: [[0.27, 0.49, 0], 0, -0.86],
+    skull: [[0, 0.03, 0], [0.12, 0.11, 0.132]], cheek: [[0.05, -0.04, 0.062], [0.072, 0.062, 0.058]],
+    muzzle: [[0.05, -0.012, 0], [0.118, -0.02, 0], 0.068, 0.061], jaw: [[0.03, -0.058, 0], [0.1, -0.068, 0], 0.052, 0.043],
+    ear: [[-0.005, 0.088, 0.118], [0.046, 0.06, 0.016], [0.35, -0.3, -0.35]],
+    fore: [[[0.13, 0.25, 0.08], [0.14, 0.14, 0.092], [0.145, 0.045, 0.092], [0.166, 0.028, 0.092]], [0.068, 0.046, 0.038]], foreL: [0, 0, 0],
+    hind: [[[-0.17, 0.25, 0.078], [-0.125, 0.155, 0.095], [-0.195, 0.095, 0.092], [-0.18, 0.04, 0.092], [-0.158, 0.027, 0.092]], [0.088, 0.052, 0.036, 0.034]], hindL: [0, 0, 0],
+    pawR: [0.05, 0.028, 0.038],
+    tail: [[[-0.28, 0.37, 0], [-0.335, 0.44, 0.0], [-0.3, 0.49, 0.03], [-0.245, 0.455, 0.055]], [0.036, 0.032, 0.029, 0.024]],
+  };
+  const HOUND = {
+    rump: [[-0.35, 0.69, 0], [0.13, 0.11, 0.09], 0.2], loin: [[-0.11, 0.7, 0], [0.19, 0.078, 0.07], -0.1], chest: [[0.15, 0.61, 0], [0.2, 0.158, 0.092], 0.12],
+    neck: [[0.27, 0.7, 0], [0.47, 0.95, 0], 0.082, 0.052], head: [[0.525, 0.99, 0], -0.05, -0.3],
+    skull: [[0, 0.005, 0], [0.09, 0.053, 0.05]], cheek: [[0.02, -0.018, 0.02], [0.062, 0.033, 0.027]],
+    muzzle: [[0.06, -0.006, 0], [0.225, -0.03, 0], 0.036, 0.02], jaw: [[0.04, -0.031, 0], [0.195, -0.052, 0], 0.023, 0.013],
+    ear: [[-0.062, 0.03, 0.046], [0.06, 0.025, 0.011], [0.3, 0.25, 0.35]],
+    fore: [[[0.2, 0.53, 0.058], [0.17, 0.42, 0.066], [0.19, 0.06, 0.06], [0.212, 0.022, 0.06]], [0.05, 0.031, 0.0185]], foreL: [0.045, 0, 0],
+    hind: [[[-0.36, 0.63, 0.052], [-0.255, 0.42, 0.074], [-0.47, 0.245, 0.068], [-0.435, 0.045, 0.066], [-0.41, 0.021, 0.066]], [0.098, 0.047, 0.0215, 0.0185]], hindL: [0.06, 0, 0],
+    pawR: [0.046, 0.021, 0.023],
+    tail: [[[-0.46, 0.71, 0], [-0.56, 0.5, 0], [-0.61, 0.33, 0], [-0.7, 0.23, 0]], [0.023, 0.016, 0.0115, 0.007]],
+  };
+  const LEAP = { // the same hound, both ends of the board at once
+    ...HOUND,
+    rump: [[-0.36, 0.66, 0], [0.13, 0.105, 0.09], -0.15], loin: [[-0.1, 0.71, 0], [0.2, 0.078, 0.07], 0], chest: [[0.17, 0.69, 0], [0.2, 0.15, 0.092], -0.05],
+    neck: [[0.3, 0.77, 0], [0.58, 0.87, 0], 0.08, 0.052], head: [[0.655, 0.885, 0], 0.06, 0],
+    ear: [[-0.07, 0.03, 0.046], [0.062, 0.022, 0.011], [0.25, 0.1, -0.05]],
+    fore: [[[0.27, 0.64, 0.058], [0.42, 0.56, 0.066], [0.77, 0.6, 0.06], [0.82, 0.6, 0.06]], [0.05, 0.031, 0.0185]], foreL: [0.06, 0.05, 0],
+    hind: [[[-0.4, 0.62, 0.052], [-0.6, 0.47, 0.074], [-0.83, 0.52, 0.068], [-1.01, 0.42, 0.066], [-1.045, 0.41, 0.066]], [0.098, 0.047, 0.0215, 0.0185]], hindL: [0.05, 0.05, 0],
+    tail: [[[-0.47, 0.71, 0], [-0.62, 0.75, 0], [-0.76, 0.78, 0], [-0.9, 0.84, 0]], [0.023, 0.016, 0.0115, 0.007]],
+  };
+  const blend = (a, b, t) => (typeof a === 'number' ? mix(a, b, t) : a.map((v, i) => blend(v, b[i], t)));
+  const between = (A, B, t) => Object.fromEntries(Object.keys(A).map(k => [k, blend(A[k], B[k], t)]));
+
+  function dogBody(P) {
+    const B = new Body(), z = [0, 0, 1];
+    const M = frame(P.head[0], 0, P.head[2], P.head[1]);
+    B.at(ID, 0);
+    for (const k of ['rump', 'loin', 'chest']) B.ball(P[k][0], P[k][1], 0.09, { rot: [0, 0, P[k][2]], part: 'torso' });
+    B.limb(...P.neck, 0.07, { hint: z, part: 'neck' });
+    B.both(s => {
+      const f = p => [p[0] + (s < 0 ? P.foreL[0] : 0), p[1] + (s < 0 ? P.foreL[1] : 0), p[2] * s], [a, b, c, d] = P.fore[0].map((p, i) => (i < 1 ? [p[0], p[1], p[2] * s] : f(p))), r = P.fore[1];
+      B.limb(a, b, r[0], r[1], 0.05, { hint: z, part: 'leg' }).limb(b, c, r[1], r[2], 0.02, { hint: z, part: 'leg' }).ball(d, P.pawR, 0.02, { part: 'paw' });
+      const g = p => [p[0] + (s < 0 ? P.hindL[0] : 0), p[1] + (s < 0 ? P.hindL[1] : 0), p[2] * s], [h, i2, j, k, l] = P.hind[0].map((p, i) => (i < 1 ? [p[0], p[1], p[2] * s] : g(p))), q = P.hind[1];
+      B.limb(h, i2, q[0], q[1], 0.05, { hint: z, part: 'leg' }).limb(i2, j, q[1], q[2], 0.025, { hint: z, part: 'leg' }).limb(j, k, q[2], q[3], 0.012, { hint: z, part: 'leg' }).ball(l, P.pawR, 0.02, { part: 'paw' });
+    });
+    const t = P.tail;
+    for (let i = 0; i < 3; i++) B.limb(t[0][i], t[0][i + 1], t[1][i], t[1][i + 1], i ? 0.012 : 0.04, { hint: z, part: 'tail' });
+    B.at(M, 1)
+      .ball(...P.skull, 0.05, { part: 'skull' })
+      .both(s => B.ball([P.cheek[0][0], P.cheek[0][1], P.cheek[0][2] * s], P.cheek[1], 0.035, { part: 'cheek' }))
+      .limb(...P.muzzle, 0.03, { hint: z, part: 'muzzle' })
+      .limb(...P.jaw, 0.012, { hint: z, part: 'jaw' })
+      .both(s => B.ball([P.ear[0][0], P.ear[0][1], P.ear[0][2] * s], P.ear[1], 0.014, { part: 'ear', rot: [P.ear[2][0] * s, P.ear[2][1] * s, P.ear[2][2]] }));
+    B.head = M;
+    return B.seal();
+  }
+  const inside = (v, p) => {
+    const q = add(p, v.a, -1), u = dot(q, v.ax[0]), w = dot(q, v.ax[1]), t = dot(q, v.ax[2]);
+    if (v.t === 0) return [u / v.r[0], w / v.r[1], t / v.r[2]];
+    const h = t / v.r[2], R = mix(v.r[0], v.r[1], clamp(h));
+    return [u / R, w / R, h];
+  };
+  const outside = (v, l) => {
+    const R = v.t ? mix(v.r[0], v.r[1], clamp(l[2])) : 0, s = v.t ? [R, R, v.r[2]] : v.r;
+    return add(add(add(v.a, v.ax[0], l[0] * s[0]), v.ax[1], l[1] * s[1]), v.ax[2], l[2] * s[2]);
+  };
+
+  function dog() {
+    const mid = dogBody(between(PUG, HOUND, 0.55)), m = mid.mesh(0.0066), n = m.n;
+    const shapes = [PUG, HOUND, LEAP].map(dogBody);
+    const pos = shapes.map(() => new Float32Array(n * 3)), ao = shapes.map(() => new Float32Array(n)), head = new Float32Array(n);
+    const colA = new Uint8Array(n * 4), colB = new Uint8Array(n * 4), crease = new Float32Array(n);
+    const lin = h => [16, 8, 0].map(s => pow(((h >> s) & 255) / 255, 2.2));
+    const FAWN = lin(0xe0b27a), DARK = lin(0x2a1c17), PALE = lin(0xf6e6cc), RUST = lin(0xcf9a62), PINK = lin(0x8d5a4a);
+    const set = (A, i, c, a = 1) => { for (let k = 0; k < 3; k++) A[i * 4 + k] = clamp(sqrt(c[k])) * 255; A[i * 4 + 3] = a * 255; };
+    const parts = mid.v.map(v => v.part);
+    for (let i = 0; i < n; i++) {
+      const L = m.lists(i), p = [m.pos[i * 3], m.pos[i * 3 + 1], m.pos[i * 3 + 2]], w = mid.share(L, p, 0.016), W = {};
+      const loc = L.length ? Array.from(L, j => inside(mid.v[j], p)) : [];
+      w.forEach((q, j) => { W[parts[L[j]]] = (W[parts[L[j]]] || 0) + q; });
+      const G = k => W[k] || 0;
+      head[i] = G('skull') + G('cheek') + G('muzzle') + G('jaw') + G('ear') + G('neck') * 0.35;
+      shapes.forEach((B, s) => {
+        let q = [0, 0, 0];
+        w.forEach((g, j) => { if (g > 1e-4) q = add(q, outside(B.v[L[j]], loc[j]), g); });
+        const nn = B.onto(L, q, 5, 0.004);
+        let a = B.ao(B.near(...q, 0.16), q, nn, 0.16);
+        if (s === 0) { // the pug wears skin for three dogs
+          const wa = noise(q[0] * 8, q[1] * 8, q[2] * 8) * 1.5 + noise(q[0] * 19 + 5, q[1] * 19, q[2] * 19) * 0.45;
+          const hq = local(B.head, q), fold = u => pow(abs(sin(PI * u)), 0.5);
+          const rho = hypot((hq[0] - 0.1) * 0.8, hq[1] + 0.005, hq[2] * 0.92);
+          const f1 = fold((q[0] + 0.25 * (q[1] - 0.3)) / 0.056 + wa), f2 = fold(q[1] / 0.036 + wa * 0.8), f3 = fold(rho / 0.034 + wa * 0.55), f4 = fold((q[0] + q[1]) / 0.05 + wa);
+          const wt = G('torso'), wl = G('leg'), wh = G('skull') + G('cheek'), wn = G('neck'), wz = G('muzzle') + G('jaw');
+          const h = 0.021 * wt * (f1 - 0.45) + 0.0105 * wl * (f2 - 0.45) + 0.0135 * wh * (f3 - 0.45) + 0.02 * wn * (f4 - 0.45) + 0.005 * wz * (f3 - 0.45);
+          const f = wt * f1 + wl * f2 + wh * f3 + wn * f4 + wz * mix(1, f3, 0.5) + (G('paw') + G('ear') + G('tail'));
+          q = add(q, nn, h);
+          crease[i] = clamp(f);
+          a *= mix(0.28, 1, clamp(f * 1.15));
+          const mask = clamp(G('muzzle') * 1.4 + G('jaw') * 1.1 + G('ear') * 1.3 + 0.22 * sstep(0.062, 0.03, hypot(hq[0] - 0.085, hq[1] - 0.034, abs(hq[2]) - 0.062)) + 0.2 * G('skull') * (1 - f3));
+          let c = blend(blend(FAWN, PALE, 0.35 * sstep(0.28, 0.18, q[1]) * (wt + wl)), RUST, 0.55 * (1 - clamp(f * 1.2)));
+          c = blend(c, DARK, mask * 0.94);
+          set(colA, i, c);
+        }
+        if (s === 1) {
+          const under = sstep(-0.1, -0.75, nn[1]) * (G('torso') + G('neck') * 0.7), chest = sstep(0.24, 0.36, q[0]) * sstep(0.72, 0.6, q[1]) * G('torso');
+          let c = blend(blend(FAWN, RUST, 0.25 * sstep(0.62, 0.78, q[1]) * G('torso')), PALE, clamp(under * 0.85 + chest * 0.8 + G('paw') * 0.9 + 0.55 * sstep(0.2, 0.06, q[1]) * G('leg')));
+          c = blend(c, DARK, clamp(G('muzzle') * sstep(0.62, 0.72, q[0]) * 1.1 + G('jaw') * sstep(0.62, 0.7, q[0]) + G('ear') * 0.45) * 0.86);
+          set(colB, i, blend(c, PINK, 0.12 * G('ear')));
+        }
+        ao[s][i] = a;
+        pos[s].set(q, i * 3);
+      });
+    }
+    return { mesh: { n, idx: m.idx, head, crease, colA, colB, posA: pos[0], posB: pos[1], posC: pos[2], norA: meshNormals(pos[0], m.idx), norB: meshNormals(pos[1], m.idx), norC: meshNormals(pos[2], m.idx), aoA: ao[0], aoB: ao[1], aoC: ao[2] } };
+  }
+
+  // ================= round things =================
+  function ballGrid(N) {
+    const key = new Map(), dir = [], idx = [];
+    const id = (x, y, z) => {
+      const k = Math.round(x * 4096) + ',' + Math.round(y * 4096) + ',' + Math.round(z * 4096);
+      if (!key.has(k)) { key.set(k, dir.length / 3); const l = hypot(x, y, z); dir.push(x / l, y / l, z / l); }
+      return key.get(k);
+    };
+    const t = i => Math.tan(((i / N) * 2 - 1) * PI / 4);
+    for (const [u, v, w] of [[[1, 0, 0], [0, 1, 0], [0, 0, 1]], [[-1, 0, 0], [0, 1, 0], [0, 0, -1]], [[0, 0, -1], [0, 1, 0], [1, 0, 0]], [[0, 0, 1], [0, 1, 0], [-1, 0, 0]], [[1, 0, 0], [0, 0, -1], [0, 1, 0]], [[1, 0, 0], [0, 0, 1], [0, -1, 0]]]) {
+      const g = [];
+      for (let j = 0; j <= N; j++) for (let i = 0; i <= N; i++) { const a = t(i), b = t(j); g.push(id(u[0] * a + v[0] * b + w[0], u[1] * a + v[1] * b + w[1], u[2] * a + v[2] * b + w[2])); }
+      for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) { const a = g[j * (N + 1) + i], b = g[j * (N + 1) + i + 1], c = g[(j + 1) * (N + 1) + i + 1], d = g[(j + 1) * (N + 1) + i]; idx.push(a, b, c, a, c, d); }
+    }
+    return { dir: new Float32Array(dir), idx: new Uint32Array(idx), n: dir.length / 3 };
+  }
+  const relax = (pos, idx, times, k) => { // loose skin has no sharp edges
+    const n = pos.length / 3, sum = new Float32Array(n * 3), cnt = new Float32Array(n);
+    for (let q = 0; q < times; q++) {
+      sum.fill(0); cnt.fill(0);
+      for (let i = 0; i < idx.length; i += 3) for (let e = 0; e < 3; e++) {
+        const a = idx[i + e], b = idx[i + ((e + 1) % 3)];
+        for (let c = 0; c < 3; c++) { sum[a * 3 + c] += pos[b * 3 + c]; sum[b * 3 + c] += pos[a * 3 + c]; }
+        cnt[a]++; cnt[b]++;
+      }
+      for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) pos[i * 3 + c] += (sum[i * 3 + c] / cnt[i] - pos[i * 3 + c]) * k;
+    }
+  };
+  const twoFaced = (N, fn, soften = 0) => { // every point knows where it lies wrinkled (A) and smooth (B)
+    const { dir, idx, n } = ballGrid(N), posA = new Float32Array(n * 3), posB = new Float32Array(n * 3), aoA = new Float32Array(n), aoB = new Float32Array(n), crease = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const d = [dir[i * 3], dir[i * 3 + 1], dir[i * 3 + 2]], r = fn(d);
+      posA.set(r.a, i * 3); posB.set(r.b, i * 3); aoA[i] = r.oa; aoB[i] = r.ob ?? 1; crease[i] = r.f;
+    }
+    if (soften) relax(posA, idx, soften, 0.6);
+    return { mesh: { n, idx, dir, posA, posB, aoA, aoB, crease, norA: meshNormals(posA, idx), norB: meshNormals(posB, idx) } };
+  };
+
+  const raisin = () => twoFaced(88, ([x, y, z]) => {
+    const wx = noise(x * 1.7 + 3, y * 1.7, z * 1.7), wy = noise(x * 1.7, y * 1.7 + 7, z * 1.7), wz = noise(x * 1.7, y * 1.7, z * 1.7 + 11);
+    const X = x * 1.15 + wx * 1.1, Y = y * 2.5 + wy * 1.5, Z = z * 2.5 + wz * 1.5;
+    const f1 = roll(noise(X * 0.92, Y * 0.86, Z * 0.86), 0.6), f2 = roll(noise(X * 2 + 20, Y * 1.9, Z * 1.9), 0.72), f3 = roll(noise(X * 4.6 + 40, Y * 4.2, Z * 4.2), 0.9);
+    const lump = 1 + 0.16 * noise(x * 1.3 + 31, y * 1.3, z * 1.3), q = lump * (0.7 + 0.25 * f1 + 0.055 * f2 + 0.02 * f3);
+    const edge = 1 + 0.1 * noise(atan2(z, x) * 2.2, 4, 2);
+    const t = 1 - 0.07 * x, dim = 1 - 0.07 * sstep(0.93, 1, -x);
+    return {
+      a: [x * 0.355 * q * edge, 0.128 + max(-0.128, y * 0.15 * q * (y > 0 ? 1.12 : 0.95) + 0.018 * noise(x * 2.5, 9, z * 2.5)), z * 0.255 * q * edge],
+      b: [x * 0.35 * dim, 0.262 + y * 0.262 * t, z * 0.262 * t],
+      oa: mix(0.16, 1, clamp(f1 * 0.9 + 0.1)) * mix(0.5, 1, f2) * mix(0.75, 1, f3), f: f1 * mix(0.6, 1, f2),
+    };
+  });
+
+  function octoSkull() {
+    const B = new Body().at(ID, 0);
+    B.ball([0, 0.93, -0.12], [0.485, 0.56, 0.49], 0.2, { rot: [-0.16, 0, 0] })
+      .ball([0, 0.46, 0.05], [0.37, 0.25, 0.33], 0.2)
+      .both(s => B.ball([s * 0.262, 0.545, 0.225], [0.142, 0.135, 0.125], 0.09))
+      .ball([0, 0.17, 0.03], [0.52, 0.17, 0.5], 0.14);
+    for (let i = 0; i < 8; i++) { const a = ((i + 0.5) / 8) * 2 * PI; B.limb([0, 0.2, 0.03], [sin(a) * 0.52, 0.13, 0.03 + cos(a) * 0.49], 0.17, 0.14, 0.12); }
+    return B.seal();
+  }
+  function heap() {
+    const O = octoSkull(), c = [0, 0.44, 0.02], eyes = [1, -1].map(s => norm([s * 0.5, 0.14, 0.86]));
+    const g = [0, 0, 0];
+    return twoFaced(104, d => {
+      const [x, y, z] = d;
+      let t = 2.2;
+      for (let i = 0; i < 40; i++) { const e = O.d(O.all, c[0] + x * t, c[1] + y * t, c[2] + z * t); t -= e * 0.8; if (abs(e) < 0.0004 || t < 0.05) break; }
+      const b = [c[0] + x * t, c[1] + y * t, c[2] + z * t];
+      O.grad(O.all, ...b, 0.004, g);
+      // the heap: loose skin, sagging in thick rolls, piled up like laundry
+      const low = max(0, -y), up = max(0, y);
+      let p = [x * 0.74 * (1 + 0.24 * low - 0.12 * up), 0.4 + (y > 0 ? y * 0.46 : max(-0.4, y * 0.72)), z * 0.62 * (1 + 0.2 * low - 0.06 * up)];
+      const lumps = 0.2 * noise(x * 1.5 + 4.3, y * 1.5, z * 1.5);
+      p = [p[0] * (1 + lumps), p[1] * (1 + lumps * 0.9), p[2] * (1 + lumps * 0.7)];
+      const w1 = noise(p[0] * 2.1 + 9, p[1] * 2.1, p[2] * 2.1), w2 = noise(p[0] * 2.1, p[1] * 2.1 + 9, p[2] * 2.1), w3 = noise(p[0] * 6, p[1] * 6 + 5, p[2] * 6);
+      const e = eyes.map(q => Math.acos(clamp(dot(q, d), -1, 1))), ed = min(...e), eye = e[0] < e[1] ? eyes[0] : eyes[1], below = y - eye[1];
+      const X = p[0] * 1.75 + w1 * 1.0, Y = p[1] * 4.6 + w2 * 1.7 + 0.5 * abs(p[0]) , Z = p[2] * 1.75 + w1 * 0.8;
+      let f1 = roll(noise(X * 1.5, Y * 1.45, Z * 1.5), 0.72), f2 = roll(noise(X * 2.9 + 50, Y * 3, Z * 2.9), 0.72), f3 = roll(noise(X * 6.5, Y * 6 + 30, Z * 6.5), 0.85);
+      // heavy bags under the eyes, a tired brow above
+      const bag = pow(abs(sin(PI * (ed / 0.185 + 0.02 + w3 * 0.25))), 0.8), we = sstep(0.55, 0.26, ed) * mix(0.55, 1, sstep(0.12, -0.12, below));
+      f1 = mix(f1, bag, we); f2 = mix(f2, 0.8, we);
+      const ground = sstep(-0.99, -0.5, y), n = norm([x, y * 0.6 + 0.05, z]);
+      const h = ground * (0.2 * (f1 - 0.6) + 0.095 * (f2 - 0.6) + 0.026 * (f3 - 0.5)) * mix(1, 0.55, we);
+      p = add(p, n, h); p[1] = max(0, p[1] - 0.5 * max(0, h + 0.02) * ground);
+      p = add(p, n, -0.05 * sstep(0.2, 0.06, ed));
+      return { a: p, b, oa: mix(0.1, 1, clamp(f1 * 1.3 - 0.06)) * mix(0.42, 1, clamp(f2 * 1.25)) * mix(0.8, 1, f3) * mix(0.3, 1, sstep(0, 0.2, p[1])), ob: O.ao(O.all, b, g, 0.4), f: f1 * mix(0.7, 1, f2) };
+    }, 4);
+  }
+
+  const jobs = { bear, penguinIron, raisin, penguinFeet, dog, heap, penguinUp, bearIron };
+  return { jobs, tools: { Body, dogBody, PUG, HOUND } };
+}
+
+/* ------------------------------------------------------------------ *
+ *  Start the sculptors at once, in parallel with the three.js download
+ * ------------------------------------------------------------------ */
+const made = {};
+{
+  const src = `const RIG=${JSON.stringify(RIG)};${sculptor.toString()}
+    const { jobs } = sculptor();
+    onmessage = e => { for (const k of e.data) { const r = jobs[k](), t = [];
+      for (const o of [r.mesh, r.strands]) for (const a in o || {}) { if (ArrayBuffer.isView(o[a])) t.push(o[a].buffer); else if (typeof o[a] === 'function') delete o[a]; }
+      postMessage([k, r], [...new Set(t)]); } };`;
+  const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+  const wait = {};
+  const hire = names => {
+    for (const k of names) made[k] = new Promise(r => (wait[k] = r));
+    const here = () => { const { jobs } = sculptor(); for (const k of names) wait[k](jobs[k]()); };
+    try {
+      const w = new Worker(url);
+      let left = names.length;
+      w.onmessage = e => { wait[e.data[0]](e.data[1]); if (!--left) w.terminate(); };
+      w.onerror = e => { e.preventDefault(); here(); };
+      w.postMessage(names);
+    } catch { here(); }
+  };
+  hire(['bear']);
+  hire(['penguinIron', 'raisin', 'penguinFeet', 'penguinUp', 'bearIron']);
+  hire(['dog', 'heap']);
+}
+
+const T = await (async () => {
+  let err;
+  for (const u of ['https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.min.js', 'https://unpkg.com/three@0.170.0/build/three.module.min.js', 'https://esm.sh/three@0.170.0/es2022/three.mjs']) {
+    try { return await import(u); } catch (e) { err = e; }
+  }
+  throw err;
+})();
+
+// ---- little helpers ----------------------------------------------------
+const { sin, cos, abs, min, max, PI, exp, floor, sqrt, pow, hypot, atan2, sign } = Math;
+const TAU = PI * 2;
+const clamp = (x, a = 0, b = 1) => (x < a ? a : x > b ? b : x);
+const mix = (a, b, t) => a + (b - a) * t;
+const ss = (a, b, x) => { x = clamp((x - a) / (b - a)); return x * x * (3 - 2 * x); };
+const lin = (a, b, x) => clamp((x - a) / (b - a));
+const spring = (t, f = 3, d = 5) => (t < 0 ? 0 : exp(-t * d) * sin(t * f * TAU)); // rings after a knock
+const settle = (t, f = 2.2, d = 5) => (t < 0 ? 0 : 1 - exp(-t * d) * cos(t * f * TAU)); // 0 -> 1 with overshoot
+const hump = (a, b, x) => sin(lin(a, b, x) * PI);
+const random = s => () => { s = (s + 0x6d2b79f5) | 0; let t = Math.imul(s ^ (s >>> 15), 1 | s); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+const V = (x = 0, y = 0, z = 0) => new T.Vector3(x, y, z);
+const soft = q => q * q * (3 - 2 * q);
+// keys: [[time, value(s), ease], ...]
+const track = (keys, t) => {
+  let i = 0;
+  while (i < keys.length - 2 && t >= keys[i + 1][0]) i++;
+  const [ta, a] = keys[i], [tb, b, e] = keys[i + 1], u = (e || soft)(clamp((t - ta) / (tb - ta)));
+  return typeof a === 'number' ? mix(a, b, u) : a.map((v, j) => mix(v, b[j], u));
+};
+const attr = (a, n, norm = false) => new T.BufferAttribute(a, n, norm);
+const col = (h, k = 1) => new T.Color(h).multiplyScalar(k);
+
+// ---- renderer ------------------------------------------------------------
+const canvas = document.getElementById('c');
+const gl = new T.WebGLRenderer({ canvas, antialias: false, alpha: false, powerPreference: 'high-performance' });
+gl.shadowMap.enabled = true;
+gl.shadowMap.type = T.PCFShadowMap;
+gl.info.autoReset = false;
+const scene = new T.Scene();
+const cam = new T.PerspectiveCamera(26, 0.5, 0.5, 120);
+
+// one block of ready-made noise feeds every surface: r = soft lumps, g = clouds
+const noise3 = (() => {
+  const N = 64, d = new Uint8Array(N * N * N * 2), r = random(3);
+  const lay = P => { // a lattice of P cells, smoothly filled in
+    const L = Float32Array.from({ length: P * P * P }, r), out = new Float32Array(N * N * N), st = P / N;
+    const ax = Array.from({ length: N }, (_, i) => { const x = i * st, j = floor(x), f = x - j; return [j % P, (j + 1) % P, f * f * (3 - 2 * f)]; });
+    let o = 0;
+    for (const [z0, z1, w] of ax) for (const [y0, y1, v] of ax) {
+      const a = (z0 * P + y0) * P, b = (z0 * P + y1) * P, c = (z1 * P + y0) * P, e = (z1 * P + y1) * P, k0 = (1 - w) * (1 - v), k1 = (1 - w) * v, k2 = w * (1 - v), k3 = w * v;
+      for (const [x0, x1, u] of ax) out[o++] = (L[a + x0] * k0 + L[b + x0] * k1 + L[c + x0] * k2 + L[e + x0] * k3) * (1 - u) + (L[a + x1] * k0 + L[b + x1] * k1 + L[c + x1] * k2 + L[e + x1] * k3) * u;
+    }
+    return out;
+  };
+  const a = lay(16), b = lay(8), c = lay(32);
+  for (let i = 0; i < a.length; i++) { d[i * 2] = a[i] * 255; d[i * 2 + 1] = (b[i] * 0.52 + a[(i * 1 + 9973) % a.length] * 0.3 + c[i] * 0.18) * 255; }
+  const t = new T.Data3DTexture(d, N, N, N);
+  t.format = T.RGFormat; t.magFilter = T.LinearFilter; t.minFilter = T.LinearMipmapLinearFilter; t.generateMipmaps = true;
+  t.wrapS = t.wrapT = t.wrapR = T.RepeatWrapping; t.unpackAlignment = 1; t.needsUpdate = true;
+  return t;
+})();
+const clock = { value: 0 };
+
+// ---- sunlight -------------------------------------------------------------
+const SUN = V(-0.6, 0.6, 0.62).normalize();
+const sun = new T.DirectionalLight(0xffffff, 1);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.map = new T.WebGLRenderTarget(2048, 2048, { minFilter: T.NearestFilter, magFilter: T.NearestFilter });
+sun.shadow.camera.near = 0.1;
+scene.add(sun, sun.target);
+const world = { // shared by every material, updated once
+  uNoise: { value: noise3 }, uT: clock, uMap: { value: sun.shadow.map.texture }, uMat: { value: sun.shadow.matrix },
+  uSh: { value: V(0.02, 0.01, 6) }, // widest blur, normal offset, depth range
+};
+function aimSun(x, y, z, r) { // keep the shadow map tight around the action
+  const c = sun.shadow.camera, far = r * 4.4;
+  sun.target.position.set(x, y, z);
+  sun.position.set(x, y, z).addScaledVector(SUN, far / 2);
+  c.left = c.bottom = -r; c.right = c.top = r; c.far = far;
+  c.updateProjectionMatrix();
+  world.uSh.value.set((0.05 + 0.02 * r) / (2 * r), r * 0.006 + 0.002, far);
+}
+
+// ---- light: sun, a warm kicker, and a room with a big window at our left -------------
+const LIGHT = `
+  #include <packing>
+  uniform sampler3D uNoise; uniform sampler2D uMap; uniform mat4 uMat; uniform vec3 uSh; uniform float uT;
+  const vec3 SUND = vec3( ${SUN.toArray().map(v => v.toFixed(5))} ), SUNC = vec3( 4.9, 4.3, 3.45 ), RIMD = vec3( ${V(4, 3.2, -3.4).normalize().toArray().map(v => v.toFixed(5))} ), RIMC = vec3( 1.5, 1.0, 0.6 );
+  float n3( vec3 p ) { return textureLod( uNoise, p * 0.0625, 0. ).r; }
+  float fbm( vec3 p ) { return textureLod( uNoise, p * 0.125, 0. ).g; }
+  float n3s( vec3 p ) { p = p * 4. - 0.5; vec3 i = floor( p ), f = p - i; return textureLod( uNoise, ( i + f * f * ( 3. - 2. * f ) + 0.5 ) / 64., 0. ).r; } // rounder, for relief
+  vec3 amb( vec3 n ) { vec3 q = n * n;
+    return q.x * ( n.x > 0. ? vec3( 0.50, 0.33, 0.21 ) : vec3( 1.25, 1.22, 1.25 ) ) + q.y * ( n.y > 0. ? vec3( 0.76, 0.71, 0.66 ) : vec3( 0.43, 0.34, 0.26 ) ) + q.z * ( n.z > 0. ? vec3( 0.86, 0.86, 0.90 ) : vec3( 0.76, 0.35, 0.09 ) ); }
+`;
+const SURFACE = LIGHT + `
+  varying vec3 vP, vN, vR; varying float vA; varying vec4 vX;
+  struct Surf { vec3 alb, sss, sheen, glow, f0; float rough, coat, ao; };
+  vec3 relief( vec3 N, float h ) { vec3 dx = dFdx( vP ), dy = dFdy( vP ), a = cross( dy, N ), b = cross( N, dx ); float d = dot( dx, a ); vec3 g = normalize( abs( d ) * N - sign( d ) * ( dFdx( h ) * a + dFdy( h ) * b ) + 1e-12 * N ); return normalize( mix( N, g, smoothstep( 0.04, 0.4, dot( N, normalize( cameraPosition - vP ) ) ) ) ); }
+  float pane( vec2 p, vec2 c, vec2 s, float k ) { vec2 q = abs( p - c ) - s; return smoothstep( k, -k, q.x ) * smoothstep( k, -k, q.y ) * min( 1., s.x / k * 1.3 ) * min( 1., s.y / k * 1.3 ); }
+  vec3 room( vec3 d, float r ) { // what a surface of roughness r sees in direction d
+    float k = 0.05 + r * 0.9;
+    vec3 c = mix( vec3( 0.42, 0.34, 0.27 ), vec3( 0.8, 0.73, 0.65 ), smoothstep( -k, k, d.y ) );
+    c = mix( c, d.x > 0. ? vec3( 0.52, 0.33, 0.2 ) : vec3( 0.55, 0.46, 0.4 ), smoothstep( 0.62 - k * 0.5, 0.62 + k * 0.5, abs( d.x ) ) * 0.8 );
+    c = mix( c, vec3( 0.86, 0.38, 0.07 ), smoothstep( -0.3 + k * 0.6, -0.55 - k * 0.6, d.z ) );
+    c = mix( c, vec3( 0.36, 0.33, 0.33 ), smoothstep( 0.35 - k * 0.6, 0.7 + k * 0.6, d.z ) * 0.8 );
+    float e = 0.07 + r * 3.4;
+    if ( d.x < -0.02 ) { vec2 w = d.zy / -d.x * 5.6; c += vec3( 8.2, 8.7, 9.8 ) * ( r < 0.3 ? pane( w, vec2( 0.75, 1.3 ), vec2( 0.8, 0.95 ), e ) + pane( w, vec2( 2.65, 1.3 ), vec2( 0.8, 0.95 ), e ) + pane( w, vec2( 0.75, 3.4 ), vec2( 0.8, 0.95 ), e ) + pane( w, vec2( 2.65, 3.4 ), vec2( 0.8, 0.95 ), e ) : pane( w, vec2( 1.7, 2.35 ), vec2( 1.6, 1.8 ), e ) ); }
+    if ( d.z > 0.02 ) { vec2 w = d.xy / d.z * 6.5; c += vec3( 4.6, 4.8, 5.2 ) * pane( w, vec2( -2.6, 4.4 ), vec2( 1.7, 1.5 ), e ) + vec3( 1.5, 1.3, 1.1 ) * pane( w, vec2( 3.6, 5.2 ), vec2( 1.6, 0.7 ), e ); }
+    return c;
+  }
+  float shade( vec3 p, vec3 n ) { // soft sun shadow: crisp at the contact, loose further away
+    vec3 q = ( uMat * vec4( p + n * uSh.y, 1. ) ).xyz; q.z -= 0.0011;
+    if ( min( q.x, q.y ) < 0. || max( q.x, q.y ) > 1. || q.z > 1. ) return 1.;
+    float a = fract( 52.9829189 * fract( dot( gl_FragCoord.xy, vec2( 0.06711056, 0.00583715 ) ) ) ) * 6.2831853, m = 0., s = 0.;
+    for ( int i = 0; i < 6; i ++ ) { float t = float( i ) * 2.39996 + a; float d = unpackRGBAToDepth( textureLod( uMap, q.xy + vec2( cos( t ), sin( t ) ) * sqrt( ( float( i ) + 0.6 ) / 6. ) * uSh.x, 0. ) ); if ( d < q.z ) { m += 1.; s += d; } }
+    if ( m < 0.5 ) return 1.;
+    float w = clamp( ( q.z - s / m ) * uSh.z * 1.05, 0.07, 1. ) * uSh.x, l = 0.;
+    for ( int i = 0; i < 12; i ++ ) { float t = float( i ) * 2.39996 + a; l += step( q.z, unpackRGBAToDepth( textureLod( uMap, q.xy + vec2( cos( t ), sin( t ) ) * sqrt( ( float( i ) + 0.5 ) / 12. ) * w, 0. ) ) ); }
+    return l / 12.;
+  }
+  float ggx( float nh, float nl, float nv, float r ) { float a = r * r, b = a * a, d = nh * nh * ( b - 1. ) + 1., k = ( r + 1. ) * ( r + 1. ) / 8.; return b / ( 3.14159 * d * d ) * 0.25 / ( ( nl * ( 1. - k ) + k ) * ( nv * ( 1. - k ) + k ) ); }
+  vec2 fres( float r, float nv ) { vec4 q = r * vec4( -1., -0.0275, -0.572, 0.022 ) + vec4( 1., 0.0425, 1.04, -0.04 ); float a = min( q.x * q.x, exp2( -9.28 * nv ) ) * q.x + q.y; return vec2( -1.04, 1.04 ) * a + q.zw; }
+  float sunHere;
+  vec3 light( Surf s, vec3 N ) {
+    vec3 Vw = normalize( cameraPosition - vP ); float bk = dot( N, Vw ); if ( bk < 0.14 ) N = normalize( N + Vw * ( 0.14 - bk ) ); vec3 H = normalize( Vw + SUND ), R = reflect( -Vw, N );
+    float nv = clamp( dot( N, Vw ), 0.02, 1. ), nl = dot( N, SUND ), pl = max( nl, 0. ), nh = max( dot( N, H ), 0. ), hv = pow( 1. - max( dot( Vw, H ), 0. ), 5. );
+    float sh = shade( vP, normalize( vN ) ), w = clamp( ( nl + 0.5 ) / 1.5, 0., 1. ), r = max( s.rough, 0.07 ); sunHere = sh;
+    vec3 aoc = pow( vec3( s.ao ), 1. - 0.42 * min( s.alb, 1. ) );
+    vec3 c = SUNC * 0.3183 * ( s.alb * pl * sh * mix( vec3( 1. ), aoc, 0.55 ) + s.sss * max( 0., w * w - pl * 0.6 ) * mix( 0.3, 1., sh ) * mix( 0.4, 1., s.ao ) );
+    c += s.alb * ( RIMC * 0.3183 * max( dot( N, RIMD ), 0. ) * s.ao + amb( N ) * aoc );
+    vec2 f = fres( r, nv ); float o = s.ao * s.ao;
+    c += SUNC * pl * sh * ( s.f0 + ( 1. - s.f0 ) * hv ) * ggx( nh, pl, nv, r ) * mix( 0.3, 1., s.ao ) + room( R, r ) * ( s.f0 * f.x + f.y ) * o;
+    if ( s.coat > 0. ) { vec2 g = fres( 0.1, nv ); c = c * ( 1. - s.coat * 0.06 ) + s.coat * ( SUNC * pl * sh * ( 0.04 + 0.96 * hv ) * ggx( nh, pl, nv, 0.13 ) + room( R, 0.06 ) * ( 0.04 * g.x + g.y ) * o ); }
+    c += s.sheen * pow( 1. - nv, 3. ) * ( amb( N ) + SUNC * 0.3 * w * sh ) * s.ao;
+    return min( c + s.glow, vec3( 14. ) );
+  }
+  Surf plain( vec3 a, float r ) { return Surf( a, vec3( 0. ), vec3( 0. ), vec3( 0. ), vec3( 0.04 ), r, 0., 1. ); }
+`;
+
+// ---- the everyday material: one program, many looks (uKind picks the paint) -----------
+const LOOK = { simple: 0, wall: 1, floor: 2, cloth: 3, plume: 4, eye: 5, octo: 6, enamel: 7, hide: 8 };
+const OCTO = `
+  vec3 octo( vec3 p, float pale ) { // warm violet, freckled, rosy underneath
+    float a = fbm( p * 3.6 ), q = n3( p * 15. + 4. ), d = smoothstep( 0.56, 0.95, q ) * smoothstep( 0.35, 0.6, a );
+    vec3 c = mix( vec3( 0.25, 0.03, 0.50 ), vec3( 0.52, 0.065, 0.62 ), smoothstep( 0.3, 0.7, a ) );
+    c = mix( c, vec3( 0.86, 0.36, 0.84 ), d * 0.75 );
+    return mix( c, vec3( 0.95, 0.60, 0.62 ), pale ) * mix( 0.8, 1.12, n3( p * 27. ) );
+  }`;
+const EVERY_V = `
+  #include <skinning_pars_vertex>
+  attribute float aAO; attribute vec2 aPat; attribute float aHead; attribute vec3 aRest;
+  uniform vec4 uPivot; uniform mat3 uTurn; uniform float uKind;
+  varying vec3 vP, vN, vR; varying float vA; varying vec4 vX;
+  void main() {
+    vec3 p = position, n = normal; vR = uPivot.w < 0. ? aRest : position; vA = uPivot.w != 0. ? aAO : 1.; vX = vec4( aPat, 0., 0. );
+    #ifdef USE_INSTANCING
+      p = ( instanceMatrix * vec4( p, 1. ) ).xyz; n = mat3( instanceMatrix ) * n; vX.zw = vec2( fract( instanceMatrix[ 3 ].x * 7.31 + instanceMatrix[ 3 ].z * 3.17 ), 0. );
+    #endif
+    if ( aHead > 0. ) { vec3 q = uTurn * ( p - uPivot.xyz ) + uPivot.xyz; p = mix( p, q, aHead ); n = mix( n, uTurn * n, aHead ); }
+    #ifdef USE_SKINNING
+      #include <skinbase_vertex>
+      mat4 S = bindMatrixInverse * ( skinWeight.x * boneMatX + skinWeight.y * boneMatY + skinWeight.z * boneMatZ + skinWeight.w * boneMatW ) * bindMatrix;
+      p = ( S * vec4( p, 1. ) ).xyz; n = mat3( S ) * n;
+    #endif
+    vec4 w = modelMatrix * vec4( p, 1. ); vP = w.xyz; mat3 M = mat3( modelMatrix ); vN = M * ( n / vec3( dot( M[ 0 ], M[ 0 ] ), dot( M[ 1 ], M[ 1 ] ), dot( M[ 2 ], M[ 2 ] ) ) );
+    gl_Position = projectionMatrix * viewMatrix * w;
+  }`;
+const EVERY_F = SURFACE + OCTO + `
+  uniform vec3 uCol, uSSS, uF0; uniform vec4 uFin; uniform float uKind; uniform vec4 uPud, uPud2;
+  void main() {
+    vec3 N = normalize( vN ); if ( ! gl_FrontFacing ) N = -N;
+    Surf s = plain( uCol, uFin.x ); s.coat = uFin.y; s.ao = vA; s.sss = uSSS; s.f0 = uF0; float h = 0.;
+    if ( uKind < 0.5 ) { float g = n3( vR * uFin.w ); h = g * uFin.z; s.alb *= mix( 0.86, 1.1, g ); }
+    else if ( uKind < 1.5 ) { s.alb *= mix( 0.91, 1.08, fbm( vP * 1.3 ) ) * mix( 0.97, 1.03, fbm( vP * vec3( 19., 14., 19. ) ) ); h = fbm( vP * vec3( 11., 8., 11. ) ) * 0.007 + n3( vP * 62. ) * 0.0007; }
+    else if ( uKind < 2.5 ) {
+      vec2 tp = vec2( vP.x + vP.z, vP.x - vP.z ) * 1.62, id = floor( tp ), tf = abs( fract( tp ) - 0.5 ), aw = fwidth( tp );
+      float gap = smoothstep( 0.487 - max( aw.x, aw.y ), 0.4945, max( tf.x, tf.y ) ), rnd = n3( vec3( id * 7.3, 1. ) );
+      s.alb = mix( vec3( 0.80, 0.70, 0.56 ), vec3( 0.14, 0.33, 0.33 ), mod( id.x + id.y, 2. ) ) * mix( 0.84, 1.12, rnd ) * mix( 0.86, 1.1, fbm( vP * 4. + rnd * 9. ) );
+      s.alb = mix( s.alb, vec3( 0.34, 0.28, 0.23 ), gap );
+      float wob = fbm( vec3( vP.xz * 1.7, 3. ) ) * 0.9 - 0.45, wet = max( uPud.w * smoothstep( 1.05, 1., length( vP.xz - uPud.xy ) / uPud.z + wob ), uPud2.w * smoothstep( 1.05, 1., length( vP.xz - uPud2.xy ) / uPud2.z + wob ) );
+      s.alb *= mix( 1., 0.55, wet ); s.rough = mix( mix( 0.26 + 0.22 * fbm( vP * 2.3 ), 0.85, gap ), 0.05, wet );
+      h = ( -gap * 0.004 + fbm( vP * 6. ) * 0.0014 ) * ( 1. - wet ) + wet * 0.002 * n3( vec3( vP.xz * 6., uT * 1.4 ) );
+    }
+    else if ( uKind < 3.5 ) {
+      float st = abs( fract( vR.x * 9.5 ) - 0.5 ), fw = fwidth( vR.x * 9.5 ), c = abs( fbm( vec3( vR.x * 6., vR.y * 6., vR.z * 3.4 + vR.x * 3. ) ) - 0.5 );
+      s.alb = mix( vec3( 0.06, 0.36, 0.42 ), vec3( 0.87, 0.86, 0.8 ), smoothstep( 0.2 - fw, 0.2 + fw, st ) ) * mix( 0.88, 1.06, fbm( vR * 11. ) ) * mix( 0.9, 1., smoothstep( 0., 0.05, c ) );
+      s.sheen = vec3( 0.2 ); h = smoothstep( 0., 0.12, c ) * 0.0032 + n3( vR * 260. ) * 0.0004;
+    }
+    else if ( uKind < 4.5 ) {
+      float e = ( n3( vR * 170. ) - 0.5 ) * 0.008, w = smoothstep( -0.003, 0.003, vX.x + e ), g = n3( vR * vec3( 60., 105., 105. ) );
+      vec3 bl = mix( vec3( 0.010, 0.012, 0.018 ), vec3( 0.034, 0.041, 0.060 ), g ), wh = mix( vec3( 0.93, 0.92, 0.88 ), vec3( 0.98, 0.66, 0.2 ), smoothstep( 0., 0.09, vX.y ) * 0.85 ) * mix( 0.88, 1.03, g );
+      s.alb = mix( bl, wh, w ); s.rough = mix( 0.46, 0.62, w ); s.sheen = mix( vec3( 0.1, 0.13, 0.19 ), vec3( 0.12 ), w ); s.sss = wh * w * 0.14; h = g * 0.0016 + n3( vR * vec3( 130., 220., 220. ) ) * 0.0007;
+    }
+    else if ( uKind < 5.5 ) { // an eye: looks along z, with an octopus' level bar of a pupil
+      vec2 q = vR.xy / uFin.w; float r = length( q ), k = smoothstep( 0.66, 0.63, r ), f = n3( vec3( atan( q.y, q.x ) * 9., r * 5., 1. ) );
+      vec2 b = abs( q ) - vec2( 0.2, 0.05 ); float bar = smoothstep( 0.2, 0.175, length( max( b, 0. ) ) );
+      s.alb = mix( s.alb, mix( vec3( 0.95, 0.52, 0.05 ), vec3( 0.55, 0.16, 0.01 ), smoothstep( 0.25, 0.64, r ) ) * mix( 0.7, 1.25, f ), k ); s.alb = mix( s.alb, vec3( 0.006 ), max( bar, smoothstep( 0.035, 0.02, abs( r - 0.645 ) ) * 0.8 ) * step( 0., vR.z ) );
+    }
+    else if ( uKind < 6.5 ) { s.alb = octo( vR * uFin.w, vX.x ); s.sss = vec3( 0.30, 0.03, 0.22 ) + vec3( 0.12, 0.1, 0.04 ) * vX.x; float b = n3s( vR * 27. * uFin.w ); s.rough = 0.27 + 0.16 * b; s.coat = 0.7; h = ( b + 0.4 * n3s( vR * 61. * uFin.w ) ) * uFin.z; }
+    else if ( uKind < 7.5 ) { float g = fbm( vR * 3. ); s.alb *= mix( 0.95, 1.02, g ); h = g * 0.002; }
+    if ( h != 0. ) N = relief( N, h );
+    gl_FragColor = vec4( light( s, N ), 1. );
+  }`;
+const DEPTH_F = '#include <packing>\nvoid main() { gl_FragColor = packDepthToRGBA( gl_FragCoord.z ); }';
+function matter(kind, color = '#ffffff', o = {}) {
+  // fin: roughness, clear coat, relief height, relief scale
+  return new T.ShaderMaterial({
+    vertexShader: EVERY_V, fragmentShader: EVERY_F, side: o.side ?? T.FrontSide,
+    uniforms: {
+      ...world, uKind: { value: LOOK[kind] }, uCol: { value: color.isColor ? color : col(color) }, uSSS: { value: V(...(o.sss || [0, 0, 0])) }, uF0: { value: V(...(o.f0 || [0.04, 0.04, 0.04])) },
+      uFin: { value: new T.Vector4(o.rough ?? 0.5, o.coat ?? 0, o.relief ?? 0, o.scale ?? 40) }, uPivot: { value: new T.Vector4(0, 0, 0, o.ao ? 1 : 0) }, uTurn: { value: new T.Matrix3() },
+      uPud: o.pud || { value: new T.Vector4(0, 0, 1, 0) }, uPud2: o.pud2 || { value: new T.Vector4(0, 0, 1, 0) },
+    },
+  });
+}
+const depthOf = m => new T.ShaderMaterial({ vertexShader: m.vertexShader, fragmentShader: DEPTH_F, uniforms: m.uniforms, defines: m.defines });
+function solid(geo, mat, cast = true) {
+  const m = new T.Mesh(geo, mat);
+  m.castShadow = cast; m.frustumCulled = false;
+  return m;
+}
+
+// ---- fur: every hair is lit on its own ------------------------------------------
+const FUR_V = LIGHT + `
+  #include <skinning_pars_vertex>
+  attribute vec3 aRoot, aUp, aDir; attribute vec4 aMisc;
+  uniform vec3 uSway; uniform float uWide, uWet, uGrow;
+  varying vec3 vC;
+  void main() {
+    #include <skinbase_vertex>
+    mat4 S = bindMatrixInverse * ( skinWeight.x * boneMatX + skinWeight.y * boneMatY + skinWeight.z * boneMatZ + skinWeight.w * boneMatW ) * bindMatrix;
+    mat3 M = mat3( modelMatrix ) * mat3( S );
+    vec3 r = ( modelMatrix * S * vec4( aRoot, 1. ) ).xyz, u = normalize( M * aUp ), d = M * aDir * uGrow;
+    float a = position.y, sc = length( modelMatrix[ 0 ].xyz ), L = aMisc.y * sc * uGrow, lift = mix( 0.62, 0.42, uWet );
+    vec3 sway = uSway * L * 0.55 + vec3( sin( uT * 1.7 + r.y * 5. + aMisc.x * 2. ), 0., cos( uT * 1.3 + r.x * 6. ) ) * L * 0.045 - vec3( 0., L * mix( 0.1, 0.4, uWet ), 0. );
+    vec3 p = r + u * L * lift * a * ( 1. - 0.34 * a ) + d * ( 0.22 * a + 0.74 * a * a ) + sway * a * a;
+    vec3 t = normalize( u * L * lift * ( 1. - 0.68 * a ) + d * ( 0.22 + 1.48 * a ) + sway * 2. * a + 1e-5 );
+    vec3 v = normalize( cameraPosition - p ), s = normalize( cross( t, v ) + 1e-5 );
+    p += s * position.x * 0.0031 * uWide * sc * ( 1.35 - a * 1.1 ) * ( 0.75 + 0.6 * aMisc.x );
+    vec3 n = normalize( u + d / max( L, 1e-4 ) * 0.25 + s * position.x * 0.35 );
+    vec3 q = ( uMat * vec4( r + u * ( L * 0.5 + 0.012 ) + SUND * 0.02, 1. ) ).xyz;
+    float sh = 0.; for ( int i = 0; i < 4; i ++ ) { float g = ( float( i ) + aMisc.x ) * 1.5708; sh += step( q.z - 0.0008, unpackRGBAToDepth( textureLod( uMap, q.xy + vec2( cos( g ), sin( g ) ) * uSh.x * 0.32, 0. ) ) ) * 0.25; }
+    float nl = dot( n, SUND ), wrap = clamp( ( nl + 0.28 ) / 1.28, 0., 1. ), deep = mix( 0.42, 1., smoothstep( 0., 0.75, a ) ) * mix( 0.3, 1., aMisc.z );
+    vec3 alb = mix( vec3( 0.70, 0.60, 0.47 ), vec3( 0.95, 0.925, 0.875 ), smoothstep( 0., 0.8, a ) ) * ( 0.9 + 0.2 * aMisc.x ) * mix( vec3( 1. ), vec3( 0.96, 0.88, 0.75 ), clamp( aMisc.w * 0.8 + 0.25, 0., 1. ) * 0.45 ) * mix( 1., 0.82, uWet );
+    float th = dot( t, normalize( SUND + v ) ), spec = pow( max( 0., 1. - th * th ), 24. ) * wrap;
+    float back = pow( clamp( 0.5 - dot( v, SUND ) * 0.5, 0., 1. ), 2. ) * pow( 1. - abs( dot( n, v ) ), 2. ), edge = pow( clamp( 1. - dot( u, v ), 0., 1. ), 3. ) * clamp( dot( u, RIMD ) + 0.35, 0., 1. );
+    vec3 S1 = SUNC * 0.3183;
+    vC = alb * ( S1 * wrap * mix( sh, 1., 0.05 ) * deep + amb( n ) * deep * 0.94 ) + S1 * alb * ( back * 0.35 * sh + spec * mix( 0.1, 0.4, uWet ) * sh ) * a + alb * vec3( 1., .6, .3 ) * edge * 0.75 * a;
+    gl_Position = projectionMatrix * viewMatrix * vec4( p, 1. );
+  }`;
+const furMat = () => new T.ShaderMaterial({ side: T.DoubleSide, vertexShader: FUR_V, fragmentShader: 'varying vec3 vC; void main() { gl_FragColor = vec4( vC, 1. ); }', uniforms: { ...world, uSway: { value: V() }, uWide: { value: 1 }, uWet: { value: 0 }, uGrow: { value: 1 } } });
+const BLADE = new Float32Array([-1, 0, 0, 1, 0, 0, -0.72, 0.5, 0, 0.72, 0.5, 0, 0, 1, 0]), BLADE_I = [0, 1, 2, 2, 1, 3, 2, 3, 4];
+function furry(st, mat, skinned) {
+  const g = new T.InstancedBufferGeometry(), I = (a, n) => new T.InstancedBufferAttribute(a, n);
+  g.setAttribute('position', attr(BLADE, 3)); g.setIndex(BLADE_I);
+  g.setAttribute('aRoot', I(st.root, 3)); g.setAttribute('aUp', I(st.up, 3)); g.setAttribute('aDir', I(st.dir, 3)); g.setAttribute('aMisc', I(st.misc, 4));
+  g.setAttribute('skinIndex', I(st.skinIndex, 4)); g.setAttribute('skinWeight', I(st.skinWeight, 4));
+  g.instanceCount = g.whole = st.count;
+  const m = new T.SkinnedMesh(g, mat);
+  m.bind(skinned.skeleton, skinned.bindMatrix);
+  m.frustumCulled = false; m.castShadow = false;
+  return m;
+}
+
+/* ------------------------------------------------------------------ *
+ *  THE SET
+ * ------------------------------------------------------------------ */
+const wall = solid(new T.PlaneGeometry(70, 44), matter('wall', new T.Color(0.93, 0.262, 0.012), { rough: 0.85 }), false);
+const puddle = { value: new T.Vector4(0, 0, 1, 0) }, puddle2 = { value: new T.Vector4(0, 0, 1, 0) };
+const floorM = solid(new T.PlaneGeometry(70, 40).rotateX(-PI / 2), matter('floor', '#fff', { pud: puddle, pud2: puddle2 }), false);
+floorM.position.z = 8;
+scene.add(wall, floorM);
+const tube = (pts, r, seg = 40, rad = 10) => new T.TubeGeometry(new T.CatmullRomCurve3(pts.map(p => V(...p))), seg, r, rad);
+
+// ---- the ironing board ----------------------------------------------------------
+const BOARD_Y = 0.94, board = new T.Group();
+{
+  const metal = matter('simple', '#efeae0', { rough: 0.24, coat: 0.5 }), rubber = matter('simple', '#2b2e33', { rough: 0.7 });
+  const s = new T.Shape(), a = 0.93, b = 0.215;
+  s.moveTo(-a + 0.06, -b); s.lineTo(a * 0.45, -b); s.bezierCurveTo(a * 0.8, -b, a, -b * 0.62, a, 0); s.bezierCurveTo(a, b * 0.62, a * 0.8, b, a * 0.45, b);
+  s.lineTo(-a + 0.06, b); s.quadraticCurveTo(-a, b, -a, b - 0.06); s.lineTo(-a, -b + 0.06); s.quadraticCurveTo(-a, -b, -a + 0.06, -b);
+  const g = new T.ExtrudeGeometry(s, { depth: 0.026, bevelEnabled: true, bevelThickness: 0.02, bevelSize: 0.02, bevelSegments: 7, curveSegments: 40 });
+  g.rotateX(PI / 2); g.computeBoundingBox(); g.translate(0, -g.boundingBox.max.y, 0);
+  board.add(solid(g, matter('cloth', '#fff', { rough: 0.85 })));
+  const leg = (x1, x2, z) => board.add(solid(tube([[x1, -0.06, z * 0.8], [(x1 + x2) / 2, -BOARD_Y / 2, z], [x2, -BOARD_Y + 0.03, z * 1.25]], 0.0145, 20, 10), metal));
+  for (const z of [-0.13, 0.13]) { leg(-0.52, 0.5, z); leg(0.5, -0.52, z * 0.82); }
+  for (const x of [-0.52, 0.5]) {
+    board.add(solid(tube([[x, -BOARD_Y + 0.03, -0.23], [x, -BOARD_Y + 0.03, 0.23]], 0.017, 4, 10), metal));
+    for (const z of [-0.23, 0.23]) { const f = solid(new T.SphereGeometry(0.026, 16, 12), rubber); f.position.set(x, -BOARD_Y + 0.028, z); f.scale.x = 1.2; board.add(f); }
+  }
+  board.position.y = BOARD_Y;
+}
+
+/* ------------------------------------------------------------------ *
+ *  THE CAST
+ * ------------------------------------------------------------------ */
+const geoOf = m => {
+  const g = new T.BufferGeometry();
+  g.setAttribute('position', attr(m.pos || m.posB, 3)); g.setAttribute('normal', attr(m.nor || m.norB, 3)); g.setIndex(attr(m.idx, 1));
+  if (m.ao) g.setAttribute('aAO', attr(m.ao, 1));
+  if (m.pat) { g.setAttribute('aPat', attr(m.pat, 2)); g.setAttribute('aHead', attr(m.head, 1)); }
+  if (m.skinIndex) { g.setAttribute('skinIndex', attr(m.skinIndex, 4)); g.setAttribute('skinWeight', attr(m.skinWeight, 4)); }
+  return g;
+};
+const ink = matter('simple', '#0b0806', { rough: 0.12, coat: 1 }), noseM = matter('simple', '#16100e', { rough: 0.4, coat: 0.45, relief: 0.0011, scale: 850 });
+const lipM = matter('simple', '#241611', { rough: 0.55 }), clawM = matter('simple', '#3a2f28', { rough: 0.3 }), eyeWhite = matter('simple', '#fbf8f2', { rough: 0.2, coat: 1, sss: [0.1, 0.08, 0.07] });
+const hide = matter('hide', new T.Color(0.62, 0.53, 0.41), { rough: 0.95, ao: true });
+const orb = (r, m, x, y, z, w = 28, h = 20) => { const s = solid(new T.SphereGeometry(r, w, h), m); s.position.set(x, y, z); return s; };
+
+// ---- polar bear: a skeleton, a hide, and a great many hairs ---------------------------
+function bearFace(parent, s, lips) { // everything that is not fur
+  const g = new T.Group(); g.scale.setScalar(s); parent.add(g);
+  const nose = orb(1, noseM, 0, 0.004, 0.452, 36, 26);
+  { const p = nose.geometry.attributes.position; for (let i = 0; i < p.count; i++) { const x = p.getX(i), y = p.getY(i), z = p.getZ(i); const w = 1 + 0.22 * y; p.setXYZ(i, x * 0.06 * w, y * 0.043 - 0.012 * x * x * (y > 0 ? -0.4 : 1), z * 0.042 * (1 - 0.12 * y)); } nose.geometry.computeVertexNormals(); }
+  g.add(nose);
+  g.lids = []; g.eyes = [];
+  [1, -1].forEach((q, i) => {
+    const n = orb(0.0125, ink, q * 0.024, -0.008, 0.488, 14, 10); n.scale.set(0.8, 1.15, 0.5); n.rotation.z = q * 0.5; g.add(n);
+    const eye = orb(0.0315, ink, q * 0.1, 0.058, 0.203); g.add(eye); g.eyes.push(eye);
+    const lid = solid(new T.SphereGeometry(0.0375, 24, 14, 0, TAU, 0, PI * 0.42), matter('simple', new T.Color(0.72, 0.64, 0.52), { rough: 0.9, relief: 0.002, scale: 300 })); lid.position.copy(eye.position); lid.rotation.set(-0.5, 0, -q * 0.12); g.add(lid); g.lids.push(lid);
+    g.add(solid(tube(lips[i], 0.0055, 40, 8), lipM));
+  });
+  g.add(solid(tube([[0, -0.03, 0.482], [0, -0.05, 0.47], lips[0][0]], 0.005, 6, 8), lipM));
+  g.blink = b => { for (const l of g.lids) { l.rotation.x = mix(-0.75, 0.75, b); l.visible = b > 0.03; } for (const e of g.eyes) e.scale.y = mix(1, 0.62, b); };
+  g.blink(0);
+  return g;
+}
+function clawsOn(parent) {
+  for (const [x, z] of [[-0.078, 0.158], [-0.027, 0.182], [0.027, 0.182], [0.078, 0.158]]) {
+    const c = solid(new T.ConeGeometry(0.0125, 0.062, 10), clawM); c.position.set(x, -0.026, z + 0.054); c.rotation.x = 1.95; parent.add(c);
+  }
+}
+const basis = (d, n) => new T.Quaternion().setFromRotationMatrix(new T.Matrix4().makeBasis(d, n, d.clone().cross(n)));
+function makeBear({ mesh, strands, lips }) {
+  const R = RIG, g = new T.Group(), bones = [];
+  const mk = (p, parent) => { const b = new T.Bone(); b.at = V(...p); b.position.copy(b.at); if (parent) { b.position.sub(parent.at); parent.add(b); } else g.add(b); bones.push(b); return b; };
+  const root = mk(R.hips), spine = mk(R.spine, root), neck = mk(R.neck, spine), head = mk(R.head, neck);
+  const arms = [1, -1].map(q => {
+    const m = p => [p[0] * q, p[1], p[2]], s = m(R.shoulder), e = m(R.elbow), w = m(R.wrist), up = mk(s, spine), fore = mk(e, up), paw = mk(w, fore);
+    const dU = V(...e).sub(V(...s)).normalize(), dF = V(...w).sub(V(...e)).normalize(), n = dU.clone().cross(dF).normalize(), x = V(0, 1, 0).cross(dF).normalize();
+    paw.bindQ = new T.Quaternion().setFromRotationMatrix(new T.Matrix4().makeBasis(x, dF.clone().cross(x), dF)).invert();
+    const hold = new T.Group(); hold.quaternion.copy(paw.bindQ).invert(); paw.add(hold); clawsOn(hold);
+    return { q, up, fore, paw, L1: V(...e).distanceTo(V(...s)), L2: V(...w).distanceTo(V(...e)), iU: basis(dU, n).invert(), iF: basis(dF, n).invert() };
+  });
+  const body = new T.SkinnedMesh(geoOf(mesh), hide);
+  body.castShadow = true; body.frustumCulled = false; g.add(body); g.updateMatrixWorld(true);
+  body.bind(new T.Skeleton(bones));
+  const furM = furMat(), coat = furry(strands, furM, body); g.add(coat);
+  const face = bearFace(head, R.faceScale, lips); face.position.set(R.face[0] - R.head[0], R.face[1] - R.head[1], R.face[2] - R.head[2]);
+  return Object.assign(g, { root, spine, neck, head, arms, face, furM, body, coat });
+}
+function makeBearIron({ mesh, strands, lips }) {
+  const g = new T.Group(), bone = new T.Bone(), body = new T.SkinnedMesh(geoOf(mesh), hide);
+  const n = mesh.n, si = new Uint8Array(n * 4), sw = new Float32Array(n * 4); for (let i = 0; i < n; i++) sw[i * 4] = 1;
+  body.geometry.setAttribute('skinIndex', attr(si, 4)); body.geometry.setAttribute('skinWeight', attr(sw, 4));
+  for (let i = 0; i < strands.count; i++) strands.skinWeight[i * 4] = 1;
+  body.castShadow = true; body.frustumCulled = false; g.add(bone, body); g.updateMatrixWorld(true); body.bind(new T.Skeleton([bone]));
+  const furM = furMat(), coat = furry(strands, furM, body); g.add(coat);
+  const face = bearFace(g, RIG.faceScale, lips); face.position.set(1.0, 0.61, 0); face.rotation.y = PI / 2;
+  for (const s of [1, -1]) { const h = new T.Group(); h.position.set(-0.26, 0.29, s * 0.485); h.rotation.y = -PI / 2; g.add(h); clawsOn(h); }
+  return Object.assign(g, { face, furM, body, coat });
+}
+const _q = new T.Quaternion(), _m = new T.Matrix4();
+function turnTo(bone, Q) { bone.parent.getWorldQuaternion(_q); bone.quaternion.copy(_q.invert()).multiply(Q); bone.updateWorldMatrix(false, true); }
+function reach(arm, target, fwd, up, pole, k = 1) { // two-bone arm: paw on target, elbow towards pole
+  const l1 = arm.L1 * k, l2 = arm.L2 * k, S = arm.up.getWorldPosition(V()), d = target.clone().sub(S), len = clamp(d.length(), 0.12, (l1 + l2) * 0.995); d.normalize();
+  const a = (l1 ** 2 - l2 ** 2 + len * len) / (2 * len), h = sqrt(max(0, l1 ** 2 - a * a)), p = pole.clone().addScaledVector(d, -pole.dot(d)).normalize();
+  const E = S.clone().addScaledVector(d, a).addScaledVector(p, h), Wr = S.clone().addScaledVector(d, len), u = E.clone().sub(S).normalize(), f = Wr.clone().sub(E).normalize(), n = u.clone().cross(f).normalize();
+  arm.want = target.clone(); turnTo(arm.up, basis(u, n).multiply(arm.iU)); turnTo(arm.fore, basis(f, n).multiply(arm.iF));
+  const z = fwd.clone().normalize(), x = up.clone().cross(z).normalize();
+  turnTo(arm.paw, new T.Quaternion().setFromRotationMatrix(_m.makeBasis(x, z.clone().cross(x), z)).multiply(arm.paw.bindQ));
+}
+
+// ---- penguin ------------------------------------------------------------------------
+const beakM = matter('simple', new T.Color(1, 0.34, 0.02), { rough: 0.28, coat: 0.5, sss: [0.25, 0.08, 0.01], relief: 0.0012, scale: 90 }), beakTip = matter('simple', new T.Color(0.32, 0.1, 0.02), { rough: 0.3, coat: 0.5 });
+const footM = matter('simple', new T.Color(0.95, 0.27, 0.02), { rough: 0.45, ao: true, sss: [0.2, 0.06, 0.01], relief: 0.003, scale: 300 });
+const lidM = matter('simple', new T.Color(0.02, 0.023, 0.032), { rough: 0.45 });
+function penguinFace(parent) { // x ahead, y up
+  const g = new T.Group(); parent.add(g);
+  const cone = (len, r, flat, drop) => {
+    const b = new T.SphereGeometry(1, 28, 20), p = b.attributes.position; b.rotateZ(PI / 2);
+    for (let i = 0; i < p.count; i++) { const t = (1 - p.getX(i)) / 2, u = 1 - t, k = pow(max(0, 1 - u), 0.6) * 1.22; p.setXYZ(i, u * len, p.getY(i) * r * flat * k + drop * u * u, p.getZ(i) * r * k); }
+    b.computeVertexNormals(); return solid(b, beakM);
+  };
+  const up = cone(0.15, 0.037, 0.85, -0.014), low = cone(0.125, 0.031, 0.6, 0);
+  up.position.set(0.09, 0.002, 0); low.position.set(0.088, -0.022, 0); g.add(up, low);
+  g.low = low; g.eyes = [];
+  for (const q of [1, -1]) {
+    const e = new T.Group(); e.position.set(0.056, 0.037, q * 0.071); e.rotation.y = -q * 0.6; g.add(e);
+    e.add(orb(0.0355, eyeWhite, 0, 0, 0));
+    const pupil = orb(0.0165, ink, 0.0312, 0.001, 0, 20, 14); pupil.scale.x = 0.4; e.add(pupil);
+    const lid = solid(new T.SphereGeometry(0.0385, 26, 14, 0, TAU, 0, PI / 2), lidM); e.add(lid);
+    g.eyes.push(Object.assign(e, { pupil, lid, q }));
+  }
+  // half: 0 wide open .. 1 shut; mad: brows down towards the beak
+  g.mood = (half, mad = 0, dx = 0, dy = 0) => { for (const e of g.eyes) { e.lid.rotation.set(mad * e.q * 0.55, 0, mix(1.05, -0.42, half)); e.pupil.position.set(sqrt(max(0, 0.0312 ** 2 - dx * dx - dy * dy)), 0.001 + dy, dx); } };
+  g.mood(0);
+  return g;
+}
+function makePenguin(data, feet, up) {
+  const g = new T.Group(), plume = matter('plume', '#fff', { ao: true }), neck = up ? V(0, 0.73, 0.02) : V(0.33, 0.19, 0), head = new T.Group();
+  plume.uniforms.uPivot.value.set(neck.x, neck.y, neck.z, 1);
+  const f = solid(geoOf(feet), footM); g.add(solid(geoOf(data.mesh), plume), head, f); head.position.copy(neck);
+  const face = penguinFace(head);
+  if (up) { face.rotation.y = -PI / 2; face.position.set(0, 0.083, 0.012); }
+  else { face.position.set(0.1, 0.035, 0); f.rotation.set(PI, -PI / 2, 0, 'YXZ'); f.position.set(-0.42, 0.075, 0); f.scale.setScalar(0.92); }
+  g.turn = (x, y, z) => { head.rotation.set(x, y, z); head.updateMatrix(); plume.uniforms.uTurn.value.setFromMatrix4(head.matrix); };
+  return Object.assign(g, { head, face, feet: f });
+}
+
+// ---- things that can be ironed: each point knows where it lies wrinkled, and where smooth ----
+const IRONED_V = `
+  attribute vec3 aPosA, aNorA; attribute vec4 aX;
+  attribute vec3 aPosC, aNorC, aColA, aColB; varying vec3 vCol; uniform float uLeap; uniform vec4 uPivot; uniform mat3 uTurn; // only the dog brings these
+  uniform vec4 uFront, uAxis, uPress; uniform vec3 uJel; uniform float uTilt;
+  varying vec3 vP, vN, vR, vO; varying float vA; varying vec4 vX;
+  void main() {
+    float f = 1. - smoothstep( uFront.x - uFront.y, uFront.x + uFront.y, dot( aPosA, uAxis.xyz ) + uAxis.w ), m = mix( uFront.z, uFront.w, f );
+    vec3 q = position, k = normal; float ob = aX.y;
+    if ( uLeap > 0. ) { q = mix( q, aPosC, uLeap ); k = normalize( mix( k, aNorC, uLeap ) ); }
+    vCol = mix( aColA, aColB, smoothstep( 0.2, 0.9, m ) ); vCol *= vCol;
+    vec3 p = mix( aPosA, q, m ), n = normalize( mix( aNorA, k, m ) );
+    vR = position; vX = vec4( m, aX.z, aX.w, f ); vA = mix( aX.x, ob, m );
+    p += n * 0.05 * m * ( 1. - m ) * uPress.w;
+    float px = dot( p, uAxis.xyz ) - uPress.x, over = max( 0., p.y - uPress.z - uTilt * px ), pr = ( 1. - smoothstep( uPress.y * 0.55, uPress.y, abs( px ) ) ) * uPress.w;
+    p.y -= over * pr * 0.94; p.z *= 1. + pr * smoothstep( 0., 0.12, over + 0.03 ) * 0.16;
+    vec3 h = uTurn * ( p - uPivot.xyz ) + uPivot.xyz; p = mix( p, h, aX.w ); n = mix( n, uTurn * n, aX.w );
+    p *= uJel;
+    vec4 w = modelMatrix * vec4( p, 1. ); vP = w.xyz; vN = mat3( modelMatrix ) * ( n / uJel ); vO = transpose( mat3( modelMatrix ) ) * ( cameraPosition - w.xyz );
+    gl_Position = projectionMatrix * viewMatrix * w;
+  }`;
+const ironU = () => ({ ...world, uFront: { value: new T.Vector4(-9, 0.08, 0, 1) }, uAxis: { value: new T.Vector4(1, 0, 0, 0) }, uPress: { value: new T.Vector4(0, 1, 9, 0) }, uJel: { value: V(1, 1, 1) }, uTilt: { value: 0 }, uLeap: { value: 0 }, uPivot: { value: new T.Vector4() }, uTurn: { value: new T.Matrix3() } });
+function ironGeo(m) {
+  const g = geoOf(m), x = new Float32Array(m.n * 4);
+  for (let i = 0; i < m.n; i++) x.set([m.aoA[i], m.aoB[i], m.crease[i], m.head ? m.head[i] : 0], i * 4);
+  g.setAttribute('aPosA', attr(m.posA, 3)); g.setAttribute('aNorA', attr(m.norA, 3)); g.setAttribute('aX', attr(x, 4));
+  return g;
+}
+function ironable(geo, frag, uniforms) {
+  const mat = new T.ShaderMaterial({ vertexShader: IRONED_V, fragmentShader: SURFACE + 'varying vec3 vO, vCol;' + frag, uniforms }), m = solid(geo, mat);
+  m.customDepthMaterial = depthOf(mat);
+  return m;
+}
+
+// ---- raisin / grape -------------------------------------------------------------------
+const GRAPE_F = `
+  void main() {
+    vec3 N = normalize( vN ), V = normalize( cameraPosition - vP ); float g = smoothstep( 0.25, 0.8, vX.x + ( n3( vR * 40. ) - 0.5 ) * 0.25 ), fo = vX.y, cl = fbm( vR * 7.5 + 11. );
+    vec3 rs = mix( vec3( 0.020, 0.006, 0.010 ), vec3( 0.19, 0.062, 0.050 ), smoothstep( 0.1, 0.95, fo ) );
+    rs = mix( rs, vec3( 0.52, 0.36, 0.27 ), smoothstep( 0.55, 0.72, fbm( vR * 46. ) ) * smoothstep( 0.45, 1., fo ) * 0.22 );
+    float an = atan( vR.y - 0.262, vR.z ), vein = smoothstep( 0.13, 0., abs( sin( an * 6. + 2. * n3( vec3( vR.x * 9., an * 2., 3. ) ) ) ) );
+    vec3 gr = mix( vec3( 0.36, 0.50, 0.05 ), vec3( 0.60, 0.60, 0.10 ), fbm( vR * 5. + 3. ) ); gr = mix( gr, vec3( 0.75, 0.84, 0.40 ), vein * 0.28 ); gr = mix( gr, vec3( 0.75, 0.84, 0.68 ), smoothstep( 0.45, 0.7, cl ) * 0.2 );
+    Surf s = plain( mix( rs, gr * 0.62, g ), mix( 0.42 + 0.2 * n3( vR * 60. ), 0.24 + 0.2 * smoothstep( 0.4, 0.7, cl ), g ) );
+    s.coat = mix( 0.4, 0.7, g ); s.ao = vA; N = relief( N, mix( fbm( vR * vec3( 40., 95., 95. ) ) * 0.004, 0., g ) );
+    vec3 c = light( s, N );
+    // sunlight swims through the flesh, past the pips
+    float nv = clamp( dot( N, V ), 0., 1. ), low = smoothstep( 0.55, -0.9, dot( N, SUND ) ), thru = pow( clamp( 0.62 - 0.5 * dot( V, normalize( SUND + N * 0.5 ) ), 0., 1. ), 2. ), sd = 0.;
+    vec3 o = vR - vec3( 0., 0.262, 0. ), rd = normalize( -normalize( vO ) - 0.4 * normalize( o ) * nv );
+    for ( int i = 0; i < 3; i ++ ) { float a = float( i ) * 2.1 + 0.6; vec3 e = vec3( -0.05 + 0.05 * float( i ), cos( a ) * 0.07, sin( a ) * 0.07 ) - o; e -= rd * dot( e, rd ); e.x *= 0.5; sd = max( sd, smoothstep( 0.055, 0.02, length( e ) ) ); }
+    c += vec3( 0.60, 0.80, 0.06 ) * ( 0.20 + 0.55 * thru * low + 0.42 * low ) * ( 0.55 + 0.75 * pow( 1. - nv, 1.3 ) ) * mix( 1., 0.5, sd ) * SUNC * 0.2 * mix( 0.5, 1., sunHere ) * g;
+    gl_FragColor = vec4( c, 1. );
+  }`;
+const stemM = matter('simple', '#7a5628', { rough: 0.8, relief: 0.004, scale: 200 });
+function makeGrape({ mesh }) {
+  const g = new T.Group(), u = ironU(), body = ironable(ironGeo(mesh), GRAPE_F, u), stem = new T.Group();
+  stem.add(solid(tube([[0.02, 0, 0], [-0.03, 0.006, 0], [-0.075, 0.026, 0.006], [-0.11, 0.055, 0.004]], 0.0095, 24, 10), stemM), orb(0.0165, stemM, -0.112, 0.057, 0.004, 14, 10));
+  g.add(body, stem);
+  return Object.assign(g, { body, stem, u });
+}
+
+// ---- the dog: pug on one side of the iron, greyhound on the other ------------------------
+const DOG_F = `
+  void main() {
+    float m = vX.x, st = n3( vR * vec3( 70., 240., 240. ) ), g = fbm( vR * 16. );
+    Surf s = plain( vCol * mix( 0.8, 1.14, st ) * mix( 0.9, 1.06, g ) * mix( mix( 0.5, 1.05, vX.y ), 1., m ), mix( 0.7, 0.4, m ) );
+    s.ao = vA; s.sheen = ( vCol * 0.5 + 0.06 ) * mix( 1.1, 0.7, m ); s.sss = vCol * vec3( 0.22, 0.12, 0.07 );
+    gl_FragColor = vec4( light( s, relief( normalize( vN ), st * 0.0011 + g * 0.0008 ) ), 1. );
+  }`;
+function dogGeo(mesh) {
+  const geo = ironGeo(mesh);
+  geo.setAttribute('aPosC', attr(mesh.posC, 3)); geo.setAttribute('aNorC', attr(mesh.norC, 3));
+  geo.setAttribute('aColA', new T.BufferAttribute(mesh.colA, 4, true)); geo.setAttribute('aColB', new T.BufferAttribute(mesh.colB, 4, true));
+  return geo;
+}
+function makeDog({ mesh }) {
+  const g = new T.Group(), u = ironU(), body = ironable(dogGeo(mesh), DOG_F, u); g.add(body);
+  // eyes, nose, mouth and collar travel from the pug's face to the greyhound's
+  const face = new T.Group(); g.add(face);
+  const eyes = [1, -1].map(q => { const e = orb(1, matter('simple', '#1a0d07', { rough: 0.1, coat: 1 }), 0, 0, 0); e.q = q; face.add(e); return e; });
+  const glad = [1, -1].map(q => { const a = solid(new T.TorusGeometry(0.031, 0.0078, 8, 20, PI), lipM); a.q = q; face.add(a); return a; });
+  const nose = orb(1, noseM, 0, 0, 0), mouth = orb(1, matter('simple', '#3a0d0c', { rough: 0.35 }), 0, 0, 0), tongue = orb(1, matter('simple', '#e8667a', { rough: 0.3, coat: 0.6, sss: [0.3, 0.06, 0.05] }), 0, 0, 0);
+  face.add(nose, mouth, tongue);
+  const collar = new T.Group(); collar.add(solid(new T.TorusGeometry(1, 0.13, 12, 48), matter('simple', '#1e6f8f', { rough: 0.5, relief: 0.004, scale: 60 })));
+  const tag = orb(0.2, matter('simple', '#f4bd3a', { rough: 0.2, f0: [0.9, 0.62, 0.25], coat: 0.4 }), 0, -1.2, 0); tag.scale.set(1, 1, 0.4); collar.add(tag); g.add(collar);
+  const F = (o, pitch, yaw) => ({ o: V(...o), q: new T.Quaternion().setFromEuler(new T.Euler(0, yaw, pitch, 'YXZ')) });
+  const A = F([0.27, 0.49, 0], 0, -0.86), B = F([0.525, 0.99, 0], -0.05, -0.3), C = F([0.655, 0.885, 0], 0.06, 0);
+  const la = (a, b, t) => V(mix(a[0], b[0], t), mix(a[1], b[1], t), mix(a[2], b[2], t));
+  const X = new T.Quaternion(), hold = new T.Quaternion();
+  // m: how smooth the head is, laugh: 0..1, turn: extra head rotation
+  g.pose = (m, laugh = 0, turn = [0, 0, 0], leap = 0, neckM = m) => {
+    const o = A.o.clone().lerp(B.o, m).lerp(C.o, leap), q = A.q.clone().slerp(B.q, m).slerp(C.q, leap);
+    const piv = V(0.17, 0.36, 0).lerp(V(0.27, 0.7, 0), m).lerp(V(0.3, 0.77, 0), leap);
+    hold.setFromEuler(new T.Euler(...turn)); u.uPivot.value.set(piv.x, piv.y, piv.z, 0); u.uTurn.value.setFromMatrix4(_m.makeRotationFromQuaternion(hold)); u.uLeap.value = leap;
+    const j = V(...u.uJel.value.toArray());
+    face.position.copy(o.sub(piv).applyQuaternion(hold).add(piv)).multiply(j); face.quaternion.copy(hold).multiply(q);
+    for (const e of eyes) { e.position.copy(la([0.09, 0.037, 0.067 * e.q], [0.048, 0.021, 0.036 * e.q], m)); const r = mix(0.034, 0.0165, m); e.scale.set(r, r * (1 - 0.9 * laugh), r); e.visible = laugh < 0.75; }
+    for (const a of glad) { a.visible = laugh > 0.4; a.position.set(0.118, 0.028, 0.076 * a.q); a.rotation.set(0, PI / 2 - a.q * 0.62, 0); a.scale.setScalar(laugh); }
+    nose.position.copy(la([0.176, 0.014, 0], [0.247, -0.022, 0], m)); nose.scale.set(mix(0.021, 0.0165, m), mix(0.021, 0.0155, m), mix(0.031, 0.0175, m));
+    const op = laugh * (1 - m); mouth.visible = tongue.visible = op > 0.05;
+    mouth.position.set(0.128, -0.05 - 0.018 * op, 0); mouth.scale.set(0.036, 0.038 * op + 0.002, 0.044); tongue.position.set(0.15, -0.07 - 0.026 * op, 0); tongue.scale.set(0.022, 0.034 * op + 0.002, 0.026); tongue.rotation.z = 0.35;
+    collar.position.copy(la([0.2, 0.395, 0], [0.335, 0.785, 0], neckM).lerp(V(0.38, 0.8, 0), leap)).multiply(j);
+    const r = mix(0.143, 0.071, neckM); collar.scale.setScalar(r); X.setFromEuler(new T.Euler(0, PI / 2, 0)); collar.quaternion.setFromEuler(new T.Euler(0, 0, mix(0.75, 0.85, neckM) - leap * 0.55)).multiply(X);
+  };
+  g.pose(0);
+  return Object.assign(g, { body, u, face });
+}
+
+// ---- the heap, and what it really is: an octopus the size of a house ------------------------
+const HEAP_F = OCTO + `
+  uniform float uWetness, uNear;
+  void main() {
+    float m = vX.x, fo = vX.y, b = n3s( vR * 27. ), f = n3s( vR * vec3( 40., 66., 40. ) ); vec3 N = normalize( vN );
+    vec3 wr = mix( vec3( 0.24, 0.02, 0.33 ), vec3( 0.86, 0.27, 0.84 ), smoothstep( 0.05, 0.9, fo ) ) * mix( 0.8, 1.15, fbm( vR * 6. ) );
+    vec3 sm = octo( vR, smoothstep( 0.17, 0.02, vR.y ) * 0.7 );
+    Surf s = plain( mix( wr, sm, smoothstep( 0.25, 0.95, m ) ), mix( mix( 0.62, 0.22, uWetness ), 0.27 + 0.16 * b, m ) );
+    s.ao = vA; s.sss = mix( vec3( 0.34, 0.05, 0.26 ), vec3( 0.30, 0.03, 0.22 ), m ); s.coat = mix( 0.12 + 0.7 * uWetness, 0.7, m ); s.sheen = vec3( 0.3, 0.14, 0.3 ) * ( 1. - m ) * ( 1. - uWetness );
+    N = relief( N, mix( f * 0.0045, ( b + 0.45 * n3s( vR * 61. ) + 0.2 * n3s( vR * 150. ) ) * 0.0035, m ) * uNear );
+    gl_FragColor = vec4( light( s, N ), 1. );
+  }`;
+const EYE_R = 0.098, heapU = () => ({ ...ironU(), uWetness: { value: 0 }, uNear: { value: 1 } });
+function makeHeap({ mesh }) {
+  const g = new T.Group(), u = heapU(), body = ironable(ironGeo(mesh), HEAP_F, u); g.add(body);
+  const eyes = [1, -1].map(q => {
+    const d = V(q * 0.5, 0.14, 0.86).normalize(); let bi = 0, bd = -9;
+    for (let i = 0; i < mesh.n; i++) { const k = mesh.dir[i * 3] * d.x + mesh.dir[i * 3 + 1] * d.y + mesh.dir[i * 3 + 2] * d.z; if (k > bd) { bd = k; bi = i; } }
+    const at = (P, k) => V(P[bi * 3], P[bi * 3 + 1], P[bi * 3 + 2]).multiplyScalar(k), e = new T.Group(), ball = new T.Group();
+    ball.add(solid(new T.SphereGeometry(EYE_R, 40, 28), matter('eye', '#fff3df', { rough: 0.1, coat: 1, scale: EYE_R }))); e.add(ball);
+    const lm = matter('octo', '#fff', { relief: 0.002, scale: 1.4 }), cap = a => solid(new T.SphereGeometry(EYE_R * 1.1, 36, 18, 0, TAU, 0, a), lm);
+    const up = cap(PI / 2), low = cap(PI / 2), lash = solid(new T.TorusGeometry(EYE_R * 1.1, 0.0055, 8, 44, PI * 0.86).rotateZ(PI * 0.07).rotateX(PI / 2), matter('simple', new T.Color(0.07, 0.005, 0.12), { rough: 0.5 }), false); e.add(up, low, lash); g.add(e);
+    return Object.assign(e, { q, ball, up, low, lash, a: at(mesh.posA, 1), b: at(mesh.posB, 1) });
+  });
+  // height of the skyline at x, wrinkled and smooth, so that whatever irons it really touches
+  const sky = [mesh.posA, mesh.posB].map(P => { const h = new Float32Array(41); for (let i = 0; i < mesh.n; i++) { const k = Math.round((P[i * 3] + 1) * 20); if (k >= 0 && k < 41) h[k] = max(h[k], P[i * 3 + 1]); } return h; });
+  g.top = (x, m) => { const q = clamp((x + 1) * 20, 0, 39.99), i = floor(q), f = q - i; return mix(mix(sky[0][i], sky[0][i + 1], f), mix(sky[1][i], sky[1][i + 1], f), m); };
+  // m: smoothness at the eyes; open: 0 shut .. 1 wide; look: gaze
+  g.pose = (m, open, lx = 0, ly = 0, slant = 0) => {
+    const j = u.uJel.value;
+    for (const e of eyes) {
+      e.position.copy(e.a).lerp(e.b, m).multiply(j); e.scale.setScalar(mix(1.02, 1.14, m)); e.rotation.set(0, e.q * mix(0.34, 0.3, m), 0);
+      e.ball.rotation.set(-ly, lx - e.q * mix(0.24, 0.2, m), 0);
+      e.up.rotation.set(mix(0.95, -0.85, open), 0, e.q * (-0.14 - slant)); e.low.rotation.set(PI + mix(0.12, 0.8, sqrt(open)), 0, e.q * 0.1);
+      e.lash.visible = open < 0.42; e.lash.rotation.set(mix(0.42, 0.1, open / 0.42), 0, e.q * -0.06);
+    }
+  };
+  g.pose(0, 0.4);
+  return Object.assign(g, { body, u, eyes });
+}
+
+// eight arms, each a curve grown from its own bend, with two rows of suckers underneath
+const ARM_S = 58, ARM_R = 15;
+function makeArms() {
+  const g = new T.Group(), n = (ARM_S + 1) * (ARM_R + 1), N = n * 8, pos = new Float32Array(N * 3), nor = new Float32Array(N * 3), rest = new Float32Array(N * 3), pat = new Float32Array(N * 2), ao = new Float32Array(N).fill(1), idx = [];
+  const ca = [], sa = [], shape = [];
+  for (let j = 0; j <= ARM_R; j++) { const a = (j / ARM_R) * TAU; ca.push(cos(a)); sa.push(sin(a)); shape.push(1 - 0.22 * ss(-0.35, -1, cos(a))); } // flat underneath
+  for (let i = 0; i < 8; i++) for (let s = 0; s <= ARM_S; s++) for (let j = 0; j <= ARM_R; j++) {
+    const k = i * n + s * (ARM_R + 1) + j, t = s / ARM_S, r = mix(0.17, 0.02, t);
+    rest.set([i * 3.7 + sa[j] * r, ca[j] * r, t * 2.4], k * 3); pat[k * 2] = ss(-0.25, -0.72, ca[j]);
+    if (s < ARM_S && j < ARM_R) { const a = k, b = k + 1, c = k + ARM_R + 1, d = c + 1; idx.push(a, c, b, b, c, d); }
+  }
+  const geo = new T.BufferGeometry(), P = attr(pos, 3), Q = attr(nor, 3); P.setUsage(T.DynamicDrawUsage); Q.setUsage(T.DynamicDrawUsage);
+  geo.setAttribute('position', P); geo.setAttribute('normal', Q); geo.setAttribute('aRest', attr(rest, 3)); geo.setAttribute('aPat', attr(pat, 2)); geo.setAttribute('aAO', attr(ao, 1)); geo.setIndex(idx);
+  const mat = matter('octo', '#fff', { relief: 0.0035, scale: 1 }); mat.uniforms.uPivot.value.w = -1;
+  const skinM = solid(geo, mat); g.add(skinM);
+  const cupG = new T.LatheGeometry([[0.0, 0.1], [0.34, 0.12], [0.62, 0.34], [0.78, 0.62], [0.95, 0.7], [1.06, 0.55], [1.02, 0.2], [0.86, -0.2]].map(p => new T.Vector2(...p)), 18);
+  { const p = cupG.attributes.position, pp = new Float32Array(p.count * 2); for (let i = 0; i < p.count; i++) pp[i * 2] = hypot(p.getX(i), p.getZ(i)) < 0.5 ? 0.45 : 1; cupG.setAttribute('aPat', attr(pp, 2)); }
+  const PER = 25, cups = new T.InstancedMesh(cupG, matter('octo', '#fff', { relief: 0.001, scale: 0.4, side: T.DoubleSide }), 8 * PER * 2); cups.frustumCulled = false; cups.castShadow = false; g.add(cups);
+  const M = new T.Matrix4(), cx = V(), cy = V(), cz = V(), mid = new Float32Array(8 * (ARM_S + 1) * 3);
+  g.tip = (i, f) => { const k = (i * (ARM_S + 1) + Math.round(f * ARM_S)) * 3; return { p: V(mid[k], mid[k + 1], mid[k + 2]) }; };
+  // pose per arm: { p:[x,y,z] root, az, el, L, k:[4 bends], side:[2], roll:[2], r }
+  g.set = (arms, scaleCups = 1) => {
+    let c = 0;
+    arms.forEach((A, i) => {
+      const ds = A.L / ARM_S, out = V(sin(A.az), 0, cos(A.az)), t = out.multiplyScalar(cos(A.el)).add(V(0, sin(A.el), 0)).normalize(), p = V(...A.p);
+      const b = V(cos(A.az), 0, -sin(A.az)); // sideways; bending about it lifts or drops the arm
+      const k = A.k, u = V(), sd = V(), q = new T.Quaternion(); let next = 1.2;
+      for (let s = 0; s <= ARM_S; s++) {
+        const f = s / ARM_S, x = f * 3, a = min(2, floor(x)), w = soft(x - a), bend = mix(k[a], k[a + 1], w), sw = mix(A.side[0], A.side[1], f), ro = mix(A.roll[0], A.roll[1], soft(f));
+        u.copy(t).cross(b).normalize(); // up side of the arm
+        const cr = cos(ro), sr = sin(ro), ux = u.x * cr + b.x * sr, uy = u.y * cr + b.y * sr, uz = u.z * cr + b.z * sr, bx = b.x * cr - u.x * sr, by = b.y * cr - u.y * sr, bz = b.z * cr - u.z * sr;
+        const r = A.r * (pow(1 - f, 0.82) * 0.965 + 0.035) * (s === ARM_S ? 0.2 : 1), o = (i * n + s * (ARM_R + 1)) * 3;
+        for (let j = 0; j <= ARM_R; j++) {
+          const h = o + j * 3, C = ca[j] * shape[j], Sx = sa[j], nx = ux * ca[j] + bx * Sx, ny = uy * ca[j] + by * Sx, nz = uz * ca[j] + bz * Sx;
+          pos[h] = p.x + (ux * C + bx * Sx) * r; pos[h + 1] = p.y + (uy * C + by * Sx) * r; pos[h + 2] = p.z + (uz * C + bz * Sx) * r;
+          nor[h] = nx; nor[h + 1] = ny; nor[h + 2] = nz;
+        }
+        mid.set([p.x, p.y, p.z], (i * (ARM_S + 1) + s) * 3);
+        // suckers: spaced by their own size, always two abreast
+        next -= ds / (r * 0.62 + 0.004);
+        if (next <= 0 && f > 0.1 && f < 0.985 && c < (i + 1) * PER * 2) {
+          next += 1; const e = r * 0.27 * scaleCups;
+          for (const v of [1, -1]) {
+            cy.set(-ux, -uy, -uz).addScaledVector(V(bx, by, bz), v * 0.42).normalize(); cx.set(t.x, t.y, t.z); cz.crossVectors(cx, cy).normalize(); cx.crossVectors(cy, cz);
+            M.makeBasis(cx.multiplyScalar(e), cy.multiplyScalar(e), cz.multiplyScalar(e)); M.setPosition(p.x - ux * r * 0.74 + bx * v * r * 0.4, p.y - uy * r * 0.74 + by * v * r * 0.4, p.z - uz * r * 0.74 + bz * v * r * 0.4); cups.setMatrixAt(c++, M);
+          }
+        }
+        p.addScaledVector(t, ds);
+        t.applyQuaternion(q.setFromAxisAngle(b, -bend * ds)); // lift
+        q.setFromAxisAngle(u, sw * ds); t.applyQuaternion(q); b.applyQuaternion(q); // sway
+      }
+      for (; c < (i + 1) * PER * 2; c++) cups.setMatrixAt(c, M.makeScale(0, 0, 0));
+    });
+    P.needsUpdate = Q.needsUpdate = true; cups.instanceMatrix.needsUpdate = true;
+  };
+  return Object.assign(g, { skinM, cups });
+}
+
+/* ------------------------------------------------------------------ *
+ *  WATER, FOAM, DUST AND DEBRIS
+ * ------------------------------------------------------------------ */
+const WET_V = `
+  attribute vec2 aPat; varying vec3 vP, vN, vR; varying float vA; varying vec4 vX;
+  void main() {
+    vec3 p = position, n = normal; vR = position; vA = 1.; vX = vec4( 0., aPat, 0. );
+    #ifdef USE_INSTANCING
+      vX.x = fract( instanceMatrix[ 3 ].x * 5.3 + instanceMatrix[ 3 ].z * 3.1 ); n = normalize( mat3( instanceMatrix ) * n ); p = ( instanceMatrix * vec4( p, 1. ) ).xyz;
+    #endif
+    vec4 w = modelMatrix * vec4( p, 1. ); vP = w.xyz; vN = mat3( modelMatrix ) * n; gl_Position = projectionMatrix * viewMatrix * w;
+  }`;
+const WET_F = SURFACE + `
+  uniform vec3 uTint; uniform float uOpac, uFilm;
+  void main() {
+    vec3 V = normalize( cameraPosition - vP ), N = normalize( vN ); if ( dot( N, V ) < 0. ) N = -N;
+    if ( uFilm < 0. || ( uFilm > 0.2 && uFilm < 0.5 ) ) N = normalize( N + ( uFilm < 0. ? 0.5 : 1.5 ) * ( vec3( fbm( vec3( vP.xz * 5., uT * 1.3 + vP.y * 4. ) ), 0.5, fbm( vec3( vP.zx * 5. + 9., uT * 1.1 + vP.y * 5. ) ) ) - 0.5 ) );
+    float nv = clamp( dot( N, V ), 0., 1. ), F = 0.03 + 0.97 * pow( 1. - nv, 5. ); vec3 R = reflect( -V, N ), H = normalize( V + SUND );
+    vec3 c = room( R, 0.03 ) * F + SUNC * pow( max( dot( N, H ), 0. ), 420. ) * 9.; float a;
+    if ( uFilm > 0.5 ) { // a soap film: colours by thickness and angle
+      float th = 2.2 + 1.6 * fbm( vR * 2.4 + vec3( 0., uT * 0.35, vX.x * 9. ) ) + vR.y * 0.35; vec3 f = 0.5 + 0.5 * cos( 6.2831 * ( th * sqrt( 1. - 0.5 * ( 1. - nv * nv ) ) * vec3( 1., 1.22, 1.45 ) ) );
+      c = room( R, 0.03 ) * f * ( 0.1 + 1.1 * F ) + SUNC * pow( max( dot( N, H ), 0. ), 500. ) * 10.; a = 0.05 + 0.75 * pow( 1. - nv, 2.4 ); c = c / max( a, 0.12 ) * 0.7;
+    } else { vec3 L = refract( -V, N, 0.75 ); c += mix( room( L, 0.12 ), vec3( 0.95, 1.02, 1.1 ) * ( 0.75 + 0.75 * smoothstep( -0.2, 0.9, dot( L, SUND ) ) + 0.35 * N.y ), 0.62 ) * uTint * ( 1. - F ); a = mix( uOpac, 1., clamp( F * 1.4 + dot( c, vec3( 0.03 ) ), 0., 1. ) );
+      if ( uFilm > 0.2 ) { float v = vX.y, st = n3( vec3( vX.z * 46., v * 2.6 - uT * 5., 2. ) ), fi = fbm( vec3( vX.z * 90., v * 7. - uT * 9., 5. ) ), hole = smoothstep( v * 0.62 - 0.12, v * 0.62 + 0.1, st * 0.72 + fi * 0.36 - 0.06 );
+        float froth = smoothstep( 0.6, 1.05, v + ( fi - 0.5 ) * 0.9 ); c = mix( c, vec3( 1.05, 1.06, 1.08 ), froth * 0.4 ); a = clamp( 0.16 + 0.3 * st + F * 1.6 + froth * 0.25, 0., 0.9 ) * hole * uOpac * 2.; if ( a < 0.02 ) discard; } }
+    gl_FragColor = vec4( min( c, vec3( 14. ) ), a );
+  }`;
+const wetM = (tint, opac, film = 0, side = T.FrontSide) => new T.ShaderMaterial({ vertexShader: WET_V, fragmentShader: WET_F, transparent: true, depthWrite: film < 0.5, side, uniforms: { ...world, uTint: { value: V(...tint) }, uOpac: { value: opac }, uFilm: { value: film } } });
+
+// how things fall: thrown, dragged by air, bouncing twice, then lying still
+function fall(o, t, ground, out, rest = 0.34) {
+  const G = 9.8 * (o.g ?? 1);
+  const d = o.d, e = d ? (1 - exp(-d * t)) / d : t;
+  let x = o.p[0] + o.v[0] * e, z = o.p[2] + o.v[2] * e, y = o.p[1] + o.v[1] * t - 0.5 * G * t * t, still = 0;
+  if (y < ground) {
+    const vy = o.v[1], hit = (vy + sqrt(max(0, vy * vy + 2 * G * (o.p[1] - ground)))) / G; let u = max(0, G * hit - vy) * rest, s = t - hit; y = ground;
+    for (let i = 0; i < 2; i++) { const T1 = (2 * u) / G; if (s < T1) { y = ground + u * s - 0.5 * G * s * s; break; } s -= T1; u *= rest; still = i; }
+    const eh = d ? (1 - exp(-d * hit)) / d : hit, k = 0.35 * (1 - exp(-(t - hit) * 3)) / 3; x = o.p[0] + o.v[0] * (eh + k); z = o.p[2] + o.v[2] * (eh + k); still = t - hit;
+  }
+  out.set(x, y, z); return still;
+}
+function swarm(geo, mat, n, cast = true) {
+  const m = new T.InstancedMesh(geo, mat, n); m.frustumCulled = false; m.castShadow = cast; m.instanceMatrix.setUsage(T.DynamicDrawUsage); m.visible = false; m.count = n;
+  return m;
+}
+const _P = V(), _S = V(), _Q = new T.Quaternion(), _E = new T.Euler(), _M = new T.Matrix4(), _A = V(), ZERO = new T.Matrix4().makeScale(0, 0, 0);
+// a burst of debris: born at `at`, thrown by make(random), gone after `life`
+function burst(geo, mat, n, seed, at, life, ground, make, { stretch = 0, cast = true, parent = scene } = {}) {
+  const m = swarm(geo, mat, n, cast), r = random(seed), list = Array.from({ length: n }, (_, i) => ({ d: 0.6, dt: 0, s: 1, sq: [1, 1, 1], w: [r() * 14 - 7, r() * 14 - 7, r() * 14 - 7], ...make(r, i) }));
+  parent.add(m);
+  m.step = t => {
+    m.visible = t > at && t < at + life; if (!m.visible) return;
+    list.forEach((o, i) => {
+      const s = t - at - o.dt; if (s < 0) { m.setMatrixAt(i, ZERO); return; }
+      const still = fall(o, s, ground + o.s * 0.4, _P), k = o.s * min(1, s * 30) * ss(life, life - 0.35, s + o.dt) * (stretch && still > 0 ? max(0, 1 - still * 3) : 1), a = still > 0 ? s - still : s;
+      if (stretch) { const e = exp(-o.d * s); _A.set(o.v[0] * e, o.v[1] - 9.8 * s, o.v[2] * e); const sp = _A.length(); _Q.setFromUnitVectors(_S.set(0, 1, 0), _A.normalize()); const q = 1 + min(1.6, sp * stretch); _S.set(k / sqrt(q), k * q, k / sqrt(q)); }
+      else { _Q.setFromEuler(_E.set(o.w[0] * a, o.w[1] * a, o.w[2] * a)); _S.set(k * o.sq[0], k * o.sq[1], k * o.sq[2]); }
+      m.setMatrixAt(i, _M.compose(_P, _Q, _S));
+    });
+    m.instanceMatrix.needsUpdate = true;
+  };
+  return m;
+}
+
+// ---- soft puffs: steam, dust, spray ------------------------------------------------------
+const PUFFS = 150, puffs = (() => {
+  const g = new T.InstancedBufferGeometry(); g.setAttribute('position', attr(new Float32Array([-1, -1, 0, 1, -1, 0, -1, 1, 0, 1, 1, 0]), 3)); g.setIndex([0, 1, 2, 2, 1, 3]);
+  const at = new Float32Array(PUFFS * 4), inf = new Float32Array(PUFFS * 4), tint = new Float32Array(PUFFS * 3), A = [new T.InstancedBufferAttribute(at, 4), new T.InstancedBufferAttribute(inf, 4), new T.InstancedBufferAttribute(tint, 3)];
+  A.forEach(a => a.setUsage(T.DynamicDrawUsage)); g.setAttribute('aAt', A[0]); g.setAttribute('aInf', A[1]); g.setAttribute('aTint', A[2]); g.instanceCount = 0;
+  const m = new T.Mesh(g, new T.ShaderMaterial({ transparent: true, depthWrite: false, uniforms: world,
+    vertexShader: 'attribute vec4 aAt, aInf; attribute vec3 aTint; varying vec2 vU; varying vec4 vI; varying vec3 vT; void main() { vU = position.xy; vI = aInf; vT = aTint; float c = cos( aInf.z ), s = sin( aInf.z ); vec4 q = viewMatrix * vec4( aAt.xyz, 1. ); q.xy += mat2( c, s, -s, c ) * position.xy * aAt.w; gl_Position = projectionMatrix * q; }',
+    fragmentShader: LIGHT + `varying vec2 vU; varying vec4 vI; varying vec3 vT;
+      void main() { float r = length( vU ), n = fbm( vec3( vU * 1.9 + vI.y * 7., vI.y * 3. + uT * 0.35 ) ), m = n3( vec3( vU * 5.5 + vI.y * 3., vI.y + uT * 0.6 ) ); float a = smoothstep( 1., 0.1, r + ( 0.52 - n ) * 1.5 + ( 0.5 - m ) * 0.35 ) * vI.x; if ( a < 0.004 ) discard;
+        vec3 v = vec3( vU + ( vec2( n, m ) - 0.5 ) * 0.9, sqrt( max( 0., 1. - r * r ) ) ); float l = clamp( dot( normalize( v ), normalize( mat3( viewMatrix ) * SUND ) ) * 0.5 + 0.55, 0., 1. ); gl_FragColor = vec4( vT * ( SUNC * 0.3 * l + vec3( 0.62, 0.55, 0.5 ) ), a ); }` }));
+  m.frustumCulled = false; m.renderOrder = 6; scene.add(m);
+  let n = 0;
+  return { clear() { n = 0; }, add(x, y, z, s, a, seed, rot = seed * 6, c = [1, 0.97, 0.93]) { if (n >= PUFFS || a <= 0.004) return; at.set([x, y, z, s], n * 4); inf.set([a, seed, rot, 0], n * 4); tint.set(c, n * 3); n++; }, done() { g.instanceCount = n; m.visible = n > 0; A.forEach(a => (a.needsUpdate = true)); } };
+})();
+
+// ---- the bath ---------------------------------------------------------------------------
+const TUB = { a: 1.2, b: 0.62, rim: 0.98, x: 0.12, z: -0.35 };
+const tub = new T.Group();
+{
+  const prof = [[0, 0.24], [0.5, 0.24], [0.68, 0.27], [0.79, 0.36], [0.85, 0.55], [0.89, 0.8], [0.915, 0.94], [0.945, 0.985], [0.99, 1.0], [1.035, 0.985], [1.05, 0.95], [1.03, 0.92], [0.985, 0.92], [0.96, 0.9], [0.94, 0.78], [0.905, 0.55], [0.84, 0.34], [0.72, 0.21], [0.5, 0.165], [0, 0.16]];
+  const c = new T.CatmullRomCurve3(prof.map(p => V(p[0], p[1], 0)), false, 'centripetal'), A = 88, B = 96, pos = [], idx = [];
+  for (let i = 0; i <= B; i++) { const p = c.getPoint(i / B); for (let j = 0; j <= A; j++) { const t = (j / A) * TAU, q = 2.25, e = pow(abs(cos(t)) ** q + abs(sin(t)) ** q, -1 / q); pos.push(cos(t) * e * p.x * TUB.a, p.y * TUB.rim, sin(t) * e * p.x * TUB.b); } }
+  for (let i = 0; i < B; i++) for (let j = 0; j < A; j++) { const a = i * (A + 1) + j, b = a + 1, d = a + A + 1, e = d + 1; idx.push(a, b, d, b, e, d); }
+  const g = new T.BufferGeometry(); g.setAttribute('position', attr(new Float32Array(pos), 3)); g.setIndex(idx); g.computeVertexNormals();
+  tub.add(solid(g, matter('enamel', new T.Color(0.93, 0.92, 0.9), { rough: 0.16, coat: 0.9, sss: [0.03, 0.03, 0.03], side: T.DoubleSide })));
+  const gold = matter('simple', new T.Color(0.75, 0.5, 0.17), { rough: 0.24, f0: [0.95, 0.66, 0.28], relief: 0.001, scale: 60 });
+  for (const x of [-0.72, 0.72]) for (const z of [-0.36, 0.36]) {
+    const s = sign(x), q = sign(z), f = new T.Group(); f.position.set(x, 0, z); tub.add(f);
+    f.add(solid(tube([[-s * 0.05, 0.27, -q * 0.06], [s * 0.05, 0.22, 0], [s * 0.075, 0.12, q * 0.02], [s * 0.04, 0.05, q * 0.03]], 0.035, 18, 12), gold));
+    f.add(orb(0.055, gold, s * 0.045, 0.05, q * 0.04)); for (const a of [-0.7, 0, 0.7]) { const t = orb(0.021, gold, s * 0.045 + sin(a) * 0.06, 0.022, q * 0.04 + 0.055 * cos(a), 12, 8); t.scale.set(1, 1, 1.5); f.add(t); }
+  }
+  // tap with two cross handles
+  const tap = new T.Group(); tap.position.set(1.08, 0.98, 0); tub.add(tap);
+  tap.add(solid(tube([[0, -0.06, 0], [0, 0.16, 0], [-0.04, 0.24, 0], [-0.14, 0.26, 0], [-0.2, 0.2, 0], [-0.205, 0.15, 0]], 0.024, 30, 12), gold));
+  for (const z of [-0.12, 0.12]) { tap.add(solid(tube([[0, 0.02, 0], [0, 0.03, z * 0.6], [0, 0.09, z]], 0.016, 12, 10), gold)); for (const r of [0, PI / 2]) { const h = solid(new T.CapsuleGeometry(0.011, 0.075, 4, 10), gold); h.position.set(0, 0.105, z); h.rotation.set(PI / 2, 0, r, 'ZYX'); tap.add(h); } }
+}
+const ellipse = (r, k) => { const a = r() * TAU, q = sqrt(r()) * k; return [cos(a) * q * TUB.a * 0.9, sin(a) * q * TUB.b * 0.88]; };
+const foamM = matter('simple', new T.Color(0.95, 0.95, 0.97), { rough: 0.32, coat: 0.35, sss: [0.24, 0.23, 0.26], relief: 0.0012, scale: 26 });
+const FOAM = 520, foam = swarm(new T.IcosahedronGeometry(1, 2), foamM, FOAM), foamList = (() => { const r = random(41); return Array.from({ length: FOAM }, () => { const [x, z] = ellipse(r, 1); const e = hypot(x / TUB.a, z / TUB.b); return { x, z, y: (0.13 * (1 - e * e) + 0.02) * r(), s: 0.032 + 0.075 * r() ** 2.4, p: r() * TAU, k: r() }; }); })();
+tub.add(foam);
+const water = solid(new T.CircleGeometry(1, 64).rotateX(-PI / 2), wetM([0.55, 0.78, 0.82], 0.75, -1), false); water.scale.set(TUB.a * 0.88, 1, TUB.b * 0.86); tub.add(water);
+
+// the crown of water that jumps out when something enormous drops in
+const crown = (() => {
+  const A = 120, B = 12, n = (A + 1) * (B + 1), pos = new Float32Array(n * 3), idx = [], r = random(77), k = Array.from({ length: 30 }, () => r());
+  for (let i = 0; i < B; i++) for (let j = 0; j < A; j++) { const a = i * (A + 1) + j, b = a + 1, d = a + A + 1, e = d + 1; idx.push(a, d, b, b, d, e); }
+  const g = new T.BufferGeometry(), P = attr(pos, 3); P.setUsage(T.DynamicDrawUsage); g.setAttribute('position', P); g.setAttribute('normal', attr(new Float32Array(n * 3), 3)); g.setIndex(idx);
+  const uv = new Float32Array(n * 2); for (let i = 0; i <= B; i++) for (let j = 0; j <= A; j++) uv.set([i / B, j / A], (i * (A + 1) + j) * 2); g.setAttribute('aPat', attr(uv, 2));
+  const m = solid(g, wetM([0.72, 0.9, 0.95], 0.42, 0.3, T.DoubleSide), false); m.renderOrder = 3; tub.add(m);
+  const lobe = t => { const x = (t / TAU) * 30, i = floor(x), f = soft(x - i); return mix(k[i % 30], k[(i + 1) % 30], f); };
+  m.step = t => { // seconds since impact
+    m.visible = t > 0 && t < 1.05; if (!m.visible) return;
+    for (let i = 0; i <= B; i++) for (let j = 0; j <= A; j++) {
+      const v = i / B, a = (j / A) * TAU, L = lobe(a), top = 0.6 + 1.35 * L, up = top * v * (2.9 * t - 2.95 * t * t) * 2.1, R = 0.86 + t * (0.25 + 1.0 * v * v + 0.55 * L * v) + 0.1 * sin(a * 9 + v * 3) * v * t;
+      const o = (i * (A + 1) + j) * 3; pos[o] = cos(a) * R * TUB.a; pos[o + 1] = max(-0.95, up - 0.5 * v * t * 0.6) + TUB.rim * 0.97; pos[o + 2] = sin(a) * R * TUB.b * (1 + 0.35 * t);
+    }
+    P.needsUpdate = true; g.computeVertexNormals(); m.material.uniforms.uOpac.value = 0.5 * (1 - ss(0.5, 1.05, t));
+  };
+  return m;
+})();
+
+// soap bubbles that drift up through the sun
+const BUB = 34, bubbles = swarm(new T.IcosahedronGeometry(1, 4), wetM([1, 1, 1], 0.1, 1), BUB, false), bubList = (() => { const r = random(23); return Array.from({ length: BUB }, () => { const [x, z] = ellipse(r, 1.15); return { x, z, s: 0.028 + 0.085 * r() ** 2, v: 0.35 + 0.5 * r(), p: r() * TAU, dt: r() * 1.9, w: r() * 2 - 1 }; }); })();
+bubbles.renderOrder = 4; tub.add(bubbles);
+
+// a long brush, for the places an octopus can reach anyway
+const brush = new T.Group();
+{
+  const wood = matter('simple', new T.Color(0.62, 0.3, 0.1), { rough: 0.4, coat: 0.5, relief: 0.0015, scale: 30 }), hair = matter('simple', new T.Color(0.93, 0.85, 0.66), { rough: 0.8, relief: 0.01, scale: 120 });
+  brush.add(solid(tube([[0, -0.5, 0], [0, -0.1, 0.015], [0, 0.22, 0]], 0.024, 16, 12), wood)); const h = orb(1, wood, 0, 0.36, 0); h.scale.set(0.085, 0.19, 0.035); brush.add(h);
+  const b = solid(new T.CylinderGeometry(0.07, 0.08, 0.075, 28), hair); b.rotation.x = PI / 2; b.scale.set(0.95, 1, 2.1); b.position.set(0, 0.36, 0.06); brush.add(b);
+}
+
+// ---- finish: glow, film curve, grain, whip blur, steam, drops on the lens --------
+const quad = new T.Mesh(new T.BufferGeometry().setAttribute('position', attr(new Float32Array([-1, -1, 0, 3, -1, 0, -1, 3, 0]), 3)), null);
+quad.frustumCulled = false;
+const flat = new T.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+const pass = (frag, uniforms) => new T.ShaderMaterial({ depthTest: false, depthWrite: false, uniforms, vertexShader: 'varying vec2 vUv; void main() { vUv = position.xy * .5 + .5; gl_Position = vec4( position.xy, 0., 1. ); }', fragmentShader: 'varying vec2 vUv;' + frag });
+const draw = (mat, target) => { quad.material = mat; gl.setRenderTarget(target); gl.render(quad, flat); };
+const RT = (o = {}) => new T.WebGLRenderTarget(4, 4, { type: T.HalfFloatType, depthBuffer: false, ...o });
+const main = RT({ samples: 4, depthBuffer: true }), glow = [0, 1, 2, 3, 4].map(() => RT());
+const down = pass(`uniform sampler2D t; uniform vec2 px; uniform float cut;
+  vec3 s( vec2 o ) { vec3 c = min( texture2D( t, vUv + o * px ).rgb, vec3( 24. ) ); float l = max( c.r, max( c.g, c.b ) ); return cut > 0. ? c * smoothstep( cut, cut * 2.2, l ) : c; }
+  void main() { gl_FragColor = vec4( s( vec2( 0. ) ) * .5 + ( s( vec2( -1., -1. ) ) + s( vec2( 1., -1. ) ) + s( vec2( -1., 1. ) ) + s( vec2( 1., 1. ) ) ) * .125, 1. ); }`, { t: { value: null }, px: { value: new T.Vector2() }, cut: { value: 0 } });
+const upm = pass(`uniform sampler2D t; uniform vec2 px;
+  void main() { vec3 c = vec3( 0. ); for ( int i = 0; i < 8; i ++ ) { float a = float( i ) * .7854; c += texture2D( t, vUv + vec2( cos( a ), sin( a ) ) * px * 1.6 ).rgb; } gl_FragColor = vec4( c * .125 * .82, 1. ); }`, { t: { value: null }, px: { value: new T.Vector2() } });
+upm.blending = T.AdditiveBlending; upm.transparent = true;
+const lens = pass(`
+  uniform sampler2D t, g; uniform sampler3D uNoise; uniform vec2 whip, res; uniform float uT, fog, drops;
+  float h( vec2 p ) { return fract( sin( dot( p, vec2( 127.1, 311.7 ) ) ) * 43758.5453 ); }
+  vec3 film( vec3 c ) { float x = min( c.r, min( c.g, c.b ) ), o = x < .08 ? x - 6.25 * x * x : .04; c -= o; float p = max( c.r, max( c.g, c.b ) ); if ( p < .72 ) return c; float d = .28, q = 1. - d * d / ( p + d - .72 ); c *= q / p; return mix( c, vec3( q ), 1. - 1. / ( .13 * ( p - q ) + 1. ) ); }
+  vec2 drop( vec2 uv, float n, float seed ) { // little lenses of water, sliding down
+    vec2 q = uv * n, id = floor( q ), f = fract( q ) - .5; float r = h( id + seed );
+    if ( r > drops * .62 ) return vec2( 0. );
+    vec2 c = vec2( h( id + seed + 3.1 ), h( id + seed + 7.7 ) ) * .5 - .25; float R = .07 + .2 * h( id + seed + 1.3 ) * min( 1., drops * 1.6 ); vec2 d = f - c; float an = atan( d.y, d.x ); float l = length( d ) * ( 1. + .13 * sin( an * 2. + id.x * 5. ) + .07 * sin( an * 5. + id.y * 3. ) );
+    return l < R ? -d / n * 2.4 * smoothstep( R, R * .55, l ) : vec2( 0. );
+  }
+  void main() {
+    vec2 asp = vec2( res.x / res.y, 1. ), uv = vUv, off = vec2( 0. );
+    if ( drops > .01 ) { vec2 s = vUv * asp; off = drop( s, 10., 1. ) + drop( s + 3.7, 23., 5. ); uv += off / asp * 1.6; }
+    vec3 c = vec3( 0. );
+    float w = length( whip );
+    if ( w > .001 ) { float j = h( gl_FragCoord.xy ) - .5; for ( int i = 0; i < 12; i ++ ) c += textureLod( t, clamp( uv + whip * ( ( float( i ) + j ) / 11. - .5 ), .001, .999 ), 0. ).rgb; c /= 12.; }
+    else c = textureLod( t, uv, 0. ).rgb;
+    c += textureLod( g, uv, 0. ).rgb * .085;
+    { float o = length( off ); if ( o > 0. ) c = c * 1.06 + vec3( .5, .55, .6 ) * smoothstep( .3, 1., dot( normalize( off ), vec2( .6, -.8 ) ) ) * smoothstep( .02, .12, o ); }
+    if ( fog > .001 ) {
+      vec3 p = vec3( vUv * asp * 3.2, uT * .5 ); float n = texture( uNoise, p * .06 + vec3( 0., -uT * .05, 0. ) ).r * .5 + texture( uNoise, p * .13 + vec3( 0., -uT * .1, .3 ) ).r * .3 + texture( uNoise, p * .31 + vec3( 0., -uT * .16, .7 ) ).r * .2;
+      float a = smoothstep( 0., .5, fog * 1.55 - ( 1. - n ) * .75 - vUv.y * .3 );
+      c = mix( c, vec3( 1.5, 1.36, 1.2 ) * ( .72 + .5 * n ), a );
+    }
+    vec2 v = ( vUv - vec2( .5, .52 ) ) * vec2( .92, .82 ); c *= 1. - dot( v, v ) * .72;
+    c = film( c * 1.02 );
+    float l = dot( c, vec3( .2126, .7152, .0722 ) );
+    c = max( vec3( 0. ), mix( vec3( l ), c, 1.09 ) );
+    c = pow( c, vec3( 1. / 2.2 ) );
+    c = mix( c, c * c * ( 3. - 2. * c ), .24 );
+    c += ( h( gl_FragCoord.xy + fract( uT ) * 61. ) - .5 ) * .016;
+    gl_FragColor = vec4( c, 1. );
+  }`, { t: { value: null }, g: { value: null }, uNoise: { value: noise3 }, whip: { value: new T.Vector2() }, res: { value: new T.Vector2() }, uT: clock, fog: { value: 0 }, drops: { value: 0 } });
+
+let quality = 1, W = 0, H = 0;
+function fit() {
+  const h = innerHeight || 1, w = min(innerWidth || 1, h * 0.72), dpr = min(devicePixelRatio || 1, 2);
+  const n = w * h * dpr * dpr, k = quality * (n > 2.1e6 ? sqrt(2.1e6 / n) : n < 1.5e6 ? min(1.5, sqrt(1.5e6 / n)) : 1);
+  W = max(2, Math.round(w * dpr * k)); H = max(2, Math.round(h * dpr * k));
+  gl.setPixelRatio(1); gl.setSize(W, H, false);
+  canvas.style.width = w + 'px'; canvas.style.height = h + 'px';
+  main.setSize(W, H);
+  glow.forEach((g, i) => g.setSize(max(1, W >> (i + 1)), max(1, H >> (i + 1))));
+  cam.aspect = W / H;
+}
+addEventListener('resize', fit);
+fit();
+
+function shoot() {
+  gl.info.reset();
+  gl.setRenderTarget(main);
+  gl.render(scene, cam);
+  let src = main;
+  glow.forEach((g, i) => { down.uniforms.t.value = src.texture; down.uniforms.px.value.set(1 / src.width, 1 / src.height); down.uniforms.cut.value = i ? 0 : 1.05; draw(down, g); src = g; });
+  gl.autoClear = false;
+  for (let i = glow.length - 1; i > 0; i--) { upm.uniforms.t.value = glow[i].texture; upm.uniforms.px.value.set(1 / glow[i].width, 1 / glow[i].height); draw(upm, glow[i - 1]); }
+  gl.autoClear = true;
+  lens.uniforms.t.value = main.texture; lens.uniforms.g.value = glow[0].texture; lens.uniforms.res.value.set(W, H);
+  draw(lens, null);
+}
+
+/* ------------------------------------------------------------------ *
+ *  THE PLAY: everything is a function of the time T within the loop
+ *   0.0 raisin -> grape      2.9 pug, giggle -> greyhound (5.8)
+ *   7.0 the heap arrives     9.1 swish, swish, swish -> giant (12)
+ *  13.8 the bath             15.7 out comes a heap ... 17.6 the tables turn
+ * ------------------------------------------------------------------ */
+const LOOP = 20.4, PHI = 0.36, BS = 1.14, DS = 1.15; // bear and dog a little larger than sculpted
+const stage = new T.Group(); stage.rotation.y = -PHI; stage.add(board); scene.add(stage);
+const onStage = (x, y, z) => V(x * cos(PHI) - z * sin(PHI), y, x * sin(PHI) + z * cos(PHI));
+const arms = makeArms(); scene.add(tub, brush, arms); tub.visible = brush.visible = false;
+let bear, pen, grape, dog, heap, bearIron, penUp, whole = false;
+const cast = async () => {
+  const [a, b, c, d] = await Promise.all([made.bear, made.penguinIron, made.penguinFeet, made.raisin]);
+  bear = makeBear(a); pen = makePenguin(b, c.mesh, false); grape = makeGrape(d);
+  bear.scale.setScalar(BS); scene.add(bear, pen); stage.add(grape);
+};
+const rest = async () => { // the others join while the first act is on
+  const [a, b, c, d, f] = await Promise.all([made.dog, made.heap, made.penguinUp, made.bearIron, made.penguinFeet]);
+  dog = makeDog(a); dog.scale.setScalar(DS); stage.add(dog); heap = makeHeap(b); scene.add(heap);
+  penUp = makePenguin(c, f.mesh, true); bearIron = makeBearIron(d); scene.add(penUp, bearIron);
+  for (const o of [dog, heap, penUp, bearIron]) o.visible = false;
+  whole = true;
+};
+
+const rnd = random(9), NZ = Array.from({ length: 64 }, () => rnd());
+// ---- debris --------------------------------------------------------------------------------
+const lump = (detail, k) => { const g = new T.IcosahedronGeometry(1, detail), q = g.attributes.position; for (let i = 0; i < q.count; i++) { const x = q.getX(i), y = q.getY(i), z = q.getZ(i), s = 1 + k * (sin(x * 5.1 + y * 3.3) * cos(z * 4.7 + x * 2.1) + 0.5 * sin(y * 9 + z * 7)); q.setXYZ(i, x * s, y * s, z * s); } g.computeVertexNormals(); return g; };
+const feather = new T.SphereGeometry(1, 12, 10); { const q = feather.attributes.position; for (let i = 0; i < q.count; i++) { const y = q.getY(i), x = q.getX(i); q.setXYZ(i, x * 0.013 * (1 - 0.5 * y) + 0.01 * y * y, y * 0.042, q.getZ(i) * 0.0022 + 0.012 * y * y); } feather.computeVertexNormals(); }
+const shard = new T.CylinderGeometry(1, 0.9, 0.42, 5, 1); { const q = shard.attributes.position; for (let i = 0; i < q.count; i++) { const x = q.getX(i), z = q.getZ(i), w = 1 + 0.38 * sin(atan2(z, x) * 2.3 + 1); q.setXYZ(i, x * w, q.getY(i), z * w); } shard.computeVertexNormals(); }
+const crumb = lump(2, 0.34), bead = new T.SphereGeometry(1, 12, 9), bits = [];
+const crumbM = matter('simple', new T.Color(0.13, 0.04, 0.03), { rough: 0.4, coat: 0.3 }), juiceM = matter('simple', new T.Color(0.45, 0.62, 0.05), { rough: 0.1, coat: 1, sss: [0.3, 0.4, 0.05] });
+const lintM = matter('simple', new T.Color(0.85, 0.62, 0.36), { rough: 0.8 }), tileA = matter('simple', new T.Color(0.80, 0.70, 0.56), { rough: 0.5 }), tileB = matter('simple', new T.Color(0.14, 0.33, 0.33), { rough: 0.5 });
+const dropM = wetM([0.75, 0.92, 0.97], 0.5), white = matter('simple', new T.Color(0.92, 0.9, 0.85), { rough: 0.8 }), black = matter('simple', new T.Color(0.02, 0.024, 0.034), { rough: 0.6 });
+const penX = T => track([[0, -0.66], [0.3, -0.62], [1.7, 0.8], [2.15, 0.7], [2.4, 0.66], [2.8, 0.05], [2.98, -0.1], [3.27, -1.02], [3.5, -0.98], [3.62, -0.88], [4.5, -0.92], [4.62, -0.96], [5.75, 0.95], [6.2, -0.06], [7.2, 0.0], [8.5, 0.0], [9.1, -0.461]], T);
+const whenAt = x => 0.3 + 1.4 * clamp((x + 0.64) / 1.44, 0.02, 0.98) * 0.86 + 0.1;
+bits.push(
+  burst(crumb, crumbM, 70, 5, 0.55, 2.6, 0, r => { const x = r() * 0.62 - 0.08; return { p: [x, BOARD_Y + 0.12 + 0.1 * r(), 0.2 + r() * 0.06], v: [r() * 1.5 - 0.4, 0.9 + 1.7 * r(), 0.45 + 1.1 * r()], s: 0.004 + 0.011 * r() ** 2, sq: [1, 0.5 + r() * 0.5, 0.7], dt: max(0, whenAt(x) - 0.55) }; }, { parent: stage }),
+  burst(bead, juiceM, 34, 6, 1.62, 1.6, 0, r => { const a = r() * TAU; return { p: [0.45 + 0.1 * r(), BOARD_Y + 0.3, 0.1], v: [cos(a) * 1.4 + 0.5, 1.6 + 2 * r(), abs(sin(a)) * 1.5 + 0.2], s: 0.004 + 0.009 * r() ** 2, dt: r() * 0.12 }; }, { stretch: 0.3, parent: stage }),
+  burst(new T.CapsuleGeometry(0.0016, 0.03, 2, 5), lintM, 90, 7, 4.75, 2.6, 0, r => { const u = r(); return { p: [mix(-0.25, 0.5, u), BOARD_Y + 0.35 + 0.25 * r(), 0.1 + r() * 0.1], v: [r() * 1.4 - 0.9, 0.8 + 1.4 * r(), 0.3 + r()], s: 0.8 + r(), d: 2.4, dt: u * 0.9 }; }, { parent: stage, cast: false }),
+);
+const shards = (at, n, seed, spread, up, mats) => mats.map((m, k) => burst(shard, m, n, seed + k, at, 2.2, 0, r => { const a = r() * TAU, q = spread * (0.75 + 0.4 * r()); return { p: [sin(a) * q, 0.03, 0.3 + cos(a) * q * 0.75], v: [sin(a) * (1 + 2.4 * r()), up * (0.5 + r()), cos(a) * (1 + 2.2 * r())], s: (0.018 + 0.05 * r() ** 2) * spread, sq: [1, 0.55, 0.75], d: 0.25 }; }));
+bits.push(...shards(9.62, 34, 50, 1.25, 3.2, [tileA, tileB]), ...shards(10.42, 40, 60, 2.1, 4.4, [tileA, tileB]), ...shards(11.35, 48, 70, 3.2, 6, [tileA, tileB]));
+const SPL = 13.78, wetBurst = (at, n, seed, make, life) => burst(bead, dropM, n, seed, at, life, 0.004, make, { stretch: 0.13 });
+bits.push(
+  // the crown: fingers of water, each one thrown as a whole, its tip fastest
+  wetBurst(SPL, 46 * 26, 80, (r, i) => { const j = floor(i / 26), k = (i % 26) / 25, q = NZ[j % 64], w = NZ[(j * 5 + 3) % 64], a = ((j + 0.7 * q) / 46) * TAU, f = 0.28 + 0.72 * k; return { p: [TUB.x + cos(a) * TUB.a * 0.88, TUB.rim - 0.02, TUB.z + sin(a) * TUB.b * 0.88], v: [cos(a) * (0.9 + 1.9 * w) * f + (r() - 0.5) * 0.2, (4.4 + 4.2 * q) * f + (r() - 0.5) * 0.25, sin(a) * (0.9 + 1.9 * w) * f + 0.35 * f + (r() - 0.5) * 0.2], s: (0.011 + 0.017 * r() * r()) * (k > 0.88 ? 1.7 : 1.35 - 0.6 * k) * (0.7 + 0.7 * w), d: 0.12, dt: 0.04 * q }; }, 2.2),
+  wetBurst(SPL + 0.02, 380, 84, r => { const a = r() * TAU, u = r(); return { p: [TUB.x + cos(a) * TUB.a * 0.8, TUB.rim, TUB.z + sin(a) * TUB.b * 0.8], v: [cos(a) * (0.6 + 3 * u), 2.4 + 5.6 * r(), sin(a) * (0.5 + 2.8 * u) + 0.5], s: 0.005 + 0.013 * r() ** 2, d: 0.35, dt: r() * 0.18 }; }, 2.2),
+  burst(new T.IcosahedronGeometry(1, 1), foamM, 90, 81, SPL, 2.4, 0.01, r => { const a = r() * TAU; return { p: [TUB.x + cos(a) * TUB.a * 0.8, TUB.rim + 0.1, TUB.z + sin(a) * TUB.b * 0.8], v: [cos(a) * (1 + 2 * r()), 2.4 + 3.4 * r(), sin(a) * (0.8 + 2 * r()) + 0.3], s: 0.02 + 0.05 * r() ** 2, d: 1.3, dt: r() * 0.2 }; }),
+  wetBurst(16.62, 170, 82, r => { const a = r() * TAU; return { p: [sin(a) * 0.72, 0.05, 1.0 + cos(a) * 0.55], v: [sin(a) * (1 + 2 * r()), 0.7 + 1.9 * r(), cos(a) * (1 + 1.8 * r())], s: 0.007 + 0.02 * r() ** 2, d: 0.4 }; }, 1.5),
+  wetBurst(16.15, 90, 83, r => ({ p: [r() * 1.2 - 0.6, 0.5 + r() * 0.4, 0.75 + 0.6 * r()], v: [r() * 0.6 - 0.3, -0.2, r() * 0.5], s: 0.006 + 0.012 * r(), dt: r() * 3.2, d: 0.2 }), 4.2),
+  ...[white, black].map((m, k) => burst(feather, m, 46, 90 + k, 17.5, 2.8, 0, r => { const a = r() * TAU; return { p: [-0.75 + cos(a) * 0.4, 1.1 + r() * 0.8, 0.1 + sin(a) * 0.3], v: [cos(a) * (1.4 + 2.6 * r()), 1 + 1.6 * r(), sin(a) * 1.6 + 0.8], s: 0.6 + 0.8 * r(), d: 2.4, g: 0.13, dt: r() * 0.35 }; }, { cast: false })),
+);
+
+// a trail of steam or dust: n puffs born between t0 and t1 at where(t)
+function trail(T, t0, t1, n, where, { life = 1, size = 0.2, a = 0.3, rise = 0.3, grow = 1.4, out = 0.3, c, seed = 0 } = {}) {
+  if (T < t0 || T > t1 + life) return;
+  for (let i = 0; i < n; i++) {
+    const tb = mix(t0, t1, (i + 0.5) / n), g = T - tb; if (g < 0 || g > life) continue;
+    const q = NZ[(i * 7 + seed) % 64], w = NZ[(i * 13 + seed + 5) % 64], p = where(tb, q, w), u = g / life, e = (1 - exp(-3 * g)) / 3;
+    puffs.add(p.x + (q - 0.5) * out * 6 * e, p.y + rise * g, p.z + (w - 0.3) * out * 4 * e, size * (0.45 + grow * sqrt(u)) * (0.7 + 0.6 * q), a * (1 - u) ** 1.6 * min(1, g * 14), q * 5 + i, q * 6, c);
+  }
+}
+const DUST = [1.0, 0.86, 0.68];
+
+// ---- the bear at work ------------------------------------------------------------------------
+function work(o) { // both paws on whatever is the iron
+  bear.position.set(o.x, o.y || 0, o.z); bear.rotation.set(0, o.yaw, 0);
+  bear.root.position.y = 0.8 + (o.bob || 0); bear.root.rotation.z = (o.hip || 0);
+  bear.spine.rotation.set(o.lean, o.twist || 0, o.roll || 0, 'YXZ');
+  const [p, y, r] = o.head; bear.neck.rotation.set(p * 0.4, y * 0.4, r * 0.3, 'YXZ'); bear.head.rotation.set(p * 0.6, y * 0.6, r * 0.7, 'YXZ');
+  bear.updateWorldMatrix(true, true); pen.updateWorldMatrix(true, false);
+  const h = o.high || 0, ro = h * PI, side = V(1, 0, 0).transformDirection(pen.matrixWorld);
+  for (const arm of bear.arms) {
+    const up = V(0, 1, 0).transformDirection(pen.matrixWorld).multiplyScalar(cos(ro)).addScaledVector(side, arm.q * sin(ro)).normalize();
+    const f = V(arm.q * -0.18, mix(-0.42, 0.16, h), 1).normalize().transformDirection(pen.matrixWorld), at = V(arm.q * mix(0.17, 0.42, h), mix(0.31, 0.03, h), mix(0.045, 0.02, h)).applyMatrix4(pen.matrixWorld).addScaledVector(f, -0.1 * BS).addScaledVector(up, 0.078 * BS);
+    reach(arm, at, f, up, V(arm.q * 0.95, -0.42, -0.3).applyAxisAngle(V(0, 1, 0), o.yaw), BS);
+  }
+}
+
+// ---- camera: keeps the width it needs on any screen, and at least some height ------------------
+const shot = { x: 0, y: 1.3, z: 0, w: 1.65, h: 2.6, pitch: 0.12, yaw: 0 };
+function look(T, shake) {
+  const tall = 1 - ss(0.45, 0.56, cam.aspect), H = max(shot.h, (shot.w * (1 - 0.1 * tall)) / cam.aspect), d = H / 2 / Math.tan((cam.fov * PI) / 360), pitch = shot.pitch + 0.05 * tall, n = t => sin(t * 1.0) * 0.5 + sin(t * 2.3 + 1) * 0.3;
+  const dx = n(T * 0.55) * 0.004 * H + shake * sin(T * 71) * 0.012 * H, dy = n(T * 0.47 + 4) * 0.003 * H + shake * sin(T * 83 + 1) * 0.014 * H, lift = (H - shot.h) * mix(0.06, -0.02, tall);
+  cam.position.set(shot.x + sin(shot.yaw) * cos(pitch) * d + dx, shot.y + lift + sin(pitch) * d + dy, shot.z + cos(shot.yaw) * cos(pitch) * d);
+  cam.lookAt(shot.x + dx * 0.6, shot.y + lift + dy * 0.6, shot.z); cam.far = d + 60; cam.near = max(0.2, d * 0.1); cam.updateProjectionMatrix();
+}
+
+const J = (u, k, side = k * 0.55) => u.set(1 - side, 1 + k, 1 - side); // squash and stretch, volume kept
+const AZ = [0.393, -0.393, 1.178, -1.178, 1.963, -1.963, 2.749, -2.749];
+const POSES = { // el, L, bends[4], sway[2], roll[2]   for the four pairs of arms, front to back
+  coil: [[0.2, 0.75, [2, 5, 9, 16], [0, 0], [0, 0]], [0.2, 0.75, [2, 5, 9, 16], [0, 0], [0, 0]], [0.2, 0.75, [2, 5, 9, 16], [0, 0], [0, 0]], [0.2, 0.7, [2, 5, 9, 16], [0, 0], [0, 0]]],
+  proud: [[-0.3, 1.7, [0.1, 1.0, 3.0, 10], [1.1, 1.9], [0, 0]], [0.05, 2.15, [3.0, 1.5, -2.4, -9.5], [0.1, 0.1], [0, 2.3]], [1.02, 2.25, [0.7, 0.45, -1.6, -10], [-0.3, -0.25], [0.3, 2.1]], [1.3, 2.35, [0.1, 0.0, -0.8, -8.5], [0.6, 0.4], [0.2, 1.7]]],
+  leap: [[-1.1, 2.1, [0.1, 0.1, -0.2, 1], [0, 0], [0, 0]], [-1.1, 2.4, [0.2, 0.1, 0.1, -1], [0, 0], [0, 0.5]], [-1.2, 2.5, [0.2, 0.1, 0.1, -1], [0, 0], [0, 0.5]], [-1.2, 2.3, [0.1, 0, 0, 0], [0, 0], [0, 0]]],
+  drop: [[1.0, 1.9, [0.8, 0.3, 0.3, 2], [0, 0], [0, 0]], [1.05, 2.0, [0.8, 0.2, 0.2, -2], [0, 0], [0, 0.6]], [1.15, 2.1, [0.6, 0.1, 0.2, -2], [0, 0], [0, 0.6]], [1.2, 2.0, [0.4, 0.1, 0.1, 1], [0, 0], [0, 0]]],
+  bath: [[0.55, 0.82, [-2.8, -4.2, 3.0, 9], [0.5, 1.4], [0, 0]], [0.5, 1.5, [-1.6, -4.4, -0.2, 9], [0.1, 0.5], [0, 0]], [0.95, 1.55, [0.7, 1.9, 1.5, 2.6], [-0.4, -0.9], [0, 0.6]], [0.5, 0.8, [-1, -2, -1, 0], [0, 0], [0, 0]]],
+};
+function armPose(from, to, u, T, wave = 1) {
+  return AZ.map((az, i) => {
+    const s = i % 2 ? -1 : 1, k = i >> 1, a = POSES[from][k], b = POSES[to][k], e = typeof u === 'function' ? u(i) : u, w = sin(T * 2.1 + i * 1.7) * wave, w2 = sin(T * 1.6 + i * 2.6 + 1) * wave, m = (x, y) => mix(x, y, e);
+    return { p: [sin(az) * 0.36, 0.165, 0.03 + cos(az) * 0.33], az: az + w2 * 0.04, el: m(a[0], b[0]) + w * 0.05, L: m(a[1], b[1]), k: a[2].map((q, j) => m(q, b[2][j]) + (j ? w * 0.22 * j : 0)), side: a[3].map((q, j) => (m(q, b[3][j]) + w2 * 0.16) * s), roll: a[4].map((q, j) => m(q, b[4][j]) * s), r: 0.152 * min(1, 0.55 + 0.6 * e) };
+  });
+}
+
+function play(T) {
+  clock.value = T;
+  puffs.clear();
+  let shake = 0, fog = 0, whipX = 0, whipY = 0, drops = 0, sunR = 2.1, sunAt = [0.1, 1.15, -0.4], wallZ = -1.62;
+  const knock = (at, k, d = 6) => { if (T > at) shake += k * exp(-(T - at) * d); };
+  const A = T < 13.42, act3 = whole && T >= 7;
+  if (A) puddle.value.w = puddle2.value.w = 0; // dry floor for the next round
+  stage.visible = T < 9.4; board.visible = T < 9.4;
+  if (whole) { dog.visible = T > 2.78 && T < 7.3; heap.visible = act3; tub.visible = !A; penUp.visible = bearIron.visible = T >= 17.72; brush.visible = T > 14.05 && T < 15.45; }
+  grape.visible = T < 3.45; bear.visible = pen.visible = T < 17.72;
+  if (T < 9.1) arms.visible = false;
+  for (const b of bits) b.step(T);
+
+  // ================================= at the board =================================
+  if (T < 9.1) {
+    const x = penX(T);
+    let y = track([[0, 0.0], [0.3, 0.02], [0.72, 0.12], [1.25, 0.17], [1.7, 0.1], [2.1, 0.28], [2.4, 0.34], [2.78, 1.56], [3.18, 1.54], [3.5, 0.2], [3.62, 0.2], [4.5, 0.2], [4.85, 0.5], [5.3, 0.56], [5.75, 0.74], [6.2, 1.6], [7.0, 1.6], [8.5, 1.56], [9.1, whole ? heap.top(-0.5, 0) - 0.05 - BOARD_Y : -0.13]], T);
+    let tip = track([[0, 0.02], [0.3, 0.03], [0.6, 0.15], [1.1, 0.02], [1.7, -0.13], [2.1, 0.16], [2.7, 0.1], [3.15, 0], [3.5, -0.05], [3.62, -0.02], [4.5, 0], [4.8, 0.24], [5.3, 0.06], [5.75, 0.1], [6.2, 0.2], [7.0, 0.05], [8.6, 0.05], [9.1, 0.2]], T);
+    const tickle = T > 3.6 && T < 4.5 ? sin(T * 27) : 0; y += 0.012 * tickle;
+    const z = track([[0, 0], [2.0, 0], [2.72, -0.22], [3.05, -0.2], [3.3, 0.16], [3.5, 0], [5.8, 0], [6.2, -0.24], [8.5, -0.2], [9.1, 0.169]], T);
+    // ---- raisin / grape
+    const u = grape.u, gx = x - 0.2, off = 1 - ss(1.62, 1.8, T), out = lin(2.72, 3.4, T), roll = 1.75 * out ** 1.7;
+    u.uFront.value.set(mix(gx - 0.06, 2, ss(1.6, 1.78, T)), 0.085, 0, 1); u.uPress.value.set(gx, 0.5, y + 0.012, off); u.uTilt.value = Math.tan(tip);
+    const w = spring(T - 1.7, 3.1, 4.6) * 0.3 + spring(T - 0.5, 4, 5) * 0.03; J(u.uJel.value, w);
+    const wx = 0.2 + roll, fell = max(0, wx - 0.98);
+    grape.position.set(wx, BOARD_Y + 0.262 - fell * fell * 3.2, 0); grape.rotation.z = -roll / 0.3; grape.body.position.y = -0.262;
+    const gm = 1 - ss(gx - 0.14, gx + 0.03, -0.33); grape.stem.position.set(mix(-0.29, -0.335, gm) * u.uJel.value.x, mix(-0.12, 0.01, gm) * u.uJel.value.y, 0); grape.stem.rotation.z = -0.5 * gm;
+    knock(1.72, 0.18); trail(T, 0.35, 1.75, 16, t => onStage(penX(t) - 0.3, BOARD_Y + 0.12, 0.16), { life: 0.9, size: 0.17, a: 0.34, rise: 0.4 });
+    trail(T, 1.68, 1.78, 6, (t, q, r) => onStage(0.2 + (q - 0.5) * 0.7, BOARD_Y + 0.1, 0.22), { life: 0.8, size: 0.2, a: 0.22, rise: 0.25, out: 0.6 });
+    // ---- pug / greyhound
+    let dip = spring(T - 3.2, 4.4, 7) * -0.035 + spring(T - 6.98, 5, 6) * 0.03 - 0.008 * hump(0.3, 1.9, T);
+    if (whole && dog.visible) {
+      const fly = lin(2.82, 3.2, T), du = dog.u, dx = (x - 0.08) / DS, f = mix(dx - 0.05, 3, ss(5.62, 5.78, T)), g = lin(3.66, 3.86, T) * (1 - lin(4.45, 4.62, T));
+      const giggle = g * (0.72 + 0.28 * sin(T * 34)), crouch = ss(6.62, 6.86, T) * (1 - ss(6.9, 6.98, T)), go = lin(6.9, 7.3, T), leap = ss(6.88, 7.0, T);
+      du.uFront.value.set(f, 0.1, 0, 1); du.uPress.value.set(dx, 0.46, (y + 0.015) / DS, ss(4.62, 4.8, T) * (1 - ss(5.6, 5.76, T))); du.uTilt.value = Math.tan(tip);
+      const mh = 1 - ss(f - 0.1, f + 0.1, 0.26), mn = 1 - ss(f - 0.1, f + 0.1, 0.19), pop = spring(T - 5.68, 2.7, 4.4) * 0.22;
+      J(du.uJel.value, spring(T - 3.2, 3.6, 5) * -0.3 + g * 0.05 * sin(T * 37) + pop - crouch * 0.2 + (fly < 1 ? 0.1 : 0));
+      dog.position.set(0.08 + mix(-1.7, 0, fly) + go * go * 5.2, BOARD_Y + (fly < 1 ? 1.35 * fly * (1 - fly) * 1.6 + 0.35 * (1 - fly) : 0) + g * 0.035 * abs(sin(T * 18.5)) + 0.32 * sin(min(1, go * 1.4) * PI * 0.7) * (go > 0), 0);
+      dog.rotation.z = fly < 1 ? mix(0.35, -0.12, fly) : g * 0.02 * sin(T * 29) + 0.16 * leap * (1 - go);
+      const show = ss(5.95, 6.2, T) * (1 - ss(6.45, 6.65, T)), nod = settle(T - 5.75, 1.8, 4);
+      dog.pose(mh, giggle, [mh * 0.06 * sin(T * 9) * show, (1 - mh) * (-0.3 * ss(3.3, 3.7, T) + 0.1 + g * 0.12 * sin(T * 13)) - show * 0.55 * mh, g * 0.09 * sin(T * 31 + 1) * (1 - mh) + mh * 0.1 * (1 - nod)], leap, mn);
+      knock(3.2, 0.32); knock(5.72, 0.22);
+      trail(T, 3.18, 3.24, 7, (t, q, r) => onStage(0.08 + (q - 0.5) * 0.6, BOARD_Y + 0.02, 0.2 * r), { life: 0.6, size: 0.13, a: 0.24, rise: 0.12, out: 0.7, c: DUST });
+      trail(T, 4.7, 5.75, 15, t => onStage(penX(t) - 0.3, BOARD_Y + 0.42, 0.14), { life: 0.9, size: 0.2, a: 0.32, rise: 0.4, seed: 3 });
+      trail(T, 6.92, 7.14, 14, (t, q, r) => onStage((t - 6.92) * 4.4 - 0.4 + q * 0.4, BOARD_Y + 0.04, 0.24 * r), { life: 0.85, size: 0.24, a: 0.42, rise: 0.16, out: 0.5, c: DUST, seed: 9 });
+    }
+    // ---- the heap shuffles in and pushes the furniture aside
+    let hx = 9, push = 0;
+    if (whole && heap.visible) {
+      const steps = [[7.0, 7.52, 2.45, 1.6], [7.56, 8.06, 1.6, 0.8], [8.1, 8.62, 0.8, 0]]; hx = 2.45; let k = 0;
+      for (const [a, b, p, q] of steps) if (T >= a) { const n = lin(a, b, T); hx = mix(p, q, ss(0.12, 0.88, n)); k = 0.15 * sin(n * TAU) * (1 - 0.3 * n); knock(b, 0.2, 8); trail(T, b - 0.06, b + 0.02, 7, (t, r, s) => V(q + (r - 0.5) * 1.7, 0.06, 0.9 * s), { life: 0.8, size: 0.24, a: 0.32, rise: 0.12, out: 0.6, c: DUST, seed: floor(p * 10) }); }
+      J(heap.u.uJel.value, k + spring(T - 8.62, 2.4, 4) * -0.14);
+      heap.position.set(hx, 0, 0.12); heap.scale.setScalar(1); heap.rotation.set(0, -0.22 * clamp(hx), 0.05 * sin(T * 9) * clamp(hx));
+      heap.u.uFront.value.set(-9, 0.1, 0, 1); heap.u.uPress.value.w = 0; heap.u.uWetness.value = 0; heap.u.uNear.value = 1;
+      const blink = max(hump(8.72, 9.02, T), hump(7.7, 7.95, T)); heap.pose(0, mix(0.5, 0.0, blink), track([[7, -0.4], [8.6, -0.3], [8.95, 0]], T), track([[7, 0], [8.7, 0], [9.0, 0.35]], T));
+      push = min(0, hx - 0.78 - 0.9);
+    }
+    board.position.set(push, BOARD_Y + dip * 0.5, 0); board.rotation.z = dip * 0.5 + (push < 0 ? 0.03 * sin(T * 26) * exp(-((T * 2) % 1.08) * 3) : 0);
+    // ---- the penguin, and the bear behind it
+    const P = onStage(x + 0.022 * tickle, BOARD_Y + y + dip * 0.4, z), back = ss(7.2, 8.4, T) * 0.28;
+    pen.position.copy(P); pen.position.z -= back * 0.7; pen.rotation.set(0, -PHI, tip, 'YZX');
+    pen.face.mood(max(hump(2.35, 2.5, T), hump(6.35, 6.5, T)) + (T > 7.4 ? 0.12 : 0), 0); pen.turn(0, 0, 0);
+    const busy = max(hump(0.1, 1.85, T) ** 0.3, hump(4.5, 5.9, T) ** 0.3) , glad = ss(1.75, 2.05, T) * (1 - ss(2.7, 3.0, T)) + ss(5.8, 6.1, T) * (1 - ss(6.8, 7.0, T)), gasp = ss(7.1, 7.5, T) * (1 - ss(8.7, 9.05, T));
+    const B = onStage(x * 0.4 - 0.26 * ss(5.85, 6.2, T) * (1 - ss(6.95, 7.3, T)), 0, -0.75); B.x = mix(B.x, -0.35, ss(8.55, 9.1, T)); const lk = clamp((P.x - B.x) * 0.55, -0.5, 0.5);
+    work({
+      high: ss(0.75, 1.3, y), x: B.x, z: B.z - back, yaw: -PHI * 0.5 + x * 0.1, lean: 0.2 + 0.07 * busy - 0.1 * glad - 0.16 * gasp, twist: x * 0.22, roll: -x * 0.07 * busy, bob: 0.012 * sin(T * 2.6) + 0.02 * glad * abs(sin(T * 7)), hip: 0.03 * sin(T * 3.1),
+      head: [mix(0.42, 0.12, glad) - 0.2 * gasp + 0.03 * sin(T * 5) * busy + (T > 3.6 && T < 4.6 ? -0.08 : 0), mix(lk + 0.12, 0.14 * sin(T * 3.4), glad) + gasp * mix(0.75, 0.1, ss(7.6, 8.6, T)), 0.13 * glad * sin(T * 6.2) - 0.05 + (T > 3.6 && T < 4.7 ? 0.16 : 0)],
+    });
+    bear.face.blink(max(hump(1.95, 2.12, T), hump(4.1, 4.25, T), hump(6.05, 6.2, T), hump(8.3, 8.42, T)));
+    const c = track([[0, [-0.06, 1.5, 0, 1.44, 2.3, 0.13, 0.03]], [0.5, [-0.04, 1.5, 0, 1.42, 2.3, 0.13, 0.02]], [1.6, [0.24, 1.52, 0, 1.44, 2.32, 0.14, 0.0]], [2.4, [0.27, 1.52, 0, 1.4, 2.28, 0.12, -0.03]], [3.0, [0.0, 1.56, 0, 1.6, 2.5, 0.12, 0.02]], [3.6, [-0.02, 1.44, 0, 1.4, 2.25, 0.11, 0.05]], [4.5, [-0.02, 1.42, 0, 1.34, 2.2, 0.11, 0.07]], [5.55, [0.24, 1.52, 0, 1.76, 2.62, 0.1, 0.02]], [6.15, [0.05, 1.55, 0, 1.84, 2.7, 0.1, -0.01]], [6.7, [0.05, 1.56, 0, 1.86, 2.75, 0.1, -0.03]], [7.6, [0.05, 1.4, 0, 1.9, 2.8, 0.11, 0.0]], [8.6, [0.0, 1.22, 0, 1.72, 2.6, 0.12, 0.0]], [9.1, [0.0, 1.24, 0, 1.76, 2.65, 0.12, 0.02]]], T);
+    [shot.x, shot.y, shot.z, shot.w, shot.h, shot.pitch, shot.yaw] = c;
+  }
+
+  // ================================= it grows, and grows =================================
+  else if (A) {
+    const S = track([[9.1, 1], [9.35, 1.05], [9.8, 1.8], [10.05, 1.72], [10.6, 3.05], [10.85, 2.9], [11.6, 4.75], [11.9, 4.6], [13.0, 4.9], [13.42, 4.9]], T);
+    const sw = [lin(9.15, 9.85, T), lin(9.95, 10.65, T), lin(10.8, 11.6, T)], n = T < 9.95 ? 0 : T < 10.8 ? 1 : 2, q = soft(sw[n]), lv = [0, 0.4, 0.74, 1], u = heap.u;
+    u.uAxis.value.set(n === 1 ? -1 : 1, 0, 0, 0); u.uFront.value.set(mix(-1.05, 1.15, q), 0.22, lv[n], lv[n + 1]); u.uPress.value.w = 0; u.uWetness.value = 0; u.uNear.value = S * 0.85; arms.skinM.material.uniforms.uFin.value.z = 0.003 * S;
+    const m = mix(lv[n], lv[n + 1], q), jump = lin(13.12, 13.42, T), sq = ss(12.86, 13.1, T) * (1 - ss(13.1, 13.2, T));
+    J(u.uJel.value, spring(T - 9.62, 2.6, 4) * 0.12 + spring(T - 10.42, 2.3, 4) * 0.12 + spring(T - 11.4, 1.5, 2.6) * 0.13 - sq * 0.2 + jump * 0.25 + 0.012 * sin(T * 2.2) * ss(11.8, 12.2, T));
+    board.position.set(-1.68, BOARD_Y, 0); board.rotation.z = 0;
+    const front = 0.12 + (S - 1) * 0.55; heap.position.set(0, jump ** 1.5 * 22, front); heap.scale.setScalar(S); heap.rotation.set(0.05 * ss(11.9, 12.5, T), 0, 0.02 * sin(T * 3) * ss(11.6, 12, T));
+    const wake = ss(11.3, 11.9, T), smug = ss(12.35, 12.6, T) * (1 - ss(12.9, 13.05, T));
+    heap.pose(clamp(m * 1.02), mix(mix(0.5, 0.42, m), mix(1, 0.6, smug), wake) * (1 - hump(12.02, 12.2, T)) * (1 - 0.6 * hump(10.0, 10.2, T)), mix(0, 0.12 * sin(T * 1.3), wake), mix(0.3, -0.16, wake), 0.1 * smug);
+    // arms burst out one after another
+    arms.visible = T > 10.86; if (arms.visible) { const o = i => settle((T - 10.9 - (i % 4) * 0.09 - (i >> 1) * 0.05) * 0.95, 0.85, 3.1); arms.set(jump > 0 ? armPose('proud', 'leap', soft(jump), T) : armPose('coil', 'proud', o, T, ss(11.8, 12.4, T))); }
+    // the penguin skims over the crown, and the bear rides along
+    const a = mix(0.86, 0.6, m), px = [mix(-0.5, 0.52, q), mix(0.52, -0.5, q), mix(-0.5, 0.12, q)][n] * min(S, 2.1), k = clamp(px / (a * S), -0.9, 0.9), top = heap.top(px / S, m) * u.uJel.value.y * S - 0.07 * (1 - m) + heap.position.y, lift = n < 2 ? 0 : ss(11.55, 11.9, T);
+    const pz = mix(-0.2, front - 0.1 * S * m + 0.05, ss(1.15, 2.4, S)); pen.position.set(px, top + 0.02 + lift * 0.55, pz); const bk = ss(9.75, 10.1, T) * (1 - ss(10.65, 11.0, T)); pen.rotation.set(0, -PHI * mix(1, 0.2, bk), mix(-clamp(k, -0.6, 0.6) * 0.35, 0.14, bk) + lift * 0.4, 'YZX');
+    pen.face.mood(0); pen.turn(0, 0, 0);
+    const by = max(0, top - 1.3), ride = ss(0, 1, by);
+    const on = ss(9.1, 9.45, T);
+    work({ x: px * 0.7, y: by, z: mix(mix(-1.056, -1.0, on), pz - 0.68, ride), yaw: mix(-0.233, -0.12 + px * 0.08, on), lean: mix(0.2, 0.3, on) - 0.22 * lift, twist: px * 0.16, roll: -px * 0.05, bob: 0, head: [mix(0.4, 0.05, lift), clamp(px * 0.3, -0.4, 0.4), 0.1 * lift * sin(T * 6)] });
+    knock(9.62, 0.5); knock(10.42, 0.6); knock(11.35, 0.95, 3.6); knock(13.12, 0.5);
+    [[9.62, 1.25], [10.42, 2.1], [11.35, 3.4]].forEach(([t, r], i) => trail(T, t, t + 0.08, 14 + i * 5, (_, v, w) => { const g = v * TAU * 1.7 + w * 5; return V(sin(g) * r, 0.1, front + cos(g) * r * 0.7); }, { life: 1.2 + 0.25 * i, size: 0.3 * r, a: 0.4, rise: 0.25 * r, out: 0.5 * r, c: DUST, seed: i * 11 }));
+    if (jump > 0) trail(T, 13.12, 13.2, 20, (_, v, w) => V((v - 0.5) * 7, 0.2, front + w * 3), { life: 0.9, size: 1.3, a: 0.5, rise: 0.6, out: 1.6, c: DUST });
+    trail(T, 9.2, 9.8, 8, t => V(mix(-0.5, 0.5, soft(lin(9.15, 9.85, t))) - 0.3, 1.1, 0.6), { life: 0.8, size: 0.24, a: 0.3, rise: 0.5 });
+    trail(T, 10.0, 10.6, 8, t => V(mix(0.6, -0.6, soft(lin(9.95, 10.65, t))) + 0.4, 2.7, 1.6), { life: 0.8, size: 0.4, a: 0.3, rise: 0.6 });
+    const c = track([[9.1, [0, 1.24, 0, 1.76, 2.65, 0.12, 0.02]], [9.4, [0, 1.3, 0, 1.9, 2.8, 0.11, 0.02]], [9.95, [0, 1.75, 0, 2.7, 4.0, 0.08, 0.03]], [10.7, [0, 2.75, 0, 4.1, 6.6, 0.04, 0.0]], [11.8, [0, 5.4, 0, 7.0, 12.2, 0.0, -0.02]], [13.05, [0, 5.3, 0, 6.5, 11.6, 0.0, 0.02]], [13.42, [0, 5.6, 0, 6.5, 11.6, 0.0, 0.0]]], T);
+    [shot.x, shot.y, shot.z, shot.w, shot.h, shot.pitch, shot.yaw] = c; shot.z = front * 0.5; whipY = 0.55 * ss(13.24, 13.42, T);
+    sunR = 1.7 + S * 1.55; sunAt = [0.3, S * 0.95, front * 0.3]; wallZ = -1.62 - (S - 1) * 1.05 - 0.6 * ss(9.1, 9.7, T);
+  }
+
+  // ================================= bath time =================================
+  else {
+    const u = heap.u, fallen = lin(13.44, SPL, T), t = T - SPL, sink = ss(15.25, 15.66, T), born = T > 15.7, up = ss(15.72, 16.1, T), over = lin(16.12, 16.62, T), last = T >= 17.72;
+    whipY = 0.55 * (1 - ss(13.42, 13.56, T)); wallZ = -2.3;
+    const slosh = exp(-max(0, t) * 1.3) * (t > 0);
+    water.position.y = TUB.rim * 0.9 + 0.02 * slosh * sin(t * 13); tub.position.set(TUB.x, 0, TUB.z); tub.rotation.z = 0.02 * slosh * sin(t * 17); crown.step(t);
+    if (!born) {
+      const y = t < 0 ? mix(8.2, 0.8, fallen ** 1.6) : 0.8 - 0.3 * exp(-t * 7) + spring(t, 1.7, 2.6) * 0.16 - sink * 0.5, s = 1.4 - 0.98 * sink;
+      u.uFront.value.set(9, 0.1, 0, 1); u.uAxis.value.set(1, 0, 0, 0); u.uPress.value.w = 0; u.uNear.value = 1; u.uWetness.value = 1; arms.skinM.material.uniforms.uFin.value.z = 0.0035;
+      J(u.uJel.value, t < 0 ? 0.22 : spring(t + 0.05, 2.1, 3.2) * -0.4 + 0.015 * sin(T * 5) - 0.35 * sink); heap.position.set(TUB.x, y, TUB.z); heap.scale.set(s, s, s * 0.8); heap.rotation.set(-0.06, 0.05 * sin(T * 1.7), 0.035 * sin(T * 3.4) * (t > 0));
+      const bliss = ss(14.35, 14.6, T); heap.pose(1, t < 0 ? 1 : mix(1, 0.2 + 0.12 * sin(T * 2), bliss), 0.1 * sin(T), 0.08, 0.05); arms.visible = sink < 0.9;
+      const a = armPose('drop', 'bath', t < 0 ? 0 : 1 - exp(-t * 5.5) * cos(t * 9), T, 0.8);
+      const scrub = ss(14.05, 14.4, T) * (1 - sink), g = sin(T * 13); a[4].k[1] += scrub * (0.5 + 0.18 * g); a[4].k[2] += scrub * 0.5 * g; a[4].el += 0.1 * scrub * g; a[5].k[1] += 0.25 * sin(T * 4); if (sink > 0) for (const v of a) { v.L *= 1 - 0.8 * sink; v.r *= 1 - 0.5 * sink; v.el += sink * 0.9; }
+      arms.set(a);
+      const tp = arms.tip(4, 0.8), w = tp.p.multiplyScalar(s).add(heap.position); brush.position.copy(w); brush.scale.setScalar(1.05 * min(1, scrub * 3)); brush.rotation.set(-0.35, -0.5, 0.75 + 0.16 * g, 'YXZ');
+    } else { // out comes ...
+      const s = 0.94 * mix(0.46, 1, max(up * 0.45, over)), land = T - 16.62, final = last ? T - 17.95 : -1;
+      arms.visible = false; u.uFront.value.set(-9, 0.1, 0, 1); u.uAxis.value.set(1, 0, 0, 0); u.uPress.value.w = 0; u.uWetness.value = 1; u.uNear.value = 1;
+      const y = over <= 0 ? mix(0.42, 0.86, up) : mix(0.86, 0, over) + 1.5 * over * (1 - over); heap.position.set(mix(TUB.x, 0.05, over), max(0, y), mix(TUB.z, 1.02, soft(over))); heap.rotation.set(0.35 * sin(over * PI), 0.0, 0.05 * sin(T * 7) * (1 - over)); heap.scale.setScalar(s);
+      J(u.uJel.value, over <= 0 ? 0.1 * sin(up * PI) + 0.06 * sin(T * 16) * up : over < 1 ? 0.12 * sin(over * PI) : spring(land, 2.5, 3.6) * -0.42);
+      knock(16.62, 0.55); const bl = max(hump(16.85, 17.15, T), hump(17.4, 17.55, T)); heap.pose(0, mix(0.5, 0, bl), 0.12 * sin(T * 1.2), -0.05);
+    }
+    drops = t > 0.05 ? 0.75 * exp(-(t - 0.05) * 0.55) * ss(0.05, 0.2, t) * (1 - ss(16.6, 17.4, T)) : 0;
+    knock(SPL, 1.1, 4);
+    trail(T, SPL, SPL + 0.12, 16, (_, v, w) => V(TUB.x + (v - 0.5) * 2.4, 1.1, TUB.z + w * 0.7), { life: 1.0, size: 0.42, a: 0.5, rise: 1.1, out: 1.5, c: [1, 1.03, 1.06], seed: 4 });
+    trail(T, SPL, SPL + 0.1, 20, (_, v, w) => V(TUB.x + (v - 0.5) * 2.2, 1.35, TUB.z + 0.3 + w * 0.5), { life: 0.95, size: 0.5, a: 0.55, rise: 2.9, out: 1.1, c: [1, 1.03, 1.07], seed: 40 });
+    trail(T, 14.3, 17.4, 26, (_, v, w) => V(TUB.x + (v - 0.5) * 2, 1.1, TUB.z + (w - 0.5) * 0.8), { life: 1.8, size: 0.28, a: 0.13, rise: 0.42, out: 0.15, c: [1, 1, 1], seed: 21 });
+    // foam and bubbles
+    foam.visible = tub.visible; const swell = t > 0 ? 1 : 0.0, hill = ss(14.0, 14.7, T);
+    foamList.forEach((f, i) => { const e = hypot(f.x / TUB.a, f.z / TUB.b), hop = t > 0 ? spring(t - e * 0.05, 2.2, 3) * 0.22 * (1 - e) : 0, g = f.s * (0.62 + 0.5 * hill + 0.06 * sin(T * 2.4 + f.p)) * (t > 0 && t < 0.5 ? mix(0.5, 1, t * 2) : 1); _P.set(f.x * (1 + 0.1 * hill), water.position.y + f.y * (0.7 + 1.1 * hill) + hop + 0.01, f.z * (1 + 0.12 * hill)); foam.setMatrixAt(i, _M.compose(_P, _Q.identity(), _S.set(g, g * 0.92, g))); }); foam.instanceMatrix.needsUpdate = true;
+    bubbles.visible = T > 14.0; if (bubbles.visible) bubList.forEach((b, i) => { const g = T - 14.0 - b.dt, l = 2.6 + b.p * 0.25, r = g > 0 && g < l ? b.s * min(1, g * 4) : 0; _P.set(b.x + 0.16 * sin(g * 1.3 + b.p) + b.w * 0.12 * g, TUB.rim + 0.08 + b.v * g, b.z + 0.15 + 0.12 * cos(g * 1.1 + b.p)); const q = 1 + 0.06 * sin(g * 7 + b.p); bubbles.setMatrixAt(i, _M.compose(_P, _Q.identity(), _S.set(r * q, r / q, r))); }); bubbles.instanceMatrix.needsUpdate = true;
+    puddle.value.set(TUB.x + 0.1, TUB.z + 0.75, 0.15 + 1.35 * ss(0, 0.9, t), t > 0.1 ? 1 : 0); puddle2.value.set(0.05, 1.05, 0.2 + 1.0 * ss(16.6, 17.6, T), T > 16.6 ? 1 : 0);
+
+    // ---- the bear with its iron, watching
+    const gloom = ss(16.55, 16.95, T), spin = lin(17.42, 17.72, T), wow = ss(13.44, 13.6, T) * (1 - ss(14.4, 14.8, T)), nodding = 0.05 * sin(T * 5) * ss(14.6, 14.9, T) * (1 - gloom);
+    if (!last) {
+      const bx = -1.0, bz = -0.92, hold = V(-0.88, 1.24 - 0.1 * gloom + 0.012 * sin(T * 3), -0.24), sp = spin * spin * 9;
+      pen.position.copy(hold); pen.rotation.set(0, -0.35 + sp, 0.06 + 0.02 * sin(T * 2.2), 'YZX');
+      const cross = ss(16.75, 16.95, T); pen.turn(0, cross * -0.75 * (1 - ss(17.25, 17.4, T)), 0); pen.face.mood(max(0.5 * cross, hump(14.2, 14.4, T)), cross * 1.0);
+      work({ x: bx, z: bz, yaw: 0.16 + sp, lean: 0.08 + 0.12 * gloom - 0.1 * wow, head: [mix(-0.3 * wow + 0.05, 0.42, gloom) + nodding, mix(0.55, 0.45, gloom), -0.05 + 0.1 * gloom], bob: -0.02 * gloom });
+      bear.face.blink(max(hump(13.78, 13.95, T), hump(15.2, 15.32, T), 0.55 * gloom));
+      bear.furM.uniforms.uWet.value = 0.5 * ss(0.1, 0.5, t);
+    } else {
+      // ---- and now the other way round: the penguin irons with the bear
+      const k = track([[17.72, -0.62], [18.12, -0.66], [19.35, 0.42], [20.4, 0.62]], T), yaw = 0.95, d = V(cos(yaw), 0, sin(yaw)), m = lin(18.2, 19.4, T), c = V(0.0, 0, 0.98).addScaledVector(d, k * 1.15), hH = track([[17.72, 1.15], [18.02, 0.74], [18.3, 0.56], [18.9, 0.5], [19.4, 0.62], [20.0, 1.05]], T), tilt = track([[17.72, 0.1], [18.1, 0.12], [18.9, 0], [19.6, -0.05]], T);
+      bearIron.position.set(c.x, hH + spring(T - 18.02, 4, 6) * 0.05, c.z); bearIron.rotation.set(0, -yaw, tilt, 'YZX'); bearIron.furM.uniforms.uWet.value = 0.3; bearIron.face.blink(hump(18.7, 18.82, T));
+      const uH = heap.u, loc = V(d.x, 0, d.z), hs = 0.94 * (1 + 0.45 * ss(18.8, 19.9, T)), hx = k * 1.15 / hs; uH.uAxis.value.set(loc.x, 0, loc.z, 0); uH.uFront.value.set(mix(-1.3, 1.4, soft(m)), 0.2, 0, 0.85); uH.uPress.value.set(hx - 0.05, 2.9, (hH + 0.02) / hs, ss(17.95, 18.1, T) * (1 - ss(19.6, 20.1, T))); uH.uTilt.value = Math.tan(tilt);
+      heap.scale.setScalar(hs); J(uH.uJel.value, spring(T - 18.02, 3, 5) * -0.2); heap.pose(0.85 * ss(0.35, 0.8, m), mix(0.35, 1, ss(18.1, 18.4, T)), 0.1, 0.25);
+      const strain = 0.5 + 0.5 * sin(T * 9), at = c.clone().addScaledVector(d, -0.12).add(V(sin(yaw) * 0.0, 0, 0)), n = V(sin(yaw), 0, -cos(yaw)); at.addScaledVector(n, 0.43);
+      penUp.position.set(at.x, hH + 0.37 + 0.02 * strain, at.z); penUp.rotation.set(0.36 + 0.06 * strain, -yaw + 0.18, 0, 'YXZ'); penUp.face.mood(0.34 + 0.1 * strain, 0.9); penUp.turn(0.06 * strain, 0.62, 0);
+      trail(T, 18.15, 19.4, 16, t => { const q = track([[17.72, -0.62], [18.12, -0.66], [19.35, 0.42], [20.4, 0.62]], t); return V(0, 0.5, 0.98).addScaledVector(d, q * 1.15 - 1.0); }, { life: 1, size: 0.36, a: 0.36, rise: 0.5, seed: 17 });
+      knock(18.02, 0.35);
+    }
+    for (const q of [1, -1]) trail(T, 16.95, 17.3, 7, (_, v) => V(-0.5, 1.45, -0.09 + q * 0.09), { life: 0.5, size: 0.07, a: 0.65, rise: 0.75, out: 0.12, c: [1, 1, 1], seed: 50 + q });
+    whipX = 0.16 * hump(17.42, 17.9, T);
+    trail(T, 17.4, 17.85, 26, (_, v, w) => V(-0.85 + (v - 0.5) * 1.3, 0.5 + w * 1.7, 0.1 + (NZ[(v * 63) | 0] - 0.3) * 0.7), { life: 0.55, size: 0.5, a: 0.75, rise: 0.3, out: 0.7, c: [1, 0.96, 0.9], seed: 33 });
+    const c = track([[13.42, [-0.1, 2.0, -0.2, 2.6, 4.3, 0.06, 0.04]], [SPL, [-0.1, 1.9, -0.2, 2.5, 4.1, 0.06, 0.04]], [14.5, [-0.04, 1.68, -0.2, 2.26, 3.7, 0.08, 0.02]], [15.4, [-0.02, 1.58, -0.2, 2.16, 3.5, 0.09, 0.0]], [16.1, [-0.05, 1.32, 0, 2.16, 3.2, 0.11, 0.02]], [16.7, [-0.12, 1.12, 0.3, 2.1, 3.0, 0.14, 0.04]], [17.1, [-0.6, 1.54, 0, 1.04, 1.7, 0.04, 0.14]], [17.42, [-0.6, 1.52, 0, 0.98, 1.6, 0.04, 0.14]], [18.0, [0.02, 1.0, 0.8, 1.95, 2.7, 0.17, 0.0]], [19.4, [0.44, 1.02, 0.95, 1.92, 2.6, 0.17, -0.03]], [20.4, [0.56, 1.12, 1.05, 1.88, 2.5, 0.17, -0.05]]], T);
+    [shot.x, shot.y, shot.z, shot.w, shot.h, shot.pitch, shot.yaw] = c;
+    sunR = 3.1; sunAt = [0, 1.3, 0.1];
+  }
+  if (arms.visible) { heap.updateMatrix(); arms.matrixAutoUpdate = false; arms.matrix.copy(heap.matrix); arms.matrixWorldNeedsUpdate = true; }
+  fog = max(ss(LOOP - 0.62, LOOP - 0.06, T), 1 - ss(0.0, 0.42, T));
+  // motes of dust, drifting through the sunlight
+  if (T < 9.4 || T > 14) for (let i = 0; i < 30; i++) { const a = NZ[i], b = NZ[i + 30], c = NZ[(i * 7 + 11) % 64]; puffs.add(-1.1 + 2.2 * ((a + T * 0.008 * (b - 0.3) + 1) % 1), 0.7 + 2.1 * ((b + T * 0.012 * (c - 0.4) + 1) % 1) + 0.03 * sin(T * 0.8 + i), -0.3 + 1.1 * c, 0.0035 + 0.0045 * a, 0.55 * (0.55 + 0.45 * sin(T * (0.7 + c) + i * 2)), 0.5, 0, [1.5, 1.35, 1.1]); }
+  puffs.done();
+  wall.position.set(0, 10, wallZ);
+  const thin = quality < 0.75 ? 0.55 : 1; // a lighter coat for slower machines
+  for (const b of [bear, bearIron]) if (b) { b.furM.uniforms.uWide.value = max(1, (shot.w / 1.9) * 0.9) * (thin < 1 ? 1.4 : 1); b.coat.geometry.instanceCount = floor(b.coat.geometry.whole * thin); }
+  if (T < 13) bear.furM.uniforms.uWet.value = 0;
+  aimSun(...sunAt, sunR);
+  look(T, shake);
+  lens.uniforms.fog.value = fog; lens.uniforms.whip.value.set(whipX, whipY); lens.uniforms.drops.value = drops;
+}
+
+/* ------------------------------------------------------------------ *
+ *  CURTAIN UP
+ * ------------------------------------------------------------------ */
+const tiny = RT({ samples: 4, depthBuffer: true }), backstage = show => { const old = []; scene.traverse(o => { if (o.visible !== show) { old.push(o); o.visible = show; } }); return () => old.forEach(o => (o.visible = !show)); };
+{ // While the sculptors work, the graphics card meets every material: three-cornered stand-ins wear the costumes.
+  const f = () => new Float32Array([0, 0, 0, 0.01, 0, 0, 0, 0.01, 0]), one = () => new Float32Array(3).fill(1), c = () => new Uint8Array(12);
+  const m = { n: 3, idx: new Uint32Array([0, 1, 2]), dir: f(), posA: f(), posB: f(), posC: f(), norA: f(), norB: f(), norC: f(), aoA: one(), aoB: one(), aoC: one(), crease: one(), head: one(), colA: c(), colB: c() };
+  const extras = [ironable(dogGeo(m), DOG_F, ironU()), ironable(ironGeo(m), HEAP_F, heapU()), ironable(ironGeo(m), GRAPE_F, ironU())];
+  scene.add(...extras); aimSun(0, 1, 0, 3); cam.position.set(0, 1, 9); cam.lookAt(0, 1, 0); puffs.clear(); puffs.add(0, 1, 0, 0.1, 0.5, 0.5); puffs.done();
+  const undo = backstage(true); gl.setRenderTarget(tiny); gl.render(scene, cam); undo(); scene.remove(...extras);
+}
+await cast();
+play(0.42);
+shoot();
+let start = performance.now() - 420, last = 0;
+const unseen = [], pace = { sum: 0, n: -20, before: 0, settled: false };
+function keepUp(dt) { // a machine that cannot keep up gets fewer pixels, not fewer frames
+  if (pace.settled || dt > 200 || document.visibilityState !== 'visible' || ++pace.n < 1) return;
+  pace.sum += dt; if (pace.n < 50) return;
+  const avg = pace.sum / pace.n, helped = !pace.before || avg < pace.before * 0.94; pace.sum = pace.n = 0; pace.before = 0;
+  if (!helped) { quality = min(1, quality / 0.82); pace.settled = true; fit(); } // pixels were not the problem: take them back
+  else if (avg > 20 && quality > 0.55) { pace.before = avg; quality *= 0.82; fit(); }
+}
+function tick(now) {
+  requestAnimationFrame(tick);
+  const dt = now - last; last = now;
+  keepUp(dt);
+  if (dt > 400) start += dt - 16; // after a pause, carry on where we were
+  let T = (now - start) / 1000;
+  if (!whole && T > 2.5) { start = now - 2500; T = 2.42 + 0.08 * cos((now % 1000) / 1000 * TAU); } // admire the grape until the pug is dressed
+  T %= LOOP;
+  play(T);
+  if (unseen.length && T > 1.85) { // the big ones are carried in during the pause after the grape
+    const o = unseen.shift(), v = o.visible; o.visible = true; gl.setRenderTarget(tiny); gl.render(scene, cam); o.visible = v;
+  }
+  shoot();
+}
+requestAnimationFrame(t => { last = t; tick(t); });
+await rest();
+unseen.push(dog, heap, penUp, bearIron);
+</script>
+</body>
+</html>
