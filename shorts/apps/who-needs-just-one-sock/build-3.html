@@ -1,0 +1,3756 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #5ec2f2;
+    user-select: none;
+    -webkit-user-select: none;
+    touch-action: none;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+  }
+</style>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.min.js';
+
+// ============================================================
+// CORE RENDERER, SCENE, LIGHTING & PROCEDURAL BEACH ENVIRONMENT
+// ============================================================
+const LOOP_DURATION = 18.0;
+
+const renderer = new THREE.WebGLRenderer({
+  antialias: true,
+  powerPreference: 'high-performance',
+  alpha: false
+});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.02;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0xbde7fa, 0.0082);
+
+const camera = new THREE.PerspectiveCamera(46, window.innerWidth / window.innerHeight, 0.1, 220);
+camera.position.set(-0.35, 1.48, 3.35);
+
+// Helpers
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const smoothstep = (e0, e1, x) => {
+  const t = clamp((x - e0) / (e1 - e0), 0, 1);
+  return t * t * (3 - 2 * t);
+};
+const easeOutCubic = t => 1 - Math.pow(1 - clamp(t, 0, 1), 3);
+const easeInOutCubic = t => {
+  t = clamp(t, 0, 1);
+  return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+};
+const easeOutBack = t => {
+  t = clamp(t, 0, 1);
+  const c1 = 1.70158, c3 = c1 + 1;
+  return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+};
+const easeOutElastic = t => {
+  t = clamp(t, 0, 1);
+  if (t === 0 || t === 1) return t;
+  return Math.pow(2, -10 * t) * Math.sin((t * 10 - 0.75) * (2 * Math.PI) / 3) + 1;
+};
+
+// Deterministic PRNG for repeatable lush beach scatter & sock fountain
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function() {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rand = mulberry32(918273);
+
+// ============================================================
+// PROCEDURAL PMREM ENVIRONMENT MAP (BLAZING BEACH SUN + SEA)
+// ============================================================
+function createBeachEnvMap() {
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  pmrem.compileEquirectangularShader();
+  const envScene = new THREE.Scene();
+
+  const envGeo = new THREE.SphereGeometry(20, 32, 16);
+  const envMat = new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    uniforms: {
+      uSunDir: { value: new THREE.Vector3(0.55, 0.72, 0.42).normalize() }
+    },
+    vertexShader: `
+      varying vec3 vDir;
+      void main() {
+        vDir = normalize(position);
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      varying vec3 vDir;
+      uniform vec3 uSunDir;
+      void main() {
+        float y = vDir.y;
+        vec3 skyTop = vec3(0.11, 0.48, 0.92);
+        vec3 skyHor = vec3(0.75, 0.93, 1.0);
+        vec3 seaCol = vec3(0.10, 0.62, 0.74);
+        vec3 sandCol = vec3(0.95, 0.80, 0.56);
+        vec3 col;
+        if (y >= 0.0) {
+          col = mix(skyHor, skyTop, pow(y, 0.55));
+        } else {
+          col = mix(seaCol, sandCol, smoothstep(-0.04, -0.35, y));
+        }
+        float sunDot = max(dot(normalize(vDir), uSunDir), 0.0);
+        col += vec3(1.0, 0.96, 0.82) * pow(sunDot, 22.0) * 1.4;
+        col += vec3(2.8, 2.5, 2.0) * pow(sunDot, 240.0);
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `
+  });
+  envScene.add(new THREE.Mesh(envGeo, envMat));
+  const rt = pmrem.fromScene(envScene, 0.02);
+  envGeo.dispose();
+  envMat.dispose();
+  pmrem.dispose();
+  return rt.texture;
+}
+scene.environment = createBeachEnvMap();
+
+// ============================================================
+// SUNLIGHT, BOUNCE FILL & SHADOW RIG
+// ============================================================
+const SUN_DIR = new THREE.Vector3(0.55, 0.78, 0.42).normalize();
+
+const hemiLight = new THREE.HemisphereLight(0x88dcff, 0xedb872, 0.66);
+scene.add(hemiLight);
+
+const sunLight = new THREE.DirectionalLight(0xfff1d4, 2.95);
+sunLight.position.copy(SUN_DIR).multiplyScalar(26);
+sunLight.castShadow = true;
+sunLight.shadow.mapSize.set(1536, 1536);
+sunLight.shadow.camera.near = 4;
+sunLight.shadow.camera.far = 55;
+sunLight.shadow.camera.left = -7.5;
+sunLight.shadow.camera.right = 7.5;
+sunLight.shadow.camera.top = 12.0;
+sunLight.shadow.camera.bottom = -6.0;
+sunLight.shadow.bias = -0.00045;
+sunLight.shadow.normalBias = 0.028;
+scene.add(sunLight);
+scene.add(sunLight.target);
+
+// Warm beach bounce + cool turquoise rim light
+const rimLight = new THREE.DirectionalLight(0x6de3f5, 0.65);
+rimLight.position.set(-10, 6, -12);
+scene.add(rimLight);
+
+const sandBounce = new THREE.DirectionalLight(0xffd296, 0.42);
+sandBounce.position.set(0, -5, 6);
+scene.add(sandBounce);
+
+// ============================================================
+// SKY DOME SHADER (FULL TROPICAL SUN & SOFT CUMULUS CLOUDS)
+// ============================================================
+const skyUniforms = {
+  uSunDir: { value: SUN_DIR.clone() },
+  uTime: { value: 0 }
+};
+const skyGeo = new THREE.SphereGeometry(145, 48, 28);
+const skyMat = new THREE.ShaderMaterial({
+  side: THREE.BackSide,
+  depthWrite: false,
+  uniforms: skyUniforms,
+  vertexShader: `
+    varying vec3 vWorldDir;
+    void main() {
+      vec4 wp = modelMatrix * vec4(position, 1.0);
+      vWorldDir = normalize(wp.xyz);
+      gl_Position = projectionMatrix * viewMatrix * wp;
+    }
+  `,
+  fragmentShader: `
+    varying vec3 vWorldDir;
+    uniform vec3 uSunDir;
+    uniform float uTime;
+
+    float hash(vec2 p) {
+      return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+    }
+    float noise(vec2 p) {
+      vec2 i = floor(p);
+      vec2 f = fract(p);
+      f = f * f * (3.0 - 2.0 * f);
+      float a = hash(i);
+      float b = hash(i + vec2(1.0, 0.0));
+      float c = hash(i + vec2(0.0, 1.0));
+      float d = hash(i + vec2(1.0, 1.0));
+      return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+    }
+    float fbm(vec2 p) {
+      float v = 0.0, a = 0.5;
+      for (int i = 0; i < 4; i++) {
+        v += a * noise(p);
+        p = p * 2.03 + vec2(13.1, 7.7);
+        a *= 0.5;
+      }
+      return v;
+    }
+
+    void main() {
+      vec3 d = normalize(vWorldDir);
+      float h = max(d.y, 0.0);
+      vec3 zenith = vec3(0.09, 0.45, 0.90);
+      vec3 midSky = vec3(0.32, 0.72, 0.97);
+      vec3 horizon = vec3(0.84, 0.95, 1.00);
+      vec3 col = mix(horizon, midSky, smoothstep(0.0, 0.24, h));
+      col = mix(col, zenith, smoothstep(0.20, 0.78, h));
+
+      // Warm horizon sunlight glow
+      float sunAmt = max(dot(d, uSunDir), 0.0);
+      col += vec3(1.0, 0.92, 0.72) * pow(sunAmt, 7.0) * 0.32;
+      col += vec3(1.0, 0.97, 0.86) * pow(sunAmt, 42.0) * 0.65;
+      col += vec3(1.8, 1.75, 1.55) * smoothstep(0.9972, 0.9994, sunAmt);
+
+      // Distant sunlit beach cumulus clouds
+      if (d.y > 0.035) {
+        vec2 uv = d.xz / (d.y + 0.18) * 0.75 + vec2(uTime * 0.008, 0.0);
+        float c = fbm(uv * 1.45);
+        float cloudMask = smoothstep(0.54, 0.77, c) * smoothstep(0.035, 0.17, d.y) * smoothstep(0.68, 0.22, d.y);
+        float lit = smoothstep(0.45, 0.82, fbm(uv * 1.45 + uSunDir.xz * 0.15));
+        vec3 cloudCol = mix(vec3(0.80, 0.90, 0.98), vec3(1.0, 0.99, 0.96), lit);
+        col = mix(col, cloudCol, cloudMask * 0.78);
+      }
+
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `
+});
+scene.add(new THREE.Mesh(skyGeo, skyMat));
+
+// ============================================================
+// PROCEDURAL SAND TEXTURES & SCULPTED BEACH TERRAIN
+// ============================================================
+function createSandTextures() {
+  const size = 512;
+  const colCanvas = document.createElement('canvas');
+  const bumpCanvas = document.createElement('canvas');
+  colCanvas.width = bumpCanvas.width = size;
+  colCanvas.height = bumpCanvas.height = size;
+  const cCtx = colCanvas.getContext('2d');
+  const bCtx = bumpCanvas.getContext('2d');
+
+  const cImg = cCtx.createImageData(size, size);
+  const bImg = bCtx.createImageData(size, size);
+  const r = mulberry32(424242);
+
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const idx = (y * size + x) * 4;
+      const nx = (x / size) * Math.PI * 2;
+      const ny = (y / size) * Math.PI * 2;
+      // Wind-swept beach sand ripples
+      const ripple = Math.sin(ny * 10 + Math.sin(nx * 2) * 1.3) * 0.5 + 0.5;
+      const micro = Math.sin(nx * 23 + ny * 17) * 0.25 + 0.5;
+      const grain = r();
+      const sparkle = grain > 0.992 ? 42 : 0;
+
+      const shade = 0.88 + ripple * 0.08 + (grain - 0.5) * 0.11;
+      cImg.data[idx]     = clamp(Math.round(244 * shade + sparkle), 0, 255);
+      cImg.data[idx + 1] = clamp(Math.round(212 * shade + sparkle * 0.9), 0, 255);
+      cImg.data[idx + 2] = clamp(Math.round(156 * shade + sparkle * 0.7), 0, 255);
+      cImg.data[idx + 3] = 255;
+
+      const bVal = clamp(Math.round((ripple * 0.55 + micro * 0.15 + grain * 0.30) * 255), 0, 255);
+      bImg.data[idx] = bImg.data[idx + 1] = bImg.data[idx + 2] = bVal;
+      bImg.data[idx + 3] = 255;
+    }
+  }
+  cCtx.putImageData(cImg, 0, 0);
+  bCtx.putImageData(bImg, 0, 0);
+
+  const map = new THREE.CanvasTexture(colCanvas);
+  map.wrapS = map.wrapT = THREE.RepeatWrapping;
+  map.repeat.set(16, 16);
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.anisotropy = 8;
+
+  const bumpMap = new THREE.CanvasTexture(bumpCanvas);
+  bumpMap.wrapS = bumpMap.wrapT = THREE.RepeatWrapping;
+  bumpMap.repeat.set(16, 16);
+  bumpMap.anisotropy = 8;
+
+  return { map, bumpMap };
+}
+
+function getBeachHeight(x, z) {
+  // Flat playable sunlit stage around (0, 0) sloping gently down to ocean at z < -8
+  let h = 0;
+  // Gentle dunes off to the far sides & foreground
+  const stageDist = Math.hypot(x * 0.55, (z - 0.5) * 0.5);
+  const duneMask = smoothstep(2.6, 8.5, stageDist);
+  h += (Math.sin(x * 0.22 + 0.7) * Math.cos(z * 0.19) * 0.55 + Math.sin(x * 0.45 - z * 0.3) * 0.18) * duneMask;
+  // Slope down to shoreline behind z = -6.5
+  const shoreSlope = smoothstep(-5.5, -18.0, z);
+  h -= shoreSlope * 1.45;
+  // Subtle micro-mound under washing machine edges
+  const wmDist = Math.hypot(x - 0.55, z - 0.0);
+  h += Math.exp(-Math.pow((wmDist - 0.72) * 3.8, 2)) * 0.045;
+  return h;
+}
+
+const sandTex = createSandTextures();
+const beachGeo = new THREE.PlaneGeometry(110, 90, 128, 112);
+beachGeo.rotateX(-Math.PI / 2);
+const bPos = beachGeo.attributes.position;
+const bColors = new Float32Array(bPos.count * 3);
+const cDry = new THREE.Color(0xf6d8a2);
+const cWarm = new THREE.Color(0xebc184);
+const cWet = new THREE.Color(0xb88b58);
+const cTmp = new THREE.Color();
+
+for (let i = 0; i < bPos.count; i++) {
+  const x = bPos.getX(i);
+  const z = bPos.getZ(i);
+  const y = getBeachHeight(x, z);
+  bPos.setY(i, y);
+
+  // Darken wet shoreline sand where waves wash up
+  const wetFactor = smoothstep(-7.5, -11.8, z);
+  const warmMix = smoothstep(-3.0, 5.0, z) * 0.35 + (Math.sin(x * 0.3 + z * 0.25) * 0.5 + 0.5) * 0.2;
+  cTmp.copy(cDry).lerp(cWarm, warmMix).lerp(cWet, wetFactor);
+  bColors[i * 3] = cTmp.r;
+  bColors[i * 3 + 1] = cTmp.g;
+  bColors[i * 3 + 2] = cTmp.b;
+}
+beachGeo.setAttribute('color', new THREE.BufferAttribute(bColors, 3));
+beachGeo.computeVertexNormals();
+
+const beachMat = new THREE.MeshStandardMaterial({
+  map: sandTex.map,
+  bumpMap: sandTex.bumpMap,
+  bumpScale: 0.032,
+  vertexColors: true,
+  roughness: 0.86,
+  metalness: 0.02
+});
+const beachMesh = new THREE.Mesh(beachGeo, beachMat);
+beachMesh.receiveShadow = true;
+scene.add(beachMesh);
+
+// ============================================================
+// ANIMATED TURQUOISE OCEAN & SHORELINE SURF SHADER
+// ============================================================
+const oceanUniforms = {
+  uTime: { value: 0 },
+  uSunDir: { value: SUN_DIR.clone() }
+};
+const oceanGeo = new THREE.PlaneGeometry(200, 120, 96, 64);
+oceanGeo.rotateX(-Math.PI / 2);
+oceanGeo.translate(0, -0.46, -68.5);
+
+const oceanMat = new THREE.ShaderMaterial({
+  transparent: true,
+  uniforms: oceanUniforms,
+  vertexShader: `
+    uniform float uTime;
+    varying vec3 vWorldPos;
+    varying float vWave;
+    void main() {
+      vec3 p = position;
+      float shoreDist = max(0.0, -p.z - 8.5);
+      float swell = sin(p.z * 0.42 + uTime * 1.85 + sin(p.x * 0.14) * 1.5) * 0.14
+                  + sin(p.x * 0.28 - p.z * 0.65 + uTime * 2.4) * 0.06;
+      p.y += swell * smoothstep(0.0, 6.0, shoreDist);
+      vWave = swell;
+      vec4 wp = modelMatrix * vec4(p, 1.0);
+      vWorldPos = wp.xyz;
+      gl_Position = projectionMatrix * viewMatrix * wp;
+    }
+  `,
+  fragmentShader: `
+    uniform float uTime;
+    uniform vec3 uSunDir;
+    varying vec3 vWorldPos;
+    varying float vWave;
+
+    float hash(vec2 p) {
+      return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+    }
+    float noise(vec2 p) {
+      vec2 i = floor(p);
+      vec2 f = fract(p);
+      f = f * f * (3.0 - 2.0 * f);
+      return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
+                 mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);
+    }
+
+    void main() {
+      vec3 V = normalize(cameraPosition - vWorldPos);
+      float depthZ = clamp((-vWorldPos.z - 9.2) / 38.0, 0.0, 1.0);
+
+      // Animated normal perturbation for sun glitter
+      vec2 p = vWorldPos.xz;
+      float n1 = noise(p * 0.55 + vec2(uTime * 0.4, uTime * 0.7));
+      float n2 = noise(p * 1.45 - vec2(uTime * 0.65, -uTime * 0.35));
+      vec3 N = normalize(vec3((n1 - 0.5) * 0.26 + (n2 - 0.5) * 0.14, 1.0, (n2 - 0.5) * 0.26 + vWave * 0.8));
+
+      vec3 shallowCol = vec3(0.16, 0.82, 0.84);
+      vec3 midCol     = vec3(0.04, 0.56, 0.76);
+      vec3 deepCol    = vec3(0.03, 0.25, 0.56);
+      vec3 waterCol = mix(shallowCol, midCol, smoothstep(0.0, 0.32, depthZ));
+      waterCol = mix(waterCol, deepCol, smoothstep(0.28, 0.95, depthZ));
+
+      // Fresnel sky reflection
+      float fresnel = pow(1.0 - max(dot(N, V), 0.0), 4.0);
+      vec3 skyRefl = vec3(0.62, 0.88, 1.0);
+      waterCol = mix(waterCol, skyRefl, fresnel * 0.68);
+
+      // Sun specular sparkle
+      vec3 H = normalize(uSunDir + V);
+      float spec = pow(max(dot(N, H), 0.0), 180.0);
+      float broadSpec = pow(max(dot(N, H), 0.0), 28.0);
+      waterCol += vec3(1.0, 0.98, 0.86) * (spec * 2.2 + broadSpec * 0.25);
+
+      // Animated breaking white surf foam near the beach edge
+      float surfLine = -10.5 + sin(vWorldPos.x * 0.18 + uTime * 0.9) * 0.8 + sin(uTime * 1.7) * 0.9;
+      float dSurf = abs(vWorldPos.z - surfLine);
+      float foamNoise = noise(p * 1.8 + vec2(0.0, uTime * 1.1));
+      float foam = smoothstep(1.35, 0.12, dSurf) * smoothstep(0.28, 0.72, foamNoise);
+      float foam2 = smoothstep(0.9, 0.05, abs(vWorldPos.z - (surfLine - 3.6 + sin(uTime * 1.45) * 0.7))) * smoothstep(0.45, 0.8, foamNoise);
+      waterCol = mix(waterCol, vec3(0.98, 0.99, 1.0), clamp(foam + foam2 * 0.65, 0.0, 0.95));
+
+      // Soft shoreline fade
+      float alpha = smoothstep(-8.8, -10.4, vWorldPos.z);
+      alpha = clamp(alpha + foam * 0.6, 0.0, 0.96);
+
+      // Subtle horizon haze blend
+      float fogF = smoothstep(45.0, 125.0, length(vWorldPos.xz));
+      waterCol = mix(waterCol, vec3(0.76, 0.92, 0.99), fogF * 0.78);
+
+      gl_FragColor = vec4(waterCol, alpha);
+    }
+  `
+});
+scene.add(new THREE.Mesh(oceanGeo, oceanMat));
+
+// ============================================================
+// SUNLIT BEACH DETAILS: DRIFTWOOD, SEASHELLS, SWAYING SEA OATS
+// ============================================================
+function createWoodTexture(baseHex, grainHex) {
+  const c = document.createElement('canvas');
+  c.width = 256; c.height = 256;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = baseHex;
+  ctx.fillRect(0, 0, 256, 256);
+  const r = mulberry32(7711);
+  for (let i = 0; i < 140; i++) {
+    const x = r() * 256;
+    ctx.strokeStyle = grainHex;
+    ctx.globalAlpha = 0.08 + r() * 0.22;
+    ctx.lineWidth = 1 + r() * 3;
+    ctx.beginPath();
+    ctx.moveTo(x, 0);
+    ctx.bezierCurveTo(x + (r() - 0.5) * 14, 85, x + (r() - 0.5) * 14, 170, x + (r() - 0.5) * 8, 256);
+    ctx.stroke();
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+const woodTex = createWoodTexture('#cbb594', '#7a6244');
+const woodMat = new THREE.MeshStandardMaterial({
+  map: woodTex,
+  bumpMap: woodTex,
+  bumpScale: 0.025,
+  roughness: 0.88,
+  metalness: 0.0
+});
+
+// Weathered driftwood logs resting off-center in the beach sand
+function addDriftwood(x, z, rotY, len, rad) {
+  const g = new THREE.CylinderGeometry(rad * 0.72, rad, len, 10, 6);
+  const pos = g.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const py = pos.getY(i);
+    pos.setX(i, pos.getX(i) + Math.sin(py * 1.4) * 0.07);
+    pos.setZ(i, pos.getZ(i) + Math.cos(py * 1.1) * 0.05);
+  }
+  g.computeVertexNormals();
+  const m = new THREE.Mesh(g, woodMat);
+  m.rotation.set(Math.PI * 0.5 + 0.06, rotY, 0.08);
+  m.position.set(x, getBeachHeight(x, z) + rad * 0.52, z);
+  m.castShadow = true;
+  m.receiveShadow = true;
+  scene.add(m);
+}
+addDriftwood(-3.6, -2.2, 0.65, 2.3, 0.14);
+addDriftwood(4.3, -3.4, -0.45, 2.8, 0.17);
+addDriftwood(-5.2, 1.5, 1.15, 1.7, 0.11);
+
+// Sculpted colorful tropical seashells & starfish scattered naturally in the sand
+function createSeashellGeometry() {
+  const geo = new THREE.SphereGeometry(0.11, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.58);
+  const pos = geo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+    const ang = Math.atan2(z, x);
+    const rib = 1.0 + Math.sin(ang * 11) * 0.09;
+    pos.setXYZ(i, x * rib * 1.15, y * 0.62 * rib, z * rib);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+const shellGeo = createSeashellGeometry();
+const shellColors = [0xfff2e4, 0xffc6b8, 0xf7dca6, 0xffe4d6, 0xe8b5b0];
+for (let i = 0; i < 24; i++) {
+  const a = rand() * Math.PI * 2;
+  const dist = 1.3 + rand() * 6.5;
+  const x = Math.cos(a) * dist;
+  const z = Math.sin(a) * dist - 0.6;
+  if (Math.hypot(x - 0.55, z) < 1.15) continue;
+  const sMat = new THREE.MeshStandardMaterial({
+    color: shellColors[i % shellColors.length],
+    roughness: 0.42,
+    metalness: 0.04
+  });
+  const shell = new THREE.Mesh(shellGeo, sMat);
+  const sc = 0.55 + rand() * 0.9;
+  shell.scale.setScalar(sc);
+  shell.position.set(x, getBeachHeight(x, z) + 0.015 * sc, z);
+  shell.rotation.set((rand() - 0.5) * 0.35, rand() * Math.PI * 2, (rand() - 0.5) * 0.35);
+  shell.castShadow = true;
+  shell.receiveShadow = true;
+  scene.add(shell);
+}
+
+// Starfish resting on foreground right sand
+function addStarfish(x, z, rotY, colHex) {
+  const group = new THREE.Group();
+  const mat = new THREE.MeshStandardMaterial({ color: colHex, roughness: 0.68 });
+  for (let i = 0; i < 5; i++) {
+    const ang = (i / 5) * Math.PI * 2;
+    const arm = new THREE.Mesh(new THREE.ConeGeometry(0.055, 0.24, 8), mat);
+    arm.rotation.z = -Math.PI / 2;
+    arm.rotation.y = ang;
+    arm.position.set(Math.cos(ang) * 0.10, 0.02, -Math.sin(ang) * 0.10);
+    arm.scale.set(1, 1, 0.48);
+    arm.castShadow = true;
+    arm.receiveShadow = true;
+    group.add(arm);
+  }
+  const hub = new THREE.Mesh(new THREE.SphereGeometry(0.065, 10, 8), mat);
+  hub.scale.set(1, 0.45, 1);
+  hub.position.y = 0.02;
+  group.add(hub);
+  group.position.set(x, getBeachHeight(x, z) + 0.01, z);
+  group.rotation.y = rotY;
+  scene.add(group);
+}
+addStarfish(1.75, 1.35, 0.4, 0xf26b4e);
+addStarfish(-2.3, 1.85, 1.9, 0xf49342);
+
+// Swaying coastal beach grass tufts along edges
+const grassBlades = [];
+const grassMat = new THREE.MeshStandardMaterial({
+  color: 0x73a849,
+  roughness: 0.72,
+  side: THREE.DoubleSide
+});
+function addGrassTuft(cx, cz, count) {
+  const baseY = getBeachHeight(cx, cz);
+  const tuft = new THREE.Group();
+  tuft.position.set(cx, baseY, cz);
+  for (let i = 0; i < count; i++) {
+    const h = 0.45 + rand() * 0.65;
+    const geo = new THREE.PlaneGeometry(0.045, h, 1, 4);
+    geo.translate(0, h * 0.5, 0);
+    const p = geo.attributes.position;
+    for (let j = 0; j < p.count; j++) {
+      const py = p.getY(j) / h;
+      p.setX(j, p.getX(j) * (1 - py * 0.85));
+      p.setZ(j, py * py * 0.24);
+    }
+    geo.computeVertexNormals();
+    const blade = new THREE.Mesh(geo, grassMat);
+    blade.rotation.y = rand() * Math.PI * 2;
+    blade.rotation.x = 0.1 + rand() * 0.25;
+    blade.position.set((rand() - 0.5) * 0.22, -0.02, (rand() - 0.5) * 0.22);
+    blade.castShadow = true;
+    tuft.add(blade);
+    grassBlades.push({ mesh: blade, baseRx: blade.rotation.x, phase: rand() * Math.PI * 2 });
+  }
+  scene.add(tuft);
+}
+[
+  [-4.4, -1.8, 12], [-5.5, -3.5, 14], [4.9, -2.5, 13], [5.8, -0.8, 12],
+  [-3.8, 2.4, 10], [3.9, 2.6, 10], [-6.8, -5.2, 16], [6.8, -4.8, 16]
+].forEach(([x, z, n]) => addGrassTuft(x, z, n));
+
+// ============================================================
+// PLACEHOLDER HOOKS FOR STEPS 2 - 5 (PROPS, HEROES, CHOREOGRAPHY)
+// ============================================================
+// ============================================================
+// STEP 2: KNIT SOCKS, WASHING MACHINE, LAUNDRY BASKET & CLOTHESLINE
+// ============================================================
+const SOCK_PALETTES = [
+  { name: 'crimsonCream', base: '#d92836', stripe: '#fff7e8', heel: '#a61724', cuff: '#fff7e8' }, // 0: Flamingo's survivor sock!
+  { name: 'cobaltGold',   base: '#1954d6', stripe: '#ffd12e', heel: '#0f3694', cuff: '#ffd12e' }, // 1: Spaghetti slurp victim!
+  { name: 'emeraldCoral', base: '#129463', stripe: '#ff7059', heel: '#0b6342', cuff: '#fff5e4' },
+  { name: 'plumMint',     base: '#7a2fa8', stripe: '#7bf2d2', heel: '#4f1b70', cuff: '#7bf2d2' },
+  { name: 'tangerineNav', base: '#f56a1c', stripe: '#1a2d6b', heel: '#ba4708', cuff: '#ffe9b8' },
+  { name: 'tealPink',     base: '#0f9ab0', stripe: '#ff78b4', heel: '#086778', cuff: '#ffd4e7' },
+  { name: 'sunIndigo',    base: '#f2b81b', stripe: '#312b8f', heel: '#bd8709', cuff: '#fff6d4' },
+  { name: 'berryLime',    base: '#c91c78', stripe: '#b8f043', heel: '#8c0e50', cuff: '#f4ffd6' },
+  { name: 'aquaScarlet',  base: '#28c7d4', stripe: '#e8382c', heel: '#168791', cuff: '#fff4eb' },
+  { name: 'violetAmber',  base: '#5a43d6', stripe: '#ffaa2b', heel: '#3b289e', cuff: '#fff0cc' }
+];
+
+// Shared knit bump map for tactile wool stitch realism
+function createKnitBumpTexture() {
+  const c = document.createElement('canvas');
+  c.width = 256; c.height = 256;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#808080';
+  ctx.fillRect(0, 0, 256, 256);
+  // Knit V-stitch pattern
+  for (let y = 0; y < 256; y += 8) {
+    for (let x = 0; x < 256; x += 8) {
+      ctx.strokeStyle = '#d8d8d8';
+      ctx.lineWidth = 2.0;
+      ctx.beginPath();
+      ctx.moveTo(x + 1, y + 1);
+      ctx.lineTo(x + 4, y + 6);
+      ctx.lineTo(x + 7, y + 1);
+      ctx.stroke();
+      ctx.strokeStyle = '#484848';
+      ctx.lineWidth = 1.0;
+      ctx.beginPath();
+      ctx.moveTo(x + 4, y + 6);
+      ctx.lineTo(x + 4, y + 8);
+      ctx.stroke();
+    }
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(3, 5);
+  return tex;
+}
+const knitBumpTex = createKnitBumpTexture();
+
+function createStripedSockTexture(pal, multiRainbow = false) {
+  const c = document.createElement('canvas');
+  c.width = 256; c.height = 512;
+  const ctx = c.getContext('2d');
+
+  if (multiRainbow) {
+    // Giant thief's patchwork-striped trophy sock combining stolen stripes!
+    const bands = ['#fff6e5', '#d92836', '#ffd12e', '#1954d6', '#fff6e5', '#129463', '#ff7059', '#7a2fa8', '#7bf2d2', '#f56a1c', '#1954d6', '#ffd12e', '#d92836', '#fff6e5'];
+    const bh = 512 / bands.length;
+    bands.forEach((col, idx) => {
+      ctx.fillStyle = col;
+      ctx.fillRect(0, idx * bh, 256, bh + 1);
+    });
+    // Chunky cuff rib lines at top (v = 0..0.16)
+    ctx.fillStyle = '#fff5e0';
+    ctx.fillRect(0, 0, 256, 76);
+    ctx.fillStyle = '#d92836';
+    ctx.fillRect(0, 20, 256, 12);
+    ctx.fillStyle = '#1954d6';
+    ctx.fillRect(0, 42, 256, 12);
+    for (let x = 0; x < 256; x += 12) {
+      ctx.fillStyle = 'rgba(0,0,0,0.12)';
+      ctx.fillRect(x, 0, 4, 76);
+    }
+    // Toe cap contrast
+    ctx.fillStyle = '#d92836';
+    ctx.fillRect(0, 456, 256, 56);
+  } else {
+    ctx.fillStyle = pal.base;
+    ctx.fillRect(0, 0, 256, 512);
+    // Bold horizontal stripes
+    ctx.fillStyle = pal.stripe;
+    for (let y = 84; y < 448; y += 52) {
+      ctx.fillRect(0, y, 256, 24);
+    }
+    // Ribbed cuff band at top
+    ctx.fillStyle = pal.cuff;
+    ctx.fillRect(0, 0, 256, 72);
+    ctx.fillStyle = pal.base;
+    ctx.fillRect(0, 28, 256, 14);
+    for (let x = 0; x < 256; x += 10) {
+      ctx.fillStyle = 'rgba(0,0,0,0.11)';
+      ctx.fillRect(x, 0, 3, 72);
+    }
+    // Contrast heel patch & toe cap
+    ctx.fillStyle = pal.heel;
+    ctx.fillRect(0, 260, 128, 66);
+    ctx.fillRect(0, 444, 256, 68);
+  }
+
+  // Subtle knitted yarn fiber noise
+  const r = mulberry32(pal.base.charCodeAt(1) * 997 + (multiRainbow ? 77 : 0));
+  ctx.fillStyle = 'rgba(255,255,255,0.08)';
+  for (let i = 0; i < 600; i++) {
+    ctx.fillRect(r() * 256, r() * 512, 3, 2);
+  }
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+
+const sockMaterials = SOCK_PALETTES.map(pal => new THREE.MeshStandardMaterial({
+  map: createStripedSockTexture(pal, false),
+  bumpMap: knitBumpTex,
+  bumpScale: 0.022,
+  roughness: 0.88,
+  metalness: 0.0,
+  side: THREE.DoubleSide
+}));
+
+const giantSockMaterial = new THREE.MeshStandardMaterial({
+  map: createStripedSockTexture(SOCK_PALETTES[0], true),
+  bumpMap: knitBumpTex,
+  bumpScale: 0.036,
+  roughness: 0.86,
+  metalness: 0.0,
+  side: THREE.DoubleSide
+});
+
+// Sculpted real 3D L-shaped sock geometry with folded solid cuff rim (cuff at y=0.34, heel at (0,0,0), toe +Z)
+function createSockGeometry(scale = 1.0, plumpness = 1.0) {
+  const spine = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(0,  0.30, -0.02), // inner cuff tuck
+    new THREE.Vector3(0,  0.345,-0.02), // top cuff fold
+    new THREE.Vector3(0,  0.23, -0.01), // upper calf
+    new THREE.Vector3(0,  0.09, -0.02), // ankle
+    new THREE.Vector3(0, -0.01, -0.01), // heel curve
+    new THREE.Vector3(0, -0.04,  0.11), // arch
+    new THREE.Vector3(0, -0.035, 0.24), // forefoot
+    new THREE.Vector3(0, -0.02,  0.33)  // toe tip
+  ]);
+
+  const segsU = 26;
+  const segsV = 14;
+  const positions = [];
+  const uvs = [];
+  const indices = [];
+  const frames = spine.computeFrenetFrames(segsU, false);
+
+  for (let i = 0; i <= segsU; i++) {
+    const u = i / segsU; // 0 = inner cuff lip, 1 = toe tip
+    const pt = spine.getPointAt(u);
+    const N = frames.normals[i];
+    const B = frames.binormals[i];
+
+    // Radius profile: folded plush solid cuff, slim ankle, rounded heel bulge, full forefoot, closed rounded toe
+    let rad = 0.088 * plumpness;
+    if (u < 0.06) {
+      rad = lerp(0.052, 0.098, u / 0.06) * plumpness;
+    } else if (u < 0.18) {
+      rad = (0.098 + Math.sin(((u - 0.06) / 0.12) * Math.PI) * 0.018) * plumpness;
+    } else if (u < 0.44) {
+      rad = lerp(0.088, 0.078, (u - 0.18) / 0.26) * plumpness;
+    } else if (u < 0.64) {
+      rad = (0.082 + Math.sin(((u - 0.44) / 0.20) * Math.PI) * 0.022) * plumpness;
+    } else if (u < 0.87) {
+      rad = 0.086 * plumpness;
+    } else {
+      const tt = (u - 0.87) / 0.13;
+      rad = 0.086 * Math.sqrt(Math.max(0.0001, 1 - tt * tt)) * plumpness;
+    }
+
+    for (let j = 0; j <= segsV; j++) {
+      const v = j / segsV;
+      const ang = v * Math.PI * 2;
+      // Slightly flatten top-to-bottom in foot area for natural sock volume
+      let rx = Math.cos(ang) * rad;
+      let ry = Math.sin(ang) * rad;
+      if (u > 0.55) {
+        ry *= 0.84;
+      }
+      // Subtle knit rib groove near cuff
+      if (u < 0.15) {
+        const rib = 1.0 + Math.cos(ang * 12) * 0.04;
+        rx *= rib;
+        ry *= rib;
+      }
+      const vx = (pt.x + B.x * rx + N.x * ry) * scale;
+      const vy = (pt.y + B.y * rx + N.y * ry) * scale;
+      const vz = (pt.z + B.z * rx + N.z * ry) * scale;
+      positions.push(vx, vy, vz);
+      uvs.push(v, 1.0 - u); // v=1 at cuff top (Canvas y=0), v=0 at toe (Canvas y=512)
+    }
+  }
+
+  for (let i = 0; i < segsU; i++) {
+    for (let j = 0; j < segsV; j++) {
+      const a = i * (segsV + 1) + j;
+      const b = (i + 1) * (segsV + 1) + j;
+      const c = (i + 1) * (segsV + 1) + (j + 1);
+      const d = i * (segsV + 1) + (j + 1);
+      indices.push(a, b, d, b, c, d);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+const sharedSockGeo = createSockGeometry(1.0, 1.0);
+function createSockMesh(paletteIndex, scale = 1.0) {
+  const m = new THREE.Mesh(sharedSockGeo, sockMaterials[paletteIndex % sockMaterials.length]);
+  m.scale.setScalar(scale);
+  m.castShadow = true;
+  m.receiveShadow = true;
+  return m;
+}
+
+// ============================================================
+// PROCEDURAL ROUNDED BOX & WASHING MACHINE TEXTURES
+// ============================================================
+function createRoundedBoxGeo(w, h, d, r = 0.06, segs = 3) {
+  const geo = new THREE.BoxGeometry(w, h, d, segs * 2 + 1, segs * 2 + 1, segs * 2 + 1);
+  const pos = geo.attributes.position;
+  const hw = w * 0.5 - r, hh = h * 0.5 - r, hd = d * 0.5 - r;
+  const v = new THREE.Vector3(), cl = new THREE.Vector3();
+  for (let i = 0; i < pos.count; i++) {
+    v.fromBufferAttribute(pos, i);
+    cl.set(clamp(v.x, -hw, hw), clamp(v.y, -hh, hh), clamp(v.z, -hd, hd));
+    const diff = v.clone().sub(cl);
+    if (diff.lengthSq() > 1e-8) {
+      diff.normalize().multiplyScalar(r);
+      v.copy(cl).add(diff);
+      pos.setXYZ(i, v.x, v.y, v.z);
+    }
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+function createDrumSteelTexture() {
+  const c = document.createElement('canvas');
+  c.width = 512; c.height = 256;
+  const ctx = c.getContext('2d');
+  const grad = ctx.createLinearGradient(0, 0, 0, 256);
+  grad.addColorStop(0, '#c6d1d9');
+  grad.addColorStop(0.5, '#8c9ba6');
+  grad.addColorStop(1, '#b8c4cd');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 512, 256);
+  // Perforation drum holes
+  for (let y = 16; y < 248; y += 20) {
+    for (let x = 12; x < 508; x += 20) {
+      const ox = (Math.floor(y / 20) % 2) * 10;
+      ctx.fillStyle = '#2a333b';
+      ctx.beginPath();
+      ctx.arc((x + ox) % 512, y, 4.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,0.45)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function createControlPanelTexture() {
+  // Pure geometric dial ticks & color dots - ZERO TEXT!
+  const c = document.createElement('canvas');
+  c.width = 512; c.height = 128;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#f2ede2';
+  ctx.fillRect(0, 0, 512, 128);
+  // Seafoam retro accent stripe
+  ctx.fillStyle = '#53b8b0';
+  ctx.fillRect(0, 96, 512, 32);
+  // Dial tick ring around center dial (x=256, y=54)
+  ctx.save();
+  ctx.translate(256, 54);
+  for (let i = 0; i < 16; i++) {
+    const a = (i / 16) * Math.PI * 2;
+    ctx.strokeStyle = i % 4 === 0 ? '#2b3e4a' : '#7c8f99';
+    ctx.lineWidth = i % 4 === 0 ? 4 : 2;
+    ctx.beginPath();
+    ctx.moveTo(Math.cos(a) * 33, Math.sin(a) * 33);
+    ctx.lineTo(Math.cos(a) * 43, Math.sin(a) * 43);
+    ctx.stroke();
+  }
+  ctx.restore();
+  // Soap drawer handle recess on left
+  ctx.fillStyle = '#dfd8c9';
+  ctx.fillRect(28, 22, 130, 56);
+  ctx.strokeStyle = '#b4ab98';
+  ctx.lineWidth = 3;
+  ctx.strokeRect(28, 22, 130, 56);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+// ============================================================
+// HERO PROP: RETRO-MODERN BEACH WASHING MACHINE
+// ============================================================
+const WM_BASE_POS = new THREE.Vector3(0.46, getBeachHeight(0.46, -0.05), -0.05);
+const washingMachine = new THREE.Group();
+washingMachine.position.copy(WM_BASE_POS);
+washingMachine.rotation.y = -0.18;
+scene.add(washingMachine);
+
+const wmBodyGroup = new THREE.Group(); // swells, tilts, hops
+washingMachine.add(wmBodyGroup);
+
+const enamelMat = new THREE.MeshPhysicalMaterial({
+  color: 0xf1e8d6,
+  roughness: 0.24,
+  metalness: 0.06,
+  clearcoat: 0.65,
+  clearcoatRoughness: 0.16
+});
+const seafoamTrimMat = new THREE.MeshPhysicalMaterial({
+  color: 0x4db5ad,
+  roughness: 0.26,
+  metalness: 0.08,
+  clearcoat: 0.55
+});
+const chromeMat = new THREE.MeshStandardMaterial({
+  color: 0xeaf2f7,
+  roughness: 0.11,
+  metalness: 0.96
+});
+const rubberMat = new THREE.MeshStandardMaterial({
+  color: 0x2d3238,
+  roughness: 0.85,
+  metalness: 0.04
+});
+const steelDrumMat = new THREE.MeshStandardMaterial({
+  map: createDrumSteelTexture(),
+  roughness: 0.30,
+  metalness: 0.82,
+  side: THREE.DoubleSide
+});
+
+// Rubber feet grounded in sand
+const footGeo = new THREE.CylinderGeometry(0.08, 0.095, 0.09, 12);
+[[-0.52, -0.45], [0.52, -0.45], [-0.52, 0.45], [0.52, 0.45]].forEach(([fx, fz]) => {
+  const f = new THREE.Mesh(footGeo, rubberMat);
+  f.position.set(fx, 0.045, fz);
+  f.castShadow = true;
+  f.receiveShadow = true;
+  wmBodyGroup.add(f);
+});
+
+// Lower plinth base
+const wmBase = new THREE.Mesh(createRoundedBoxGeo(1.36, 0.18, 1.20, 0.04, 2), seafoamTrimMat);
+wmBase.position.set(0, 0.16, 0);
+wmBase.castShadow = true;
+wmBase.receiveShadow = true;
+wmBodyGroup.add(wmBase);
+
+// Articulated outer walls (left, right, back, top lid, front frame) so machine can SWELL & BURST OPEN!
+const wmSideLeft = new THREE.Mesh(createRoundedBoxGeo(0.14, 1.28, 1.18, 0.035, 2), enamelMat);
+wmSideLeft.position.set(-0.62, 0.86, 0);
+wmSideLeft.castShadow = true; wmSideLeft.receiveShadow = true;
+wmBodyGroup.add(wmSideLeft);
+
+const wmSideRight = new THREE.Mesh(createRoundedBoxGeo(0.14, 1.28, 1.18, 0.035, 2), enamelMat);
+wmSideRight.position.set(0.62, 0.86, 0);
+wmSideRight.castShadow = true; wmSideRight.receiveShadow = true;
+wmBodyGroup.add(wmSideRight);
+
+const wmBack = new THREE.Mesh(createRoundedBoxGeo(1.26, 1.28, 0.14, 0.035, 2), enamelMat);
+wmBack.position.set(0, 0.86, -0.53);
+wmBack.castShadow = true; wmBack.receiveShadow = true;
+wmBodyGroup.add(wmBack);
+
+// Top lid (hinged at rear so it blows wildly open during burst!)
+const wmTopLidPivot = new THREE.Group();
+wmTopLidPivot.position.set(0, 1.50, -0.56);
+wmBodyGroup.add(wmTopLidPivot);
+const wmTopLid = new THREE.Mesh(createRoundedBoxGeo(1.40, 0.11, 1.24, 0.045, 2), enamelMat);
+wmTopLid.position.set(0, 0.055, 0.56);
+wmTopLid.castShadow = true; wmTopLid.receiveShadow = true;
+wmTopLidPivot.add(wmTopLid);
+
+// Front panel with genuine circular cutout around the round porthole window!
+const frontShape = new THREE.Shape();
+const fw = 0.68, fh = 0.65;
+frontShape.moveTo(-fw, -fh);
+frontShape.lineTo(fw, -fh);
+frontShape.lineTo(fw, fh);
+frontShape.lineTo(-fw, fh);
+frontShape.closePath();
+const holePath = new THREE.Path();
+holePath.absarc(0, -0.05, 0.445, 0, Math.PI * 2, true);
+frontShape.holes.push(holePath);
+const wmFrontGeo = new THREE.ExtrudeGeometry(frontShape, {
+  depth: 0.10,
+  bevelEnabled: true,
+  bevelThickness: 0.025,
+  bevelSize: 0.022,
+  bevelSegments: 3
+});
+const wmFront = new THREE.Mesh(wmFrontGeo, enamelMat);
+wmFront.position.set(0, 0.86, 0.49);
+wmFront.castShadow = true; wmFront.receiveShadow = true;
+wmBodyGroup.add(wmFront);
+
+// Upper control fascia bar (no text, pure crisp geometric controls)
+const panelMat = new THREE.MeshStandardMaterial({
+  map: createControlPanelTexture(),
+  roughness: 0.30,
+  metalness: 0.08
+});
+const wmControlBar = new THREE.Mesh(createRoundedBoxGeo(1.36, 0.25, 0.14, 0.025, 2), panelMat);
+wmControlBar.position.set(0, 1.38, 0.54);
+wmControlBar.castShadow = true;
+wmBodyGroup.add(wmControlBar);
+
+// Spinning Chrome Dial Knob
+const wmDial = new THREE.Group();
+wmDial.position.set(0, 1.39, 0.625);
+const dialCyl = new THREE.Mesh(new THREE.CylinderGeometry(0.068, 0.075, 0.05, 24), chromeMat);
+dialCyl.rotation.x = Math.PI / 2;
+wmDial.add(dialCyl);
+const dialPtr = new THREE.Mesh(new THREE.BoxGeometry(0.016, 0.065, 0.058), seafoamTrimMat);
+dialPtr.position.set(0, 0.02, 0.008);
+wmDial.add(dialPtr);
+wmBodyGroup.add(wmDial);
+
+// Status LED dots (pure color indicator, zero text)
+const ledMat = new THREE.MeshStandardMaterial({
+  color: 0x35e88b,
+  emissive: 0x1fd474,
+  emissiveIntensity: 1.6,
+  roughness: 0.2
+});
+const wmLed = new THREE.Mesh(new THREE.SphereGeometry(0.024, 12, 10), ledMat);
+wmLed.position.set(0.32, 1.40, 0.615);
+wmBodyGroup.add(wmLed);
+const wmBtn1 = new THREE.Mesh(new THREE.CylinderGeometry(0.026, 0.026, 0.03, 14), chromeMat);
+wmBtn1.rotation.x = Math.PI / 2; wmBtn1.position.set(0.43, 1.40, 0.615);
+wmBodyGroup.add(wmBtn1);
+const wmBtn2 = wmBtn1.clone();
+wmBtn2.position.set(0.51, 1.40, 0.615);
+wmBodyGroup.add(wmBtn2);
+
+// Popping Soap Detergent Drawer (slides out & foams during turbo spin!)
+const wmSoapDrawer = new THREE.Group();
+wmSoapDrawer.position.set(-0.42, 1.40, 0.60);
+const drawerFace = new THREE.Mesh(createRoundedBoxGeo(0.34, 0.14, 0.08, 0.018, 2), enamelMat);
+wmSoapDrawer.add(drawerFace);
+const drawerHandle = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.025, 0.035), chromeMat);
+drawerHandle.position.set(0, -0.02, 0.045);
+wmSoapDrawer.add(drawerHandle);
+const foamMat = new THREE.MeshPhysicalMaterial({
+  color: 0xffffff,
+  roughness: 0.32,
+  metalness: 0.0,
+  clearcoat: 0.35,
+  emissive: 0xdff6ff,
+  emissiveIntensity: 0.12
+});
+const drawerSuds = new THREE.Group();
+for (let i = 0; i < 8; i++) {
+  const sp = new THREE.Mesh(new THREE.SphereGeometry(0.045 + (i % 3) * 0.018, 10, 8), foamMat);
+  sp.position.set((i - 3.5) * 0.045, 0.05 + (i % 2) * 0.035, 0.03 + (i % 3) * 0.025);
+  drawerSuds.add(sp);
+}
+drawerSuds.scale.setScalar(0.001);
+wmSoapDrawer.add(drawerSuds);
+wmBodyGroup.add(wmSoapDrawer);
+
+// Dark rubber inner door gasket
+const gasketMesh = new THREE.Mesh(new THREE.TorusGeometry(0.455, 0.048, 14, 36), rubberMat);
+gasketMesh.position.set(0, 0.81, 0.56);
+wmBodyGroup.add(gasketMesh);
+
+// ============================================================
+// ROTATING STAINLESS DRUM, WATER, CHURNING FOAM & SLURP SOCKS!
+// ============================================================
+const drumCenter = new THREE.Group();
+drumCenter.position.set(0, 0.81, 0.08);
+wmBodyGroup.add(drumCenter);
+
+// Deep dark cavity backing so the thief shadow reads crisply inside!
+const drumBackMat = new THREE.MeshStandardMaterial({
+  color: 0x0b1721,
+  roughness: 0.72,
+  metalness: 0.35
+});
+const drumBackWall = new THREE.Mesh(new THREE.CircleGeometry(0.47, 32), drumBackMat);
+drumBackWall.position.z = -0.44;
+drumCenter.add(drumBackWall);
+
+const drumSpinner = new THREE.Group();
+drumCenter.add(drumSpinner);
+
+const drumCyl = new THREE.Mesh(new THREE.CylinderGeometry(0.465, 0.465, 0.88, 36, 1, true), steelDrumMat);
+drumCyl.rotation.x = Math.PI / 2;
+drumSpinner.add(drumCyl);
+
+// 3 Stainless drum tumble paddles
+for (let i = 0; i < 3; i++) {
+  const ang = (i / 3) * Math.PI * 2;
+  const paddle = new THREE.Mesh(new THREE.BoxGeometry(0.075, 0.09, 0.78), chromeMat);
+  paddle.position.set(Math.cos(ang) * 0.42, Math.sin(ang) * 0.42, 0);
+  paddle.rotation.z = ang;
+  drumSpinner.add(paddle);
+}
+
+// Churning frothy soapy water & suds right inside the glass porthole!
+const drumSudsGroup = new THREE.Group();
+drumCenter.add(drumSudsGroup);
+
+const soapyWaterMat = new THREE.MeshPhysicalMaterial({
+  color: 0x6dd7ed,
+  roughness: 0.12,
+  metalness: 0.02,
+  transparent: true,
+  opacity: 0.44,
+  clearcoat: 0.9,
+  depthWrite: false
+});
+const soapyWaterDisk = new THREE.Mesh(new THREE.CircleGeometry(0.44, 32, Math.PI * 1.05, Math.PI * 0.90), soapyWaterMat);
+soapyWaterDisk.position.z = 0.25;
+drumSudsGroup.add(soapyWaterDisk);
+
+// Frothy white foam balls swirling around the glass perimeter (keeping center clear for the two socks & spaghetti slurp!)
+const drumFoamBlobs = [];
+for (let i = 0; i < 32; i++) {
+  const r = 0.028 + rand() * 0.048;
+  const b = new THREE.Mesh(new THREE.SphereGeometry(r, 12, 10), foamMat);
+  const angle = (i / 32) * Math.PI * 2;
+  const dist = 0.27 + (i % 4) * 0.042;
+  const zOff = 0.18 + (rand() - 0.5) * 0.18;
+  b.position.set(Math.cos(angle) * dist, Math.sin(angle) * dist, zOff);
+  drumSudsGroup.add(b);
+  drumFoamBlobs.push({ mesh: b, angle, dist, zOff, speed: 1.0 + (i % 3) * 0.35, r });
+}
+
+// Glass-splatter suds blobs (slap onto the inside of glass right when sock is slurped!)
+const glassSplatterGroup = new THREE.Group();
+glassSplatterGroup.position.set(0, 0.81, 0.58);
+wmBodyGroup.add(glassSplatterGroup);
+const splatterBlobs = [];
+for (let i = 0; i < 14; i++) {
+  const rad = 0.03 + rand() * 0.055;
+  const s = new THREE.Mesh(new THREE.SphereGeometry(rad, 10, 8), foamMat);
+  s.scale.set(1.2, 1.0, 0.32);
+  const a = rand() * Math.PI * 2;
+  const d = 0.05 + rand() * 0.28;
+  s.position.set(Math.cos(a) * d, Math.sin(a) * d, 0.03);
+  glassSplatterGroup.add(s);
+  splatterBlobs.push({ mesh: s, baseX: Math.cos(a) * d, baseY: Math.sin(a) * d });
+}
+glassSplatterGroup.visible = false;
+
+// TWO STRIPED SOCKS WHIRLING IN THE FOAM (Act 1 stars!)
+// Sock 0: Red & Cream stripes (the survivor that the flamingo wears!)
+const drumSockRed = createSockMesh(0, 0.78);
+drumCenter.add(drumSockRed);
+
+// Sock 1: Cobalt & Gold stripes — DYNAMIC SPAGHETTI-SLURP MESH!
+// Built on an updatable tubular spline so it whirls normally, then STRETCHES & WIGGLES like spaghetti being slurped!
+const SLURP_SEGS_U = 28;
+const SLURP_SEGS_V = 12;
+const slurpGeo = new THREE.BufferGeometry();
+const slurpPositions = new Float32Array((SLURP_SEGS_U + 1) * (SLURP_SEGS_V + 1) * 3);
+const slurpUvs = new Float32Array((SLURP_SEGS_U + 1) * (SLURP_SEGS_V + 1) * 2);
+const slurpIndices = [];
+for (let i = 0; i <= SLURP_SEGS_U; i++) {
+  const u = i / SLURP_SEGS_U;
+  for (let j = 0; j <= SLURP_SEGS_V; j++) {
+    const v = j / SLURP_SEGS_V;
+    const idx = (i * (SLURP_SEGS_V + 1) + j) * 2;
+    slurpUvs[idx] = v;
+    slurpUvs[idx + 1] = 1.0 - u;
+  }
+}
+for (let i = 0; i < SLURP_SEGS_U; i++) {
+  for (let j = 0; j < SLURP_SEGS_V; j++) {
+    const a = i * (SLURP_SEGS_V + 1) + j;
+    const b = (i + 1) * (SLURP_SEGS_V + 1) + j;
+    const c = (i + 1) * (SLURP_SEGS_V + 1) + (j + 1);
+    const d = i * (SLURP_SEGS_V + 1) + (j + 1);
+    slurpIndices.push(a, b, d, b, c, d);
+  }
+}
+slurpGeo.setAttribute('position', new THREE.BufferAttribute(slurpPositions, 3));
+slurpGeo.setAttribute('uv', new THREE.BufferAttribute(slurpUvs, 2));
+slurpGeo.setIndex(slurpIndices);
+const drumSockBlueSlurp = new THREE.Mesh(slurpGeo, sockMaterials[1]);
+drumSockBlueSlurp.castShadow = false;
+drumCenter.add(drumSockBlueSlurp);
+
+const _spPts = Array.from({ length: 7 }, () => new THREE.Vector3());
+const _spCurve = new THREE.CatmullRomCurve3(_spPts);
+function updateSlurpSock(t, slurpProgress) {
+  // slurpProgress: 0 = whirling normally near front glass; 0..1 = stretched & slurped like spaghetti into dark back-center!
+  if (slurpProgress >= 1.0) {
+    drumSockBlueSlurp.visible = false;
+    return;
+  }
+  drumSockBlueSlurp.visible = true;
+
+  const spinAng = t * 5.2 + Math.PI;
+  const frontR = 0.24 * (1 - slurpProgress * 0.65);
+  const tailZ = lerp(0.32, -0.40, Math.pow(slurpProgress, 1.35));
+  const headZ = lerp(0.28, -0.44, Math.min(1, slurpProgress * 1.45));
+
+  for (let k = 0; k < 7; k++) {
+    const f = k / 6; // 0 = cuff (front/whipping tail), 1 = toe (pulled first into mouth!)
+    if (slurpProgress < 0.02) {
+      // Normal plump L-sock whirling cleanly right behind the curved glass!
+      const a = spinAng + (f - 0.5) * 0.85;
+      const rad = 0.24 + (f > 0.55 ? 0.05 : 0);
+      _spPts[k].set(
+        Math.cos(a) * rad,
+        Math.sin(a) * rad,
+        0.29 + Math.sin(f * Math.PI) * 0.04
+      );
+    } else {
+      // Stretched spaghetti whip spiraling into the dark gullet at (0, -0.02, -0.42)!
+      const env = Math.sin((1 - f) * Math.PI * 0.85);
+      const whipAmp = (0.14 * (1 - slurpProgress * 0.55) + 0.06) * env;
+      const phase = t * 34.0 - f * 9.5;
+      const baseX = lerp(Math.cos(spinAng) * frontR * (1 - f * 0.85), 0.0, slurpProgress);
+      const baseY = lerp(Math.sin(spinAng) * frontR * (1 - f * 0.85), -0.02, slurpProgress);
+      const z = lerp(tailZ, headZ, f);
+      _spPts[k].set(
+        baseX + Math.sin(phase) * whipAmp,
+        baseY + Math.cos(phase * 1.15) * whipAmp,
+        z
+      );
+    }
+  }
+
+  const frames = _spCurve.computeFrenetFrames(SLURP_SEGS_U, false);
+  const thinFactor = lerp(1.0, 0.36, smoothstep(0.05, 0.75, slurpProgress));
+  let ptr = 0;
+  for (let i = 0; i <= SLURP_SEGS_U; i++) {
+    const u = i / SLURP_SEGS_U;
+    const pt = _spCurve.getPointAt(u);
+    const N = frames.normals[i];
+    const B = frames.binormals[i];
+    let rad = 0.072 * thinFactor;
+    if (u < 0.14) rad *= 1.15;
+    if (u > 0.86) rad *= Math.sqrt(Math.max(0.01, 1 - Math.pow((u - 0.86) / 0.14, 2)));
+    for (let j = 0; j <= SLURP_SEGS_V; j++) {
+      const ang = (j / SLURP_SEGS_V) * Math.PI * 2;
+      const rx = Math.cos(ang) * rad;
+      const ry = Math.sin(ang) * rad;
+      slurpPositions[ptr++] = pt.x + B.x * rx + N.x * ry;
+      slurpPositions[ptr++] = pt.y + B.y * rx + N.y * ry;
+      slurpPositions[ptr++] = pt.z + B.z * rx + N.z * ry;
+    }
+  }
+  slurpGeo.attributes.position.needsUpdate = true;
+  slurpGeo.computeVertexNormals();
+}
+
+// SNEAKY THIEF GLIMPSE INSIDE THE DARK DRUM (Two mischievous glowing eyes + curling pink slurping tongue!)
+const drumSneakGroup = new THREE.Group();
+drumSneakGroup.position.set(0, 0.02, -0.34);
+drumCenter.add(drumSneakGroup);
+
+const sneakEyeWhiteMat = new THREE.MeshBasicMaterial({ color: 0xfff8eb });
+const sneakPupilMat = new THREE.MeshBasicMaterial({ color: 0x160c0a });
+[-0.11, 0.11].forEach(ex => {
+  const ew = new THREE.Mesh(new THREE.SphereGeometry(0.056, 12, 10), sneakEyeWhiteMat);
+  ew.position.set(ex, 0.07, 0);
+  ew.scale.set(1.0, 0.82, 0.5);
+  drumSneakGroup.add(ew);
+  const ep = new THREE.Mesh(new THREE.SphereGeometry(0.032, 10, 8), sneakPupilMat);
+  ep.position.set(ex * 0.92, 0.065, 0.026);
+  drumSneakGroup.add(ep);
+});
+// Cheeky pink slurping tongue that darts out to snatch the striped sock!
+const sneakTongueMat = new THREE.MeshPhysicalMaterial({
+  color: 0xff5a7c,
+  roughness: 0.22,
+  clearcoat: 0.8
+});
+const sneakTongue = new THREE.Mesh(new THREE.CapsuleGeometry(0.034, 0.50, 8, 12), sneakTongueMat);
+sneakTongue.rotation.x = Math.PI / 2;
+sneakTongue.position.set(0, -0.04, 0.26);
+drumSneakGroup.add(sneakTongue);
+drumSneakGroup.visible = false;
+
+// ============================================================
+// HINGED ROUND CHROME & CURVED GLASS PORTHOLE DOOR!
+// ============================================================
+const wmDoorPivot = new THREE.Group();
+wmDoorPivot.position.set(0.48, 0.81, 0.60); // hinged on right edge so it swings open wide away from flamingo on left!
+wmBodyGroup.add(wmDoorPivot);
+
+const doorOffset = new THREE.Group();
+doorOffset.position.set(-0.48, 0, 0);
+wmDoorPivot.add(doorOffset);
+
+// Gleaming outer chrome bezel ring
+const chromeRingOuter = new THREE.Mesh(new THREE.TorusGeometry(0.495, 0.055, 18, 48), chromeMat);
+chromeRingOuter.castShadow = true;
+doorOffset.add(chromeRingOuter);
+
+// Inner recessed seafoam accent ring
+const doorAccentRing = new THREE.Mesh(new THREE.TorusGeometry(0.445, 0.022, 12, 40), seafoamTrimMat);
+doorAccentRing.position.z = 0.02;
+doorOffset.add(doorAccentRing);
+
+// Chrome door handle on left edge of porthole (closest to flamingo!)
+const doorHandle = new THREE.Mesh(createRoundedBoxGeo(0.07, 0.20, 0.06, 0.02, 2), chromeMat);
+doorHandle.position.set(-0.48, 0, 0.055);
+doorOffset.add(doorHandle);
+
+// Curved transparent glass dome window (catches crisp sun reflection while keeping spinning socks crystal clear!)
+const glassDomeGeo = new THREE.SphereGeometry(0.45, 32, 18, 0, Math.PI * 2, 0, Math.PI * 0.36);
+glassDomeGeo.rotateX(Math.PI / 2);
+glassDomeGeo.scale(1, 1, 0.44);
+const glassDomeMat = new THREE.MeshPhysicalMaterial({
+  color: 0xe6f8ff,
+  roughness: 0.06,
+  metalness: 0.02,
+  transmission: 0.0,
+  transparent: true,
+  opacity: 0.26,
+  clearcoat: 1.0,
+  clearcoatRoughness: 0.04,
+  envMapIntensity: 2.2,
+  depthWrite: false
+});
+const glassDome = new THREE.Mesh(glassDomeGeo, glassDomeMat);
+glassDome.position.z = -0.02;
+doorOffset.add(glassDome);
+
+// Coiled metal springs inside machine (pop out comically when machine bursts at 11.2s!)
+function createCoilSpring() {
+  const pts = [];
+  for (let i = 0; i <= 48; i++) {
+    const t = i / 48;
+    const ang = t * Math.PI * 10;
+    pts.push(new THREE.Vector3(Math.cos(ang) * 0.065, t * 0.55, Math.sin(ang) * 0.065));
+  }
+  const curve = new THREE.CatmullRomCurve3(pts);
+  const mesh = new THREE.Mesh(new THREE.TubeGeometry(curve, 64, 0.015, 8, false), chromeMat);
+  mesh.castShadow = true;
+  return mesh;
+}
+const burstSprings = [];
+[[-0.36, 1.35, 0.12, 0.45], [0.38, 1.35, -0.05, -0.52], [0.05, 1.40, 0.30, 0.15]].forEach(([sx, sy, sz, rz]) => {
+  const sp = createCoilSpring();
+  sp.position.set(sx, sy, sz);
+  sp.rotation.z = rz;
+  sp.visible = false;
+  wmBodyGroup.add(sp);
+  burstSprings.push({ mesh: sp, baseRz: rz });
+});
+
+// ============================================================
+// WICKER LAUNDRY BASKET & 10 PAIRS OF STRIPED SOCKS (Act 3!)
+// ============================================================
+function createWickerTexture() {
+  const c = document.createElement('canvas');
+  c.width = 256; c.height = 256;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#c4965b';
+  ctx.fillRect(0, 0, 256, 256);
+  for (let y = 0; y < 256; y += 16) {
+    for (let x = 0; x < 256; x += 32) {
+      const off = (Math.floor(y / 16) % 2) * 16;
+      ctx.fillStyle = '#dfb579';
+      ctx.fillRect((x + off) % 256, y + 2, 26, 11);
+      ctx.fillStyle = '#8c6332';
+      ctx.fillRect((x + off) % 256, y + 13, 32, 3);
+    }
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(3, 2);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+const basketGroup = new THREE.Group();
+const BASKET_POS = new THREE.Vector3(-1.58, getBeachHeight(-1.58, 0.52), 0.52);
+basketGroup.position.copy(BASKET_POS);
+scene.add(basketGroup);
+
+const wickerTex = createWickerTexture();
+const wickerMat = new THREE.MeshStandardMaterial({
+  map: wickerTex,
+  bumpMap: wickerTex,
+  bumpScale: 0.028,
+  roughness: 0.86,
+  side: THREE.DoubleSide
+});
+const basketBody = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.31, 0.44, 24, 1, true), wickerMat);
+basketBody.position.y = 0.22;
+basketBody.castShadow = true; basketBody.receiveShadow = true;
+basketGroup.add(basketBody);
+const basketRim = new THREE.Mesh(new THREE.TorusGeometry(0.42, 0.036, 10, 28), wickerMat);
+basketRim.rotation.x = Math.PI / 2;
+basketRim.position.y = 0.44;
+basketRim.castShadow = true;
+basketGroup.add(basketRim);
+const basketFloor = new THREE.Mesh(new THREE.CircleGeometry(0.31, 18), wickerMat);
+basketFloor.rotation.x = -Math.PI / 2;
+basketFloor.position.y = 0.02;
+basketGroup.add(basketFloor);
+
+// 10 NEAT PAIRS (20 socks, 2 per color palette) stacked in basket -> flung into machine in Act 3!
+const tenPairGroups = [];
+for (let p = 0; p < 10; p++) {
+  const pair = new THREE.Group();
+  const sA = createSockMesh(p, 0.62);
+  sA.position.set(-0.055, 0, 0);
+  sA.rotation.set(0.2, 0.15, 0.12);
+  const sB = createSockMesh(p, 0.62);
+  sB.position.set(0.055, 0.015, 0.02);
+  sB.rotation.set(0.15, -0.18, -0.14);
+  pair.add(sA, sB);
+
+  const row = Math.floor(p / 4);
+  const ang = (p * 1.65) + 0.3;
+  const rad = 0.06 + (p % 3) * 0.085;
+  const restPos = new THREE.Vector3(
+    BASKET_POS.x + Math.cos(ang) * rad,
+    BASKET_POS.y + 0.32 + row * 0.105,
+    BASKET_POS.z + Math.sin(ang) * rad
+  );
+  pair.position.copy(restPos);
+  pair.rotation.set((rand() - 0.5) * 0.5, rand() * Math.PI * 2, (rand() - 0.5) * 0.4);
+  scene.add(pair);
+  tenPairGroups.push({
+    group: pair,
+    restPos,
+    restRot: pair.rotation.clone(),
+    launchStart: 5.25 + p * 0.105,
+    arcHeight: 1.55 + (p % 3) * 0.28
+  });
+}
+
+// 10 SINGLE UNMATCHED SOCKS that blast BACK out of the machine at 7.1s–8.2s!
+const tenReturnSingles = [];
+for (let p = 0; p < 10; p++) {
+  const sock = createSockMesh(p, 0.70);
+  sock.visible = false;
+  scene.add(sock);
+  // Spread landing arcs fanned prominently around the beach foreground & flamingo!
+  const spreadAng = lerp(-2.35, 0.75, p / 9) + (rand() - 0.5) * 0.18;
+  const dist = 1.65 + (p % 3) * 0.62 + rand() * 0.35;
+  const landX = WM_BASE_POS.x + Math.cos(spreadAng) * dist - 0.45;
+  const landZ = WM_BASE_POS.z + Math.sin(spreadAng) * dist + 1.35;
+  tenReturnSingles.push({
+    mesh: sock,
+    delay: p * 0.055,
+    targetPos: new THREE.Vector3(landX, getBeachHeight(landX, landZ) + 0.06, landZ),
+    peakY: 2.35 + (p % 4) * 0.48,
+    spinRate: new THREE.Vector3((rand() - 0.5) * 14, (rand() - 0.5) * 14, (rand() - 0.5) * 14),
+    landRot: new THREE.Euler(Math.PI * 0.5 + (rand() - 0.5) * 0.3, rand() * Math.PI * 2, (rand() - 0.5) * 0.4)
+  });
+}
+
+// ============================================================
+// BEACH WASHING LINE: WOODEN POSTS, BRAIDED ROPE, 14 SOCKS & PINS
+// ============================================================
+const POST_L = new THREE.Vector3(-2.45, getBeachHeight(-2.45, -1.85), -1.85);
+const POST_R = new THREE.Vector3( 3.35, getBeachHeight( 3.35, -2.65), -2.65);
+
+function createLinePost(pos, tiltZ) {
+  const g = new THREE.Group();
+  g.position.copy(pos);
+  const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.065, 0.082, 2.55, 10), woodMat);
+  pole.position.y = 1.24;
+  pole.rotation.z = tiltZ;
+  pole.castShadow = true; pole.receiveShadow = true;
+  g.add(pole);
+  // Rustic cross-peg near top
+  const peg = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.032, 0.55, 8), woodMat);
+  peg.rotation.z = Math.PI / 2 + tiltZ;
+  peg.position.set(0, 2.32, 0);
+  peg.castShadow = true;
+  g.add(peg);
+  scene.add(g);
+  return g;
+}
+const linePostL = createLinePost(POST_L, 0.06);
+const linePostR = createLinePost(POST_R, -0.05);
+
+// Dynamic rope mesh + 14 hanging striped socks + 14 wooden clothespins
+const ROPE_SEGS = 28;
+const ropeMat = new THREE.MeshStandardMaterial({ color: 0xe6d2ab, roughness: 0.92 });
+const ropePointArr = Array.from({ length: ROPE_SEGS + 1 }, () => new THREE.Vector3());
+const ropeGeo = new THREE.BufferGeometry();
+const ropeVerts = new Float32Array((ROPE_SEGS + 1) * 7 * 3);
+const ropeIdx = [];
+for (let i = 0; i < ROPE_SEGS; i++) {
+  for (let j = 0; j < 6; j++) {
+    const a = i * 7 + j, b = (i + 1) * 7 + j, c = (i + 1) * 7 + j + 1, d = i * 7 + j + 1;
+    ropeIdx.push(a, b, d, b, c, d);
+  }
+}
+ropeGeo.setAttribute('position', new THREE.BufferAttribute(ropeVerts, 3));
+ropeGeo.setIndex(ropeIdx);
+const washingLineRope = new THREE.Mesh(ropeGeo, ropeMat);
+washingLineRope.castShadow = true;
+scene.add(washingLineRope);
+
+const pinMat = new THREE.MeshStandardMaterial({ color: 0xd9b37e, roughness: 0.78 });
+const pinGeo = new THREE.BoxGeometry(0.028, 0.095, 0.024);
+
+const lineSocks = [];
+const LINE_SOCK_COUNT = 14;
+for (let i = 0; i < LINE_SOCK_COUNT; i++) {
+  const frac = lerp(0.08, 0.92, i / (LINE_SOCK_COUNT - 1));
+  const holder = new THREE.Group();
+  const s = createSockMesh((i + 2) % SOCK_PALETTES.length, 0.68);
+  s.position.set(0, -0.25, 0);
+  holder.add(s);
+  scene.add(holder);
+
+  const pin = new THREE.Mesh(pinGeo, pinMat);
+  pin.castShadow = true;
+  scene.add(pin);
+
+  lineSocks.push({
+    holder,
+    pin,
+    frac,
+    phase: rand() * Math.PI * 2,
+    pinVel: new THREE.Vector3((rand() - 0.5) * 3.8, 2.2 + rand() * 2.5, (rand() - 0.5) * 3.2),
+    pinSpin: new THREE.Vector3((rand() - 0.5) * 16, (rand() - 0.5) * 16, (rand() - 0.5) * 16)
+  });
+}
+
+const _ropeAnchorL = new THREE.Vector3(POST_L.x - 0.14, POST_L.y + 2.30, POST_L.z);
+const _ropeAnchorR = new THREE.Vector3(POST_R.x + 0.12, POST_R.y + 2.30, POST_R.z);
+const _drumMouthWorld = new THREE.Vector3();
+
+function updateWashingLine(t, yankProg) {
+  // yankProg: 0 = gently swaying in beach breeze; 0..1 = yanked off posts & stuffed wholesale into washing machine!
+  if (yankProg >= 1.0) {
+    washingLineRope.visible = false;
+    for (let i = 0; i < lineSocks.length; i++) {
+      lineSocks[i].holder.visible = false;
+    }
+    return;
+  }
+  washingLineRope.visible = true;
+
+  // World position of open washing machine mouth
+  _drumMouthWorld.set(WM_BASE_POS.x - 0.08, WM_BASE_POS.y + 0.81, WM_BASE_POS.z + 0.52);
+
+  // Post bend when yanked!
+  const bend = Math.sin(clamp(yankProg * 4.0, 0, Math.PI)) * 0.22;
+  linePostL.rotation.z = -bend;
+  linePostR.rotation.z = bend;
+
+  for (let i = 0; i <= ROPE_SEGS; i++) {
+    const f = i / ROPE_SEGS;
+    // Resting sagging rope curve with sea breeze sway
+    const rx = lerp(_ropeAnchorL.x, _ropeAnchorR.x, f);
+    const rz = lerp(_ropeAnchorL.z, _ropeAnchorR.z, f) + Math.sin(f * Math.PI) * (0.14 * Math.sin(t * 2.1 + f * 2));
+    const sag = Math.sin(f * Math.PI) * 0.44;
+    const ry = lerp(_ropeAnchorL.y, _ropeAnchorR.y, f) - sag;
+
+    if (yankProg <= 0.001) {
+      ropePointArr[i].set(rx, ry, rz);
+    } else {
+      // Staggered funneling straight into the drum mouth!
+      const localP = smoothstep(0.0, 0.72, yankProg * 1.35 - Math.abs(f - 0.42) * 0.45);
+      const swirl = (1 - localP) * localP * 0.55;
+      ropePointArr[i].set(
+        lerp(rx, _drumMouthWorld.x, localP) + Math.sin(t * 16 + f * 12) * swirl * 0.35,
+        lerp(ry, _drumMouthWorld.y + 0.18 * Math.sin(localP * Math.PI), localP) + Math.cos(t * 14 + f * 9) * swirl * 0.25,
+        lerp(rz, _drumMouthWorld.z - 0.25 * localP, localP)
+      );
+    }
+  }
+
+  // Update rope tube vertices without allocating new geometries
+  const rad = 0.015;
+  const dir = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0), side = new THREE.Vector3(), norm = new THREE.Vector3();
+  let ptr = 0;
+  for (let i = 0; i <= ROPE_SEGS; i++) {
+    const p = ropePointArr[i];
+    if (i < ROPE_SEGS) dir.subVectors(ropePointArr[i + 1], p).normalize();
+    else dir.subVectors(p, ropePointArr[i - 1]).normalize();
+    side.crossVectors(dir, up);
+    if (side.lengthSq() < 1e-4) side.set(1, 0, 0);
+    else side.normalize();
+    norm.crossVectors(side, dir).normalize();
+    for (let j = 0; j <= 6; j++) {
+      const a = (j / 6) * Math.PI * 2;
+      const cx = Math.cos(a) * rad, cy = Math.sin(a) * rad;
+      ropeVerts[ptr++] = p.x + side.x * cx + norm.x * cy;
+      ropeVerts[ptr++] = p.y + side.y * cx + norm.y * cy;
+      ropeVerts[ptr++] = p.z + side.z * cx + norm.z * cy;
+    }
+  }
+  ropeGeo.attributes.position.needsUpdate = true;
+  ropeGeo.computeVertexNormals();
+
+  // Position all 14 hanging striped socks & popping clothespins along the rope!
+  for (let i = 0; i < lineSocks.length; i++) {
+    const ls = lineSocks[i];
+    const idxF = ls.frac * ROPE_SEGS;
+    const i0 = Math.floor(idxF);
+    const i1 = Math.min(ROPE_SEGS, i0 + 1);
+    const alpha = idxF - i0;
+    const p = ropePointArr[i0].clone().lerp(ropePointArr[i1], alpha);
+
+    const localIn = smoothstep(0.0, 0.78, yankProg * 1.35 - Math.abs(ls.frac - 0.42) * 0.45);
+    ls.holder.visible = localIn < 0.96;
+    ls.holder.position.copy(p);
+    const scaleS = 1.0 - smoothstep(0.75, 0.96, localIn) * 0.65;
+    ls.holder.scale.setScalar(scaleS);
+    if (yankProg <= 0.001) {
+      ls.holder.rotation.set(Math.sin(t * 2.5 + ls.phase) * 0.14, 0.25 + Math.sin(t * 1.4 + ls.phase) * 0.1, Math.cos(t * 2.1 + ls.phase) * 0.08);
+      ls.pin.visible = true;
+      ls.pin.position.set(p.x, p.y + 0.02, p.z);
+      ls.pin.rotation.set(0, 0.2, Math.sin(t * 2.5 + ls.phase) * 0.1);
+    } else {
+      // Socks whip wildly as they dive into the washing machine!
+      ls.holder.rotation.set(t * 9 + ls.phase, t * 7 + i, Math.sin(t * 12 + i) * 0.8);
+      // Wooden clothespins snap off & fly into the sunlit sand!
+      const pinAge = Math.max(0, (yankProg - 0.08) * 1.6);
+      if (pinAge > 0) {
+        const rx = lerp(_ropeAnchorL.x, _ropeAnchorR.x, ls.frac);
+        const rz = lerp(_ropeAnchorL.z, _ropeAnchorR.z, ls.frac);
+        const ry = lerp(_ropeAnchorL.y, _ropeAnchorR.y, ls.frac) - Math.sin(ls.frac * Math.PI) * 0.44;
+        const px = rx + ls.pinVel.x * pinAge;
+        const pz = rz + ls.pinVel.z * pinAge;
+        const groundY = getBeachHeight(px, pz) + 0.025;
+        const py = Math.max(groundY, ry + ls.pinVel.y * pinAge - 4.9 * pinAge * pinAge);
+        ls.pin.visible = true;
+        ls.pin.position.set(px, py, pz);
+        if (py > groundY + 0.01) {
+          ls.pin.rotation.set(ls.pinSpin.x * pinAge, ls.pinSpin.y * pinAge, ls.pinSpin.z * pinAge);
+        } else {
+          ls.pin.rotation.set(Math.PI * 0.5, ls.pinSpin.y * 0.5, 0);
+        }
+      }
+    }
+  }
+}
+
+// ============================================================
+// STEP 3: HERO CHARACTER #1 — HUGE-EYED EXPRESSIVE FLAMINGO
+// ============================================================
+function createFeatherTextures() {
+  const c = document.createElement('canvas');
+  const b = document.createElement('canvas');
+  c.width = b.width = 256; c.height = b.height = 256;
+  const ctx = c.getContext('2d');
+  const bctx = b.getContext('2d');
+
+  // Rich sunlit velvety coral-flamingo gradient (smooth soft feather texture without loud horizontal stripes!)
+  const g = ctx.createLinearGradient(0, 0, 0, 256);
+  g.addColorStop(0, '#ff809a');
+  g.addColorStop(0.5, '#ff6a87');
+  g.addColorStop(1, '#f05272');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 256, 256);
+
+  bctx.fillStyle = '#808080';
+  bctx.fillRect(0, 0, 256, 256);
+
+  // Subtle layered velvety plumage barbs
+  for (let row = 0; row < 20; row++) {
+    const y = row * 14;
+    const off = (row % 2) * 12;
+    for (let x = -12; x < 270; x += 24) {
+      ctx.fillStyle = row % 2 === 0 ? 'rgba(255,198,210,0.12)' : 'rgba(220,56,92,0.09)';
+      ctx.beginPath();
+      ctx.ellipse(x + off, y, 11, 16, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      bctx.strokeStyle = '#b4b4b4';
+      bctx.lineWidth = 1.6;
+      bctx.beginPath();
+      bctx.arc(x + off, y + 6, 10, 0.2 * Math.PI, 0.8 * Math.PI);
+      bctx.stroke();
+    }
+  }
+  const map = new THREE.CanvasTexture(c);
+  map.wrapS = map.wrapT = THREE.RepeatWrapping;
+  map.repeat.set(2, 2);
+  map.colorSpace = THREE.SRGBColorSpace;
+  const bumpMap = new THREE.CanvasTexture(b);
+  bumpMap.wrapS = bumpMap.wrapT = THREE.RepeatWrapping;
+  bumpMap.repeat.set(2, 2);
+  return { map, bumpMap };
+}
+
+const featherTex = createFeatherTextures();
+const flamingoBodyMat = new THREE.MeshStandardMaterial({
+  map: featherTex.map,
+  bumpMap: featherTex.bumpMap,
+  bumpScale: 0.018,
+  roughness: 0.72,
+  metalness: 0.02
+});
+const flamingoLightPinkMat = new THREE.MeshStandardMaterial({
+  color: 0xffa6b9,
+  bumpMap: featherTex.bumpMap,
+  bumpScale: 0.012,
+  roughness: 0.70
+});
+const flamingoWingTipMat = new THREE.MeshStandardMaterial({
+  color: 0xe63b62,
+  bumpMap: featherTex.bumpMap,
+  bumpScale: 0.02,
+  roughness: 0.68
+});
+const flamingoLegMat = new THREE.MeshStandardMaterial({
+  color: 0xf46d85,
+  roughness: 0.45,
+  metalness: 0.04
+});
+const beakPinkMat = new THREE.MeshPhysicalMaterial({
+  color: 0xffd5de,
+  roughness: 0.25,
+  clearcoat: 0.55
+});
+const beakBlackMat = new THREE.MeshPhysicalMaterial({
+  color: 0x16141a,
+  roughness: 0.14,
+  clearcoat: 0.88
+});
+
+const FLAMINGO_BASE_POS = new THREE.Vector3(-0.78, getBeachHeight(-0.78, 0.18), 0.18);
+const flamingoRoot = new THREE.Group();
+flamingoRoot.position.copy(FLAMINGO_BASE_POS);
+scene.add(flamingoRoot);
+
+// Torso group sits at top of legs (~y = 1.28)
+const flamingoTorso = new THREE.Group();
+flamingoTorso.position.set(0, 1.28, 0);
+flamingoRoot.add(flamingoTorso);
+
+// Plump teardrop feathered flamingo body
+const bodyGeo = new THREE.SphereGeometry(0.38, 28, 22);
+bodyGeo.scale(0.86, 0.88, 1.38);
+const bodyMesh = new THREE.Mesh(bodyGeo, flamingoBodyMat);
+bodyMesh.rotation.x = -0.16;
+bodyMesh.castShadow = true;
+bodyMesh.receiveShadow = true;
+flamingoTorso.add(bodyMesh);
+
+// Soft plush breast chest fluff (seamlessly blended with body plumage!)
+const chestFluff = new THREE.Mesh(new THREE.SphereGeometry(0.28, 18, 14), flamingoBodyMat);
+chestFluff.position.set(0, 0.02, 0.25);
+chestFluff.scale.set(0.95, 0.90, 0.92);
+chestFluff.castShadow = true;
+flamingoTorso.add(chestFluff);
+
+// Layered tail feather plumes
+const tailGroup = new THREE.Group();
+tailGroup.position.set(0, 0.04, -0.46);
+flamingoTorso.add(tailGroup);
+for (let i = 0; i < 7; i++) {
+  const f = new THREE.Mesh(new THREE.ConeGeometry(0.065, 0.34, 8), i % 2 === 0 ? flamingoBodyMat : flamingoWingTipMat);
+  f.rotation.x = -Math.PI * 0.65 - (i % 3) * 0.08;
+  f.rotation.z = (i - 3) * 0.14;
+  f.position.set((i - 3) * 0.038, -0.02 + Math.abs(i - 3) * -0.015, -0.06);
+  f.scale.set(1, 1, 0.45);
+  f.castShadow = true;
+  tailGroup.add(f);
+}
+
+// Sculpted Layered Flappable Wings (left & right)
+function createFlamingoWing(side) {
+  const pivot = new THREE.Group();
+  pivot.position.set(side * 0.27, 0.08, 0.10);
+  const shellGeo = new THREE.SphereGeometry(0.32, 18, 14);
+  shellGeo.scale(0.30, 0.72, 1.48);
+  const shell = new THREE.Mesh(shellGeo, flamingoBodyMat);
+  shell.position.set(side * 0.04, -0.04, -0.14);
+  shell.rotation.y = side * -0.14;
+  shell.castShadow = true;
+  pivot.add(shell);
+
+  // Scalloped carmine primary flight feathers peeking out wing edge
+  for (let i = 0; i < 5; i++) {
+    const feather = new THREE.Mesh(new THREE.SphereGeometry(0.095, 10, 8), i > 2 ? flamingoWingTipMat : flamingoLightPinkMat);
+    feather.scale.set(0.28, 0.65, 1.9);
+    feather.position.set(side * (0.065 + i * 0.008), -0.10 - i * 0.018, -0.26 - i * 0.055);
+    feather.rotation.x = -0.18;
+    feather.castShadow = true;
+    pivot.add(feather);
+  }
+  flamingoTorso.add(pivot);
+  return pivot;
+}
+const wingL = createFlamingoWing(-1);
+const wingR = createFlamingoWing(1);
+
+// ============================================================
+// FLUID CONTINUOUS SMOOTH TUBULAR S-CURVED FLAMINGO NECK!
+// ============================================================
+const NECK_U = 22;
+const NECK_V = 12;
+const neckTubeGeo = new THREE.BufferGeometry();
+const neckVerts = new Float32Array((NECK_U + 1) * (NECK_V + 1) * 3);
+const neckUvs = new Float32Array((NECK_U + 1) * (NECK_V + 1) * 2);
+const neckIndices = [];
+for (let i = 0; i <= NECK_U; i++) {
+  for (let j = 0; j <= NECK_V; j++) {
+    const idx = (i * (NECK_V + 1) + j) * 2;
+    neckUvs[idx] = j / NECK_V;
+    neckUvs[idx + 1] = i / NECK_U;
+  }
+}
+for (let i = 0; i < NECK_U; i++) {
+  for (let j = 0; j < NECK_V; j++) {
+    const a = i * (NECK_V + 1) + j;
+    const b = (i + 1) * (NECK_V + 1) + j;
+    const c = (i + 1) * (NECK_V + 1) + (j + 1);
+    const d = i * (NECK_V + 1) + (j + 1);
+    neckIndices.push(a, b, d, b, c, d);
+  }
+}
+neckTubeGeo.setAttribute('position', new THREE.BufferAttribute(neckVerts, 3));
+neckTubeGeo.setAttribute('uv', new THREE.BufferAttribute(neckUvs, 2));
+neckTubeGeo.setIndex(neckIndices);
+const neckTubeMesh = new THREE.Mesh(neckTubeGeo, flamingoLightPinkMat);
+neckTubeMesh.castShadow = true;
+neckTubeMesh.receiveShadow = true;
+flamingoRoot.add(neckTubeMesh);
+
+// ============================================================
+// HUGE-EYED EXPRESSIVE FLAMINGO HEAD & CURVED BEAK
+// ============================================================
+const flamingoHead = new THREE.Group();
+flamingoRoot.add(flamingoHead);
+
+// Rounded plush feathered head
+const headSphere = new THREE.Mesh(new THREE.SphereGeometry(0.235, 24, 20), flamingoLightPinkMat);
+headSphere.scale.set(0.96, 1.0, 1.08);
+headSphere.castShadow = true;
+headSphere.receiveShadow = true;
+flamingoHead.add(headSphere);
+
+// Adorable fluffy pink crown crest tuft (perks up in shock or joy!)
+const headCrestGroup = new THREE.Group();
+headCrestGroup.position.set(0, 0.21, -0.02);
+flamingoHead.add(headCrestGroup);
+for (let i = 0; i < 5; i++) {
+  const tuft = new THREE.Mesh(new THREE.ConeGeometry(0.038, 0.16 + (i === 2 ? 0.05 : 0), 8), i % 2 === 0 ? flamingoBodyMat : flamingoLightPinkMat);
+  tuft.position.set((i - 2) * 0.032, 0.05, (Math.abs(i - 2)) * -0.025);
+  tuft.rotation.x = -0.35 - (i === 2 ? 0.1 : 0);
+  tuft.rotation.z = -(i - 2) * 0.22;
+  tuft.castShadow = true;
+  headCrestGroup.add(tuft);
+}
+
+// Soft radiant rosy blush cheek glows (appear warmly beneath the huge eyes when flamingo beams!)
+const flamingoBlushMat = new THREE.MeshBasicMaterial({
+  color: 0xff407a,
+  transparent: true,
+  opacity: 0.0,
+  depthWrite: false
+});
+const flamingoCheekL = new THREE.Mesh(new THREE.PlaneGeometry(0.16, 0.11), flamingoBlushMat);
+flamingoCheekL.position.set(-0.185, -0.045, 0.145);
+flamingoCheekL.rotation.y = -0.52;
+flamingoHead.add(flamingoCheekL);
+const flamingoCheekR = new THREE.Mesh(new THREE.PlaneGeometry(0.16, 0.11), flamingoBlushMat);
+flamingoCheekR.position.set( 0.185, -0.045, 0.145);
+flamingoCheekR.rotation.y =  0.52;
+flamingoHead.add(flamingoCheekR);
+
+// HUGE EXPRESSIVE GLOSSY FLAMINGO EYES!
+function createFlamingoEye(side) {
+  const eyeSocket = new THREE.Group();
+  // Positioned forward-sideways so BOTH huge eyes read vividly from 3/4 portrait close-up AND front view!
+  eyeSocket.position.set(side * 0.148, 0.058, 0.152);
+  eyeSocket.rotation.y = side * 0.36;
+  flamingoHead.add(eyeSocket);
+
+  // Glossy sclera
+  const scleraMat = new THREE.MeshPhysicalMaterial({
+    color: 0xfffdf9,
+    roughness: 0.06,
+    metalness: 0.0,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.04
+  });
+  const eyeball = new THREE.Mesh(new THREE.SphereGeometry(0.106, 22, 18), scleraMat);
+  eyeSocket.add(eyeball);
+
+  // Pupil + Vivid Golden-Amber Iris mounted cleanly ON THE FRONT SURFACE of the huge glossy eyeball!
+  const gazePivot = new THREE.Group();
+  eyeSocket.add(gazePivot);
+
+  const irisMat = new THREE.MeshStandardMaterial({
+    color: 0xf7a414,
+    emissive: 0x6b3200,
+    emissiveIntensity: 0.32,
+    roughness: 0.10
+  });
+  const iris = new THREE.Mesh(new THREE.SphereGeometry(0.068, 20, 14), irisMat);
+  iris.position.z = 0.086;
+  iris.scale.set(1, 1, 0.34);
+  gazePivot.add(iris);
+
+  const pupilMat = new THREE.MeshBasicMaterial({ color: 0x090610 });
+  const pupil = new THREE.Mesh(new THREE.SphereGeometry(0.044, 16, 12), pupilMat);
+  pupil.position.z = 0.099;
+  pupil.scale.set(1, 1, 0.28);
+  gazePivot.add(pupil);
+
+  // Crisp twin sunlit specular catchlights gleaming on the front cornea!
+  const catchMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+  const glintBig = new THREE.Mesh(new THREE.SphereGeometry(0.019, 10, 8), catchMat);
+  glintBig.position.set(0.022, 0.025, 0.112);
+  glintBig.scale.set(1, 1, 0.35);
+  gazePivot.add(glintBig);
+  const glintSmall = new THREE.Mesh(new THREE.SphereGeometry(0.010, 8, 6), catchMat);
+  glintSmall.position.set(-0.020, -0.018, 0.111);
+  glintSmall.scale.set(1, 1, 0.35);
+  gazePivot.add(glintSmall);
+
+  // Feathered upper eyelid shell (rotates cleanly over cornea)
+  const lidGeo = new THREE.SphereGeometry(0.116, 18, 12, 0, Math.PI * 2, 0, Math.PI * 0.50);
+  const upperLid = new THREE.Mesh(lidGeo, flamingoBodyMat);
+  upperLid.rotation.x = -0.92; // open wide
+  eyeSocket.add(upperLid);
+
+  // Feathered lower eyelid shell (lifts gently into happy smiling cheeks when beaming!)
+  const lowerLidGeo = new THREE.SphereGeometry(0.115, 18, 12, 0, Math.PI * 2, Math.PI * 0.54, Math.PI * 0.46);
+  const lowerLid = new THREE.Mesh(lowerLidGeo, flamingoLightPinkMat);
+  lowerLid.rotation.x = 0.78; // relaxed open
+  eyeSocket.add(lowerLid);
+
+  return { eyeSocket, gazePivot, pupil, upperLid, lowerLid };
+}
+const flamingoEyeL = createFlamingoEye(-1);
+const flamingoEyeR = createFlamingoEye(1);
+
+// ICONIC DOWNWARD-CURVED FLAMINGO BEAK (Pink upper bridge + glossy black hooked tip + articulated jaw!)
+const beakGroup = new THREE.Group();
+beakGroup.position.set(0, -0.025, 0.21);
+flamingoHead.add(beakGroup);
+
+// Upper mandible pink bridge
+const upperBridge = new THREE.Mesh(new THREE.CylinderGeometry(0.068, 0.088, 0.19, 14), beakPinkMat);
+upperBridge.rotation.x = Math.PI * 0.46;
+upperBridge.position.set(0, 0.01, 0.08);
+upperBridge.scale.set(0.88, 1.0, 0.85);
+upperBridge.castShadow = true;
+beakGroup.add(upperBridge);
+
+// Classic flamingo sharp downward-angled glossy black hooked tip!
+const upperTipCurve = new THREE.CatmullRomCurve3([
+  new THREE.Vector3(0,  0.015, 0.155),
+  new THREE.Vector3(0, -0.045, 0.245),
+  new THREE.Vector3(0, -0.175, 0.285),
+  new THREE.Vector3(0, -0.255, 0.265)
+]);
+const tipGeo = new THREE.TubeGeometry(upperTipCurve, 14, 0.056, 12, false);
+// Taper smoothly toward beak tip
+const tipPos = tipGeo.attributes.position;
+for (let i = 0; i < tipPos.count; i++) {
+  const py = tipPos.getY(i);
+  const t = clamp((0.015 - py) / 0.27, 0, 1);
+  const taper = 1.0 - t * 0.74;
+  const centerPt = upperTipCurve.getPoint(t);
+  tipPos.setX(i, centerPt.x + (tipPos.getX(i) - centerPt.x) * taper * 0.9);
+  tipPos.setZ(i, centerPt.z + (tipPos.getZ(i) - centerPt.z) * taper);
+}
+tipGeo.computeVertexNormals();
+const upperTip = new THREE.Mesh(tipGeo, beakBlackMat);
+upperTip.castShadow = true;
+beakGroup.add(upperTip);
+
+// Articulated lower mandible (opens to gasp, hold sock, pull rope, and beam wide!)
+const lowerBeakPivot = new THREE.Group();
+lowerBeakPivot.position.set(0, -0.035, 0.05);
+beakGroup.add(lowerBeakPivot);
+
+const lowerBridge = new THREE.Mesh(new THREE.CylinderGeometry(0.052, 0.068, 0.17, 12), beakPinkMat);
+lowerBridge.rotation.x = Math.PI * 0.52;
+lowerBridge.position.set(0, -0.015, 0.07);
+lowerBridge.scale.set(0.84, 1.0, 0.68);
+lowerBeakPivot.add(lowerBridge);
+
+const lowerTip = new THREE.Mesh(new THREE.ConeGeometry(0.048, 0.18, 12), beakBlackMat);
+lowerTip.rotation.x = Math.PI * 0.85;
+lowerTip.position.set(0, -0.105, 0.165);
+lowerTip.scale.set(0.85, 1, 0.72);
+lowerBeakPivot.add(lowerTip);
+
+// Beak sock prop (appears in beak when flamingo plucks out survivor sock at 3.1s–3.8s!)
+const beakHeldSock = createSockMesh(0, 0.74);
+beakHeldSock.position.set(0, -0.22, 0.28);
+beakHeldSock.rotation.set(0.3, 0.4, 0.2);
+beakHeldSock.visible = false;
+beakGroup.add(beakHeldSock);
+
+// ============================================================
+// ARTICULATED LONG FLAMINGO LEGS + WEBBED FEET + COZY RED SOCK!
+// ============================================================
+function createWebbedFoot() {
+  const foot = new THREE.Group();
+  // 3 slender toes + thin coral webbing between them
+  [-0.36, 0, 0.36].forEach((ang, idx) => {
+    const len = idx === 1 ? 0.22 : 0.19;
+    const toe = new THREE.Mesh(new THREE.CapsuleGeometry(0.018, len, 6, 8), flamingoLegMat);
+    toe.rotation.x = Math.PI / 2;
+    toe.rotation.z = ang;
+    toe.position.set(Math.sin(ang) * len * 0.52, 0.018, Math.cos(ang) * len * 0.52);
+    toe.castShadow = true;
+    foot.add(toe);
+  });
+  // Delicate flamingo foot webbing
+  const webShape = new THREE.Shape();
+  webShape.moveTo(0, 0);
+  webShape.lineTo(-0.085, 0.175);
+  webShape.quadraticCurveTo(-0.04, 0.16, 0, 0.21);
+  webShape.quadraticCurveTo(0.04, 0.16, 0.085, 0.175);
+  webShape.closePath();
+  const webGeo = new THREE.ExtrudeGeometry(webShape, { depth: 0.012, bevelEnabled: false });
+  webGeo.rotateX(Math.PI / 2);
+  const webMesh = new THREE.Mesh(webGeo, flamingoLegMat);
+  webMesh.position.y = 0.018;
+  webMesh.castShadow = true;
+  foot.add(webMesh);
+  return foot;
+}
+
+function createFlamingoLeg(side, hasSock) {
+  const hipPivot = new THREE.Group();
+  hipPivot.position.set(side * 0.115, 1.06, 0.0);
+  flamingoRoot.add(hipPivot);
+
+  // Upper feathered thigh drumstick
+  const thighFluff = new THREE.Mesh(new THREE.ConeGeometry(0.085, 0.18, 10), flamingoBodyMat);
+  thighFluff.rotation.x = Math.PI;
+  thighFluff.position.y = -0.05;
+  hipPivot.add(thighFluff);
+
+  // Upper slender pink leg down to backward-bending ankle/knee joint (0.50 units long)
+  const upperLen = 0.50;
+  const upperLeg = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.022, upperLen, 10), flamingoLegMat);
+  upperLeg.position.y = -upperLen * 0.5;
+  upperLeg.castShadow = true;
+  hipPivot.add(upperLeg);
+
+  // Iconic knobby flamingo backward-bending joint
+  const kneePivot = new THREE.Group();
+  kneePivot.position.y = -upperLen;
+  hipPivot.add(kneePivot);
+
+  const knob = new THREE.Mesh(new THREE.SphereGeometry(0.036, 10, 8), flamingoLegMat);
+  knob.castShadow = true;
+  kneePivot.add(knob);
+
+  // Lower slender pink tarsus down to beach sand (0.56 units long)
+  const lowerLen = 0.55;
+  const lowerLeg = new THREE.Mesh(new THREE.CylinderGeometry(0.021, 0.020, lowerLen, 10), flamingoLegMat);
+  lowerLeg.position.y = -lowerLen * 0.5;
+  lowerLeg.castShadow = true;
+  kneePivot.add(lowerLeg);
+
+  const footPivot = new THREE.Group();
+  footPivot.position.y = -lowerLen;
+  kneePivot.add(footPivot);
+
+  const bareFoot = createWebbedFoot();
+  footPivot.add(bareFoot);
+
+  let wornSock = null;
+  if (hasSock) {
+    // Cozy red-and-cream striped knit sock worn snugly on the flamingo's right foot!
+    wornSock = createSockMesh(0, 0.88);
+    wornSock.position.set(0, 0.055, -0.015);
+    wornSock.scale.set(0.84, 0.92, 0.92);
+    wornSock.visible = false;
+    footPivot.add(wornSock);
+  }
+
+  return { hipPivot, kneePivot, footPivot, bareFoot, wornSock };
+}
+
+// Left leg = BARE (tucks up into feathers at finale!), Right leg = WARM RED-AND-CREAM STRIPED SOCK!
+const flamingoLegL = createFlamingoLeg(-1, false);
+const flamingoLegR = createFlamingoLeg( 1, true);
+
+// Helper: smoothly pose flamingo's continuous tubular S-curved neck & head every frame!
+const _neckPts = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
+const _neckCurve = new THREE.CatmullRomCurve3(_neckPts);
+const _chestOrigin = new THREE.Vector3();
+function poseFlamingoNeck(headLocalPos, midOffset1, midOffset2, headEuler) {
+  _chestOrigin.set(
+    flamingoTorso.position.x,
+    flamingoTorso.position.y + 0.08,
+    flamingoTorso.position.z + 0.34
+  );
+  _neckPts[0].copy(_chestOrigin);
+  _neckPts[1].copy(_chestOrigin).lerp(headLocalPos, 0.33).add(midOffset1);
+  _neckPts[2].copy(_chestOrigin).lerp(headLocalPos, 0.68).add(midOffset2);
+  _neckPts[3].copy(headLocalPos);
+
+  const frames = _neckCurve.computeFrenetFrames(NECK_U, false);
+  let ptr = 0;
+  for (let i = 0; i <= NECK_U; i++) {
+    const u = i / NECK_U;
+    const pt = _neckCurve.getPointAt(u);
+    const N = frames.normals[i];
+    const B = frames.binormals[i];
+    const rad = lerp(0.118, 0.070, smoothstep(0.0, 0.48, u)) + smoothstep(0.76, 1.0, u) * 0.028;
+    for (let j = 0; j <= NECK_V; j++) {
+      const ang = (j / NECK_V) * Math.PI * 2;
+      const cx = Math.cos(ang) * rad;
+      const cy = Math.sin(ang) * rad;
+      neckVerts[ptr++] = pt.x + B.x * cx + N.x * cy;
+      neckVerts[ptr++] = pt.y + B.y * cx + N.y * cy;
+      neckVerts[ptr++] = pt.z + B.z * cx + N.z * cy;
+    }
+  }
+  neckTubeGeo.attributes.position.needsUpdate = true;
+  neckTubeGeo.computeVertexNormals();
+
+  flamingoHead.position.copy(headLocalPos);
+  flamingoHead.rotation.copy(headEuler);
+}
+
+// Helper: drive flamingo eyes, eyelids, beak & blush cleanly!
+function setFlamingoExpression({
+  gazeX = 0, gazeY = 0, pupilScale = 1.0,
+  upperLid = -0.92, lowerLid = 0.78, lidTilt = 0.0,
+  jawOpen = 0.0, blush = 0.0, crestPerk = 0.0
+}) {
+  [flamingoEyeL, flamingoEyeR].forEach((eye, idx) => {
+    const side = idx === 0 ? -1 : 1;
+    eye.gazePivot.rotation.y = clamp(gazeX, -0.45, 0.45);
+    eye.gazePivot.rotation.x = clamp(gazeY, -0.42, 0.42);
+    eye.pupil.scale.set(pupilScale, pupilScale, 0.28);
+    eye.upperLid.rotation.x = upperLid;
+    eye.upperLid.rotation.z = side * lidTilt;
+    eye.lowerLid.rotation.x = lowerLid;
+  });
+  lowerBeakPivot.rotation.x = jawOpen;
+  flamingoBlushMat.opacity = blush;
+  headCrestGroup.rotation.x = -crestPerk * 0.45;
+  headCrestGroup.scale.setScalar(1.0 + crestPerk * 0.22);
+}
+
+// ============================================================
+// STEP 4: HERO #3 — HOUSE-TALL BLUSHING ONE-FOOTED TOADSTOOL THIEF
+//         + INSTANCED FOUNTAIN SOCKS, SAND DEBRIS, SUDS & BUBBLES
+// ============================================================
+function createToadstoolCapTexture() {
+  const c = document.createElement('canvas');
+  c.width = 512; c.height = 512;
+  const ctx = c.getContext('2d');
+  const g = ctx.createLinearGradient(0, 0, 0, 512);
+  g.addColorStop(0, '#c81622');
+  g.addColorStop(0.45, '#e6222e');
+  g.addColorStop(0.85, '#f0392e');
+  g.addColorStop(1.0, '#ffd08f'); // warm pale edge right at rim
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 512, 512);
+
+  // Subtle organic velvety radial mottling
+  const r = mulberry32(55123);
+  for (let i = 0; i < 450; i++) {
+    ctx.fillStyle = r() > 0.5 ? 'rgba(255,140,95,0.10)' : 'rgba(120,8,18,0.12)';
+    ctx.beginPath();
+    ctx.arc(r() * 512, r() * 480, 6 + r() * 24, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function createMushroomStalkTexture() {
+  const c = document.createElement('canvas');
+  c.width = 256; c.height = 256;
+  const ctx = c.getContext('2d');
+  const g = ctx.createLinearGradient(0, 0, 0, 256);
+  g.addColorStop(0, '#f5e6cc');
+  g.addColorStop(0.35, '#fff5e4');
+  g.addColorStop(0.85, '#faecd4');
+  g.addColorStop(1.0, '#ebd7b9');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 256, 256);
+  const r = mulberry32(8831);
+  for (let i = 0; i < 160; i++) {
+    const x = r() * 256;
+    ctx.strokeStyle = r() > 0.5 ? 'rgba(214,185,146,0.22)' : 'rgba(255,255,255,0.22)';
+    ctx.lineWidth = 1 + r() * 2.5;
+    ctx.beginPath();
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x + (r() - 0.5) * 6, 256);
+    ctx.stroke();
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function createBlushGlowTexture() {
+  const c = document.createElement('canvas');
+  c.width = 128; c.height = 128;
+  const ctx = c.getContext('2d');
+  const g = ctx.createRadialGradient(64, 64, 6, 64, 64, 60);
+  g.addColorStop(0, 'rgba(255, 58, 118, 0.96)');
+  g.addColorStop(0.45, 'rgba(255, 84, 134, 0.72)');
+  g.addColorStop(0.78, 'rgba(255, 116, 156, 0.25)');
+  g.addColorStop(1, 'rgba(255, 128, 165, 0.0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 128, 128);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+const thiefRoot = new THREE.Group();
+thiefRoot.position.set(WM_BASE_POS.x, WM_BASE_POS.y, WM_BASE_POS.z);
+thiefRoot.visible = false;
+scene.add(thiefRoot);
+
+// Inner squash-and-stretch body rig pivoted right at the sole of its ONE giant foot (y=0)!
+const thiefSquash = new THREE.Group();
+thiefRoot.add(thiefSquash);
+
+const stalkTex = createMushroomStalkTexture();
+const stalkMat = new THREE.MeshStandardMaterial({
+  map: stalkTex,
+  bumpMap: stalkTex,
+  bumpScale: 0.025,
+  roughness: 0.76,
+  metalness: 0.0
+});
+const capMat = new THREE.MeshPhysicalMaterial({
+  map: createToadstoolCapTexture(),
+  roughness: 0.38,
+  metalness: 0.02,
+  clearcoat: 0.28,
+  clearcoatRoughness: 0.35
+});
+const spotMat = new THREE.MeshStandardMaterial({
+  color: 0xfef1d6,
+  roughness: 0.72,
+  metalness: 0.0
+});
+const gillMat = new THREE.MeshStandardMaterial({
+  color: 0xf3dcbd,
+  roughness: 0.85,
+  side: THREE.DoubleSide
+});
+
+// 1) ONE GIANT FOOT WEARING ONE COLOSSAL MULTI-STRIPED KNIT SOCK! (Centered on single stalk — unmistakable!)
+const thiefFootPivot = new THREE.Group();
+thiefFootPivot.position.set(0, 0.0, 0.0);
+thiefSquash.add(thiefFootPivot);
+
+// Massive chunky socked foot (total length ~2.8 units, cuff height ~2.3 units!)
+const giantSockGeo = createSockGeometry(5.6, 1.38);
+const giantThiefSock = new THREE.Mesh(giantSockGeo, giantSockMaterial);
+// Seat the flat sole right at y = 0.04 so it plants firmly with weight in the sand!
+giantThiefSock.position.set(0, 0.56, -0.05);
+giantThiefSock.castShadow = true;
+giantThiefSock.receiveShadow = true;
+thiefFootPivot.add(giantThiefSock);
+
+// Chunky folded-over cream cable-knit cuff rim encircling its single thick stalk ankle!
+const cuffTorusMat = new THREE.MeshStandardMaterial({
+  color: 0xfff3de,
+  bumpMap: knitBumpTex,
+  bumpScale: 0.04,
+  roughness: 0.90
+});
+const giantCuffRim = new THREE.Mesh(new THREE.TorusGeometry(0.76, 0.16, 14, 32), cuffTorusMat);
+giantCuffRim.rotation.x = Math.PI / 2;
+giantCuffRim.position.set(0, 2.38, -0.14);
+giantCuffRim.castShadow = true;
+thiefFootPivot.add(giantCuffRim);
+
+// 2) SINGLE THICK ORGANIC CREAM MUSHROOM STALK (from inside giant sock cuff at y=1.8 up to cap at y=6.6!)
+const stalkProfile = [
+  new THREE.Vector2(0.01, 1.75),
+  new THREE.Vector2(0.70, 1.85),
+  new THREE.Vector2(0.74, 2.45),
+  new THREE.Vector2(0.95, 3.25),
+  new THREE.Vector2(1.06, 4.15),
+  new THREE.Vector2(1.04, 5.15),
+  new THREE.Vector2(0.92, 6.05),
+  new THREE.Vector2(0.84, 6.75),
+  new THREE.Vector2(0.01, 6.85)
+];
+const stalkGeo = new THREE.LatheGeometry(stalkProfile, 32);
+// Gentle organic asymmetry so it feels alive and fleshy
+const stPos = stalkGeo.attributes.position;
+for (let i = 0; i < stPos.count; i++) {
+  const x = stPos.getX(i), y = stPos.getY(i), z = stPos.getZ(i);
+  const a = Math.atan2(z, x);
+  const rib = 1.0 + Math.sin(a * 9 + y * 0.4) * 0.018;
+  stPos.setXYZ(i, x * rib, y, z * rib);
+}
+stalkGeo.computeVertexNormals();
+const stalkMesh = new THREE.Mesh(stalkGeo, stalkMat);
+stalkMesh.position.set(0, 0, -0.12);
+stalkMesh.castShadow = true;
+stalkMesh.receiveShadow = true;
+thiefSquash.add(stalkMesh);
+
+// 3) ADORABLE SHY RUFFLED MUSHROOM COLLAR ("ANNULUS") & FIDGETING LITTLE HANDS!
+const collarGroup = new THREE.Group();
+collarGroup.position.set(0, 4.02, -0.12);
+thiefSquash.add(collarGroup);
+
+const collarRingGeo = new THREE.TorusGeometry(1.12, 0.17, 12, 36);
+const cPos = collarRingGeo.attributes.position;
+for (let i = 0; i < cPos.count; i++) {
+  const x = cPos.getX(i), y = cPos.getY(i), z = cPos.getZ(i);
+  const ang = Math.atan2(y, x);
+  const frill = Math.sin(ang * 14) * 0.09;
+  cPos.setXYZ(i, x * (1 + frill * 0.3), y * (1 + frill * 0.3), z + frill * 0.9);
+}
+collarRingGeo.computeVertexNormals();
+const collarRing = new THREE.Mesh(collarRingGeo, spotMat);
+collarRing.rotation.x = Math.PI / 2 + 0.08;
+collarRing.castShadow = true;
+collarGroup.add(collarRing);
+
+// Two shy little cream mushroom stubby hands fidgeting nervously in front of its belly!
+function createShyHand(side) {
+  const pivot = new THREE.Group();
+  pivot.position.set(side * 0.88, -0.18, 0.65);
+  const arm = new THREE.Mesh(new THREE.CapsuleGeometry(0.20, 0.52, 8, 12), stalkMat);
+  arm.rotation.z = side * 0.68;
+  arm.rotation.x = 0.42;
+  arm.position.set(-side * 0.25, -0.15, 0.22);
+  arm.castShadow = true;
+  pivot.add(arm);
+  const mitt = new THREE.Mesh(new THREE.SphereGeometry(0.24, 14, 12), spotMat);
+  mitt.scale.set(1.05, 0.85, 0.95);
+  mitt.position.set(-side * 0.52, -0.28, 0.42);
+  mitt.castShadow = true;
+  pivot.add(mitt);
+  collarGroup.add(pivot);
+  return pivot;
+}
+const thiefHandL = createShyHand(-1);
+const thiefHandR = createShyHand( 1);
+
+// 4) UNMISTAKABLE BLUSHING FACE ON THE UPPER STALK (Under the giant scarlet cap shade!)
+const thiefFaceGroup = new THREE.Group();
+thiefFaceGroup.position.set(0, 5.15, 0.84);
+thiefSquash.add(thiefFaceGroup);
+
+// Huge glossy bashful eyes
+function createThiefEye(side) {
+  const sock = new THREE.Group();
+  sock.position.set(side * 0.42, 0.16, 0.08);
+  sock.rotation.y = side * 0.24;
+  thiefFaceGroup.add(sock);
+
+  const sclera = new THREE.Mesh(
+    new THREE.SphereGeometry(0.24, 20, 16),
+    new THREE.MeshPhysicalMaterial({ color: 0xfffdf8, roughness: 0.06, clearcoat: 1.0 })
+  );
+  sclera.scale.set(0.95, 1.08, 0.72);
+  sock.add(sclera);
+
+  const gaze = new THREE.Group();
+  sock.add(gaze);
+  const iris = new THREE.Mesh(
+    new THREE.SphereGeometry(0.165, 16, 12),
+    new THREE.MeshStandardMaterial({ color: 0x4f2314, roughness: 0.14 })
+  );
+  iris.position.z = 0.085;
+  iris.scale.set(1, 1.06, 0.5);
+  gaze.add(iris);
+
+  const pupil = new THREE.Mesh(new THREE.SphereGeometry(0.115, 14, 10), new THREE.MeshBasicMaterial({ color: 0x0c0608 }));
+  pupil.position.z = 0.135;
+  pupil.scale.set(1, 1.06, 0.4);
+  gaze.add(pupil);
+
+  const glint1 = new THREE.Mesh(new THREE.SphereGeometry(0.052, 10, 8), new THREE.MeshBasicMaterial({ color: 0xffffff }));
+  glint1.position.set(0.055, 0.068, 0.175);
+  glint1.scale.set(1, 1, 0.35);
+  gaze.add(glint1);
+  const glint2 = new THREE.Mesh(new THREE.SphereGeometry(0.026, 8, 6), new THREE.MeshBasicMaterial({ color: 0xffffff }));
+  glint2.position.set(-0.048, -0.055, 0.172);
+  glint2.scale.set(1, 1, 0.35);
+  gaze.add(glint2);
+
+  // Bashful upper & happy lower eyelids
+  const uLid = new THREE.Mesh(
+    new THREE.SphereGeometry(0.256, 18, 12, 0, Math.PI * 2, 0, Math.PI * 0.52),
+    stalkMat
+  );
+  uLid.scale.set(0.95, 1.08, 0.75);
+  uLid.rotation.x = -0.35;
+  sock.add(uLid);
+
+  const lLid = new THREE.Mesh(
+    new THREE.SphereGeometry(0.254, 18, 12, 0, Math.PI * 2, Math.PI * 0.54, Math.PI * 0.46),
+    stalkMat
+  );
+  lLid.scale.set(0.95, 1.08, 0.75);
+  lLid.rotation.x = 0.65;
+  sock.add(lLid);
+
+  return { gaze, uLid, lLid };
+}
+const thiefEyeL = createThiefEye(-1);
+const thiefEyeR = createThiefEye( 1);
+
+// RADIANT GLOWING ROSY-PINK BLUSHING CHEEKS (Unmistakably blushing bright crimson-pink!)
+const blushGlowTex = createBlushGlowTexture();
+flamingoBlushMat.map = blushGlowTex;
+flamingoBlushMat.color.setHex(0xffffff);
+flamingoBlushMat.needsUpdate = true;
+const thiefBlushMat = new THREE.MeshBasicMaterial({
+  map: blushGlowTex,
+  transparent: true,
+  opacity: 0.95,
+  depthWrite: false
+});
+const thiefBlushL = new THREE.Mesh(new THREE.PlaneGeometry(0.72, 0.46), thiefBlushMat);
+thiefBlushL.position.set(-0.56, -0.14, 0.16);
+thiefBlushL.rotation.y = -0.36;
+thiefFaceGroup.add(thiefBlushL);
+
+const thiefBlushR = new THREE.Mesh(new THREE.PlaneGeometry(0.72, 0.46), thiefBlushMat);
+thiefBlushR.position.set( 0.56, -0.14, 0.16);
+thiefBlushR.rotation.y = 0.36;
+thiefFaceGroup.add(thiefBlushR);
+
+// Extra subtle rosy blush tint light right on the cheeks for real sunlit pink warmth!
+const blushOverlayMat = new THREE.MeshStandardMaterial({
+  color: 0xff3b74,
+  emissive: 0xff1f5a,
+  emissiveIntensity: 0.35,
+  transparent: true,
+  opacity: 0.42,
+  roughness: 0.6
+});
+[-0.50, 0.50].forEach(bx => {
+  const bOval = new THREE.Mesh(new THREE.SphereGeometry(0.23, 14, 10), blushOverlayMat);
+  bOval.scale.set(1.25, 0.72, 0.38);
+  bOval.position.set(bx, -0.14, 0.08);
+  bOval.rotation.y = bx < 0 ? -0.35 : 0.35;
+  thiefFaceGroup.add(bOval);
+});
+
+// Adorable sheepish little mouth + tiny dangling cobalt-and-gold sock yarn thread!
+const mouthCurve = new THREE.CatmullRomCurve3([
+  new THREE.Vector3(-0.22, -0.22, 0.14),
+  new THREE.Vector3(-0.08, -0.30, 0.19),
+  new THREE.Vector3( 0.08, -0.30, 0.19),
+  new THREE.Vector3( 0.22, -0.22, 0.14)
+]);
+const thiefMouth = new THREE.Mesh(
+  new THREE.TubeGeometry(mouthCurve, 14, 0.036, 8, false),
+  new THREE.MeshStandardMaterial({ color: 0x6b222e, roughness: 0.45 })
+);
+thiefFaceGroup.add(thiefMouth);
+
+// Cheeky tiny cobalt-blue & yellow yarn thread dangling from the corner of its guilty mouth!
+const yarnCurve = new THREE.CatmullRomCurve3([
+  new THREE.Vector3(0.19, -0.24, 0.18),
+  new THREE.Vector3(0.28, -0.36, 0.24),
+  new THREE.Vector3(0.24, -0.50, 0.26),
+  new THREE.Vector3(0.32, -0.60, 0.28)
+]);
+const guiltyYarn = new THREE.Mesh(
+  new THREE.TubeGeometry(yarnCurve, 12, 0.022, 6, false),
+  sockMaterials[1]
+);
+thiefFaceGroup.add(guiltyYarn);
+
+// 5) COLOSSAL HOUSE-ROOF VELVETY SCARLET TOADSTOOL CAP + 3D WHITE SPOTS + 48 RADIAL GILLS!
+const thiefCapGroup = new THREE.Group();
+thiefCapGroup.position.set(0, 6.25, -0.12);
+thiefSquash.add(thiefCapGroup);
+
+const capProfile = [
+  new THREE.Vector2(0.01, 3.20),
+  new THREE.Vector2(0.95, 3.12),
+  new THREE.Vector2(2.05, 2.75),
+  new THREE.Vector2(3.05, 2.02),
+  new THREE.Vector2(3.68, 1.05),
+  new THREE.Vector2(3.88, 0.28),
+  new THREE.Vector2(3.75, -0.12),
+  new THREE.Vector2(3.38, -0.15)
+];
+const capGeo = new THREE.LatheGeometry(capProfile, 48);
+// Organic subtle wavy mushroom cap rim!
+const capPos = capGeo.attributes.position;
+for (let i = 0; i < capPos.count; i++) {
+  const x = capPos.getX(i), y = capPos.getY(i), z = capPos.getZ(i);
+  const r = Math.hypot(x, z);
+  const ang = Math.atan2(z, x);
+  const rimWave = smoothstep(1.8, 3.85, r) * (Math.sin(ang * 5) * 0.14 + Math.cos(ang * 3 + 1.2) * 0.09);
+  capPos.setY(i, y + rimWave);
+}
+capGeo.computeVertexNormals();
+const capMesh = new THREE.Mesh(capGeo, capMat);
+capMesh.castShadow = true;
+capMesh.receiveShadow = true;
+thiefCapGroup.add(capMesh);
+
+// Cream concave underside cap & 48 sculpted radial gills tucked cleanly INSIDE the wavy scarlet cap rim!
+const gillCeiling = new THREE.Mesh(
+  new THREE.ConeGeometry(3.52, 1.05, 36, 1, true),
+  gillMat
+);
+gillCeiling.position.y = 0.62;
+thiefCapGroup.add(gillCeiling);
+
+const gillBladeGeo = new THREE.BoxGeometry(2.35, 0.24, 0.030);
+for (let i = 0; i < 48; i++) {
+  const a = (i / 48) * Math.PI * 2;
+  const blade = new THREE.Mesh(gillBladeGeo, gillMat);
+  blade.position.set(Math.cos(a) * 1.98, 0.30, Math.sin(a) * 1.98);
+  blade.rotation.y = -a;
+  blade.rotation.z = -0.18;
+  thiefCapGroup.add(blade);
+}
+
+// 28 PLUMP 3D RAISED CREAMY-WHITE TOADSTOOL SPOTS sculpted across the giant scarlet dome!
+const spotRng = mulberry32(99104);
+const spotGeoBase = new THREE.SphereGeometry(1, 14, 10);
+function sampleCapSurface(uNorm, theta) {
+  // Interpolate capProfile by uNorm in [0.08..0.88]
+  const scaled = uNorm * (capProfile.length - 2);
+  const i0 = Math.floor(scaled);
+  const i1 = Math.min(capProfile.length - 2, i0 + 1);
+  const f = scaled - i0;
+  const rad = lerp(capProfile[i0].x, capProfile[i1].x, f);
+  const y = lerp(capProfile[i0].y, capProfile[i1].y, f);
+  const dr = capProfile[i1].x - capProfile[i0].x;
+  const dy = capProfile[i1].y - capProfile[i0].y;
+  const rimWave = smoothstep(1.8, 3.85, rad) * (Math.sin(theta * 5) * 0.14 + Math.cos(theta * 3 + 1.2) * 0.09);
+  const pos = new THREE.Vector3(Math.cos(theta) * rad, y + rimWave, Math.sin(theta) * rad);
+  // Outward surface normal
+  const nLen = Math.hypot(dr, dy) || 1;
+  const nr = -dy / nLen;
+  const ny = dr / nLen;
+  const normal = new THREE.Vector3(Math.cos(theta) * nr, ny, Math.sin(theta) * nr).normalize();
+  return { pos, normal };
+}
+
+const spotRings = [
+  { u: 0.16, count: 4, size: 0.48 },
+  { u: 0.36, count: 8, size: 0.44 },
+  { u: 0.56, count: 10, size: 0.36 },
+  { u: 0.74, count: 10, size: 0.28 }
+];
+const _upVec = new THREE.Vector3(0, 1, 0);
+spotRings.forEach((ring, rIdx) => {
+  for (let i = 0; i < ring.count; i++) {
+    const theta = ((i + (rIdx * 0.42)) / ring.count) * Math.PI * 2 + (spotRng() - 0.5) * 0.26;
+    const uJit = clamp(ring.u + (spotRng() - 0.5) * 0.07, 0.08, 0.80);
+    const { pos, normal } = sampleCapSurface(uJit, theta);
+    const spot = new THREE.Mesh(spotGeoBase, spotMat);
+    const sz = ring.size * (0.82 + spotRng() * 0.36);
+    spot.scale.set(sz * (0.9 + spotRng() * 0.25), sz * 0.34, sz * (0.9 + spotRng() * 0.25));
+    spot.position.copy(pos).addScaledVector(normal, 0.015);
+    spot.quaternion.setFromUnitVectors(_upVec, normal);
+    spot.castShadow = true;
+    spot.receiveShadow = true;
+    thiefCapGroup.add(spot);
+  }
+});
+
+// ============================================================
+// VOLCANIC FOUNTAIN OF 130 LOST STRIPED SOCKS (10 InstancedMeshes = 60fps!)
+// ============================================================
+const FOUNTAIN_PER_PAL = 13;
+const FOUNTAIN_TOTAL = SOCK_PALETTES.length * FOUNTAIN_PER_PAL;
+const fountainBatches = [];
+const fountainData = [];
+const fRng = mulberry32(314159);
+const _dummy = new THREE.Object3D();
+
+for (let p = 0; p < SOCK_PALETTES.length; p++) {
+  const inst = new THREE.InstancedMesh(sharedSockGeo, sockMaterials[p], FOUNTAIN_PER_PAL);
+  inst.castShadow = true;
+  inst.receiveShadow = true;
+  inst.visible = false;
+  inst.frustumCulled = false;
+  scene.add(inst);
+  fountainBatches.push(inst);
+
+  for (let k = 0; k < FOUNTAIN_PER_PAL; k++) {
+    const ang = fRng() * Math.PI * 2;
+    const speedH = 1.6 + fRng() * 4.4;
+    const vy = 8.5 + fRng() * 7.5;
+    const delay = fRng() * 0.52;
+    const scale = 0.62 + fRng() * 0.36;
+    fountainData.push({
+      batchIdx: p,
+      instIdx: k,
+      delay,
+      vx: Math.cos(ang) * speedH,
+      vz: Math.sin(ang) * speedH + 0.45,
+      vy,
+      scale,
+      rx: fRng() * 6, ry: fRng() * 6, rz: fRng() * 6,
+      sx: (fRng() - 0.5) * 14, sy: (fRng() - 0.5) * 14, sz: (fRng() - 0.5) * 14,
+      restYaw: fRng() * Math.PI * 2
+    });
+  }
+}
+
+function updateSockFountain(t, burstStartTime) {
+  const active = t >= burstStartTime;
+  for (let p = 0; p < fountainBatches.length; p++) {
+    fountainBatches[p].visible = active;
+  }
+  if (!active) return;
+
+  const G = 12.8;
+  const originX = WM_BASE_POS.x;
+  const originY = WM_BASE_POS.y + 1.35;
+  const originZ = WM_BASE_POS.z + 0.08;
+
+  for (let i = 0; i < fountainData.length; i++) {
+    const d = fountainData[i];
+    const age = t - (burstStartTime + d.delay);
+    if (age <= 0) {
+      _dummy.position.set(originX, originY - 2, originZ);
+      _dummy.scale.setScalar(0.0001);
+      _dummy.updateMatrix();
+      fountainBatches[d.batchIdx].setMatrixAt(d.instIdx, _dummy.matrix);
+      continue;
+    }
+
+    // Air drag slowdown + gravity + soft sand bounce!
+    const drag = (1 - Math.exp(-age * 0.55)) / 0.55;
+    let x = originX + d.vx * drag;
+    let z = originZ + d.vz * drag;
+    let y = originY + d.vy * age - 0.5 * G * age * age;
+    const groundY = getBeachHeight(x, z) + 0.055 * d.scale;
+
+    if (y <= groundY) {
+      // Compute impact time cleanly so landed socks stop sliding & rest softly on sand with breeze flutter!
+      const disc = d.vy * d.vy + 2 * G * (originY - groundY);
+      const tHit = (d.vy + Math.sqrt(Math.max(0, disc))) / G;
+      const hitDrag = (1 - Math.exp(-tHit * 0.55)) / 0.55;
+      x = originX + d.vx * hitDrag;
+      z = originZ + d.vz * hitDrag;
+      const post = age - tHit;
+      const bounce = post < 0.28 ? Math.sin((post / 0.28) * Math.PI) * 0.24 : 0;
+      y = getBeachHeight(x, z) + 0.055 * d.scale + bounce;
+      _dummy.position.set(x, y, z);
+      _dummy.rotation.set(Math.PI * 0.5 + Math.sin(t * 3 + i) * 0.04, d.restYaw, 0.15);
+    } else {
+      _dummy.position.set(x, y, z);
+      _dummy.rotation.set(d.rx + d.sx * age, d.ry + d.sy * age, d.rz + d.sz * age);
+    }
+    _dummy.scale.setScalar(d.scale);
+    _dummy.updateMatrix();
+    fountainBatches[d.batchIdx].setMatrixAt(d.instIdx, _dummy.matrix);
+  }
+  for (let p = 0; p < fountainBatches.length; p++) {
+    fountainBatches[p].instanceMatrix.needsUpdate = true;
+  }
+}
+
+// ============================================================
+// SAND IMPACT PUFFS, SUDS EXPLOSION, BOLTS & IRIDESCENT BUBBLES
+// ============================================================
+const SAND_PUFF_COUNT = 72;
+const sandPuffMat = new THREE.MeshStandardMaterial({
+  color: 0xe3ba7c,
+  roughness: 0.96,
+  transparent: true,
+  opacity: 0.78
+});
+const sandPuffInst = new THREE.InstancedMesh(new THREE.DodecahedronGeometry(0.11, 1), sandPuffMat, SAND_PUFF_COUNT);
+sandPuffInst.frustumCulled = false;
+scene.add(sandPuffInst);
+
+// 6 impact events: 3 machine hops + explosion + 2 house-tall toadstool thunderous landings!
+const IMPACT_EVENTS = [
+  { time: 10.05, x: WM_BASE_POS.x, z: WM_BASE_POS.z, power: 1.0, radius: 0.72 },
+  { time: 10.55, x: WM_BASE_POS.x, z: WM_BASE_POS.z, power: 1.25, radius: 0.78 },
+  { time: 11.02, x: WM_BASE_POS.x, z: WM_BASE_POS.z, power: 1.5, radius: 0.85 },
+  { time: 11.20, x: WM_BASE_POS.x, z: WM_BASE_POS.z, power: 2.1, radius: 0.95 },
+  { time: 12.82, x: 2.72, z: -1.65, power: 2.9, radius: 1.45 },
+  { time: 13.95, x: 2.58, z: -1.30, power: 2.3, radius: 1.35 }
+];
+const puffSeeds = Array.from({ length: SAND_PUFF_COUNT }, (_, i) => ({
+  ang: (i / 12) * Math.PI * 2 + (rand() - 0.5) * 0.4,
+  spd: 1.3 + rand() * 2.1,
+  vy: 0.9 + rand() * 2.0,
+  sz: 0.55 + rand() * 0.95
+}));
+
+function updateSandPuffs(t) {
+  let anyActive = false;
+  for (let i = 0; i < SAND_PUFF_COUNT; i++) {
+    const evIdx = Math.floor(i / 12);
+    const ev = IMPACT_EVENTS[evIdx];
+    const age = t - ev.time;
+    if (age <= 0 || age > 0.95) {
+      _dummy.position.set(0, -10, 0);
+      _dummy.scale.setScalar(0.0001);
+      _dummy.updateMatrix();
+      sandPuffInst.setMatrixAt(i, _dummy.matrix);
+      continue;
+    }
+    anyActive = true;
+    const s = puffSeeds[i];
+    const p = age / 0.95;
+    const r = ev.radius + s.spd * ev.power * 0.68 * Math.pow(age, 0.72);
+    const x = ev.x + Math.cos(s.ang) * r;
+    const z = ev.z + Math.sin(s.ang) * r;
+    const y = getBeachHeight(x, z) + Math.max(0.05, s.vy * ev.power * 0.55 * age - 2.6 * age * age);
+    const sc = s.sz * ev.power * 0.55 * Math.sin(p * Math.PI) * (1.2 - p * 0.35);
+    _dummy.position.set(x, y, z);
+    _dummy.rotation.set(age * 4, s.ang, age * 3);
+    _dummy.scale.setScalar(Math.max(0.001, sc));
+    _dummy.updateMatrix();
+    sandPuffInst.setMatrixAt(i, _dummy.matrix);
+  }
+  sandPuffInst.visible = anyActive;
+  if (anyActive) sandPuffInst.instanceMatrix.needsUpdate = true;
+}
+
+// Iridescent floating soap bubbles + flying burst foam suds!
+const BUBBLE_COUNT = 52;
+const bubbleMat = new THREE.MeshPhysicalMaterial({
+  color: 0xe6faff,
+  emissive: 0x5bd4ff,
+  emissiveIntensity: 0.16,
+  roughness: 0.04,
+  metalness: 0.08,
+  clearcoat: 1.0,
+  clearcoatRoughness: 0.02,
+  transparent: true,
+  opacity: 0.44,
+  envMapIntensity: 2.6,
+  depthWrite: false
+});
+const bubbleInst = new THREE.InstancedMesh(new THREE.SphereGeometry(0.16, 14, 10), bubbleMat, BUBBLE_COUNT);
+bubbleInst.frustumCulled = false;
+scene.add(bubbleInst);
+const bubbleSeeds = Array.from({ length: BUBBLE_COUNT }, (_, i) => ({
+  startT: i < 16 ? 7.1 + (i / 16) * 0.45 : 11.2 + ((i - 16) / 36) * 1.6,
+  ang: rand() * Math.PI * 2,
+  radSpd: 0.7 + rand() * 2.8,
+  upSpd: 0.65 + rand() * 1.45,
+  sz: 0.35 + rand() * 1.15,
+  wobble: rand() * Math.PI * 2
+}));
+
+function updateBubbles(t) {
+  let any = false;
+  for (let i = 0; i < BUBBLE_COUNT; i++) {
+    const b = bubbleSeeds[i];
+    const age = t - b.startT;
+    if (age <= 0 || age > 6.8) {
+      _dummy.position.set(0, -10, 0);
+      _dummy.scale.setScalar(0.0001);
+      _dummy.updateMatrix();
+      bubbleInst.setMatrixAt(i, _dummy.matrix);
+      continue;
+    }
+    any = true;
+    const spread = 1 - Math.exp(-age * 0.9);
+    const x = WM_BASE_POS.x + Math.cos(b.ang) * b.radSpd * spread * 1.85 + Math.sin(t * 2.1 + b.wobble) * 0.25;
+    const z = WM_BASE_POS.z + Math.sin(b.ang) * b.radSpd * spread * 1.85 + Math.cos(t * 1.7 + b.wobble) * 0.22;
+    const y = WM_BASE_POS.y + 0.95 + b.upSpd * age + Math.sin(t * 3.0 + b.wobble) * 0.14;
+    const fadeOut = 1 - smoothstep(5.4, 6.8, age);
+    const sc = b.sz * Math.min(1, age * 4) * fadeOut;
+    _dummy.position.set(x, y, z);
+    _dummy.rotation.set(0, 0, 0);
+    _dummy.scale.setScalar(Math.max(0.001, sc));
+    _dummy.updateMatrix();
+    bubbleInst.setMatrixAt(i, _dummy.matrix);
+  }
+  bubbleInst.visible = any;
+  if (any) bubbleInst.instanceMatrix.needsUpdate = true;
+}
+
+// Explosive frothy soap suds + metallic machine bolts erupting at 7.1s & 11.2s!
+const SUDS_COUNT = 78;
+const sudsBurstMat = new THREE.MeshPhysicalMaterial({
+  color: 0xffffff,
+  roughness: 0.25,
+  clearcoat: 0.55,
+  transparent: true,
+  opacity: 0.86
+});
+const sudsInst = new THREE.InstancedMesh(new THREE.SphereGeometry(0.088, 12, 10), sudsBurstMat, SUDS_COUNT);
+sudsInst.castShadow = false;
+sudsInst.frustumCulled = false;
+scene.add(sudsInst);
+const sudsSeeds = Array.from({ length: SUDS_COUNT }, (_, i) => ({
+  burst: i < 20 ? 7.12 : 11.20,
+  ang: rand() * Math.PI * 2,
+  spd: (i < 20 ? 1.5 : 2.6) + rand() * 3.2,
+  vy: (i < 20 ? 2.8 : 6.4) + rand() * 4.6,
+  sz: 0.45 + rand() * 0.95
+}));
+
+const BOLT_COUNT = 16;
+const boltInst = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.045, 0.045, 0.032, 6), chromeMat, BOLT_COUNT);
+boltInst.castShadow = true;
+boltInst.frustumCulled = false;
+scene.add(boltInst);
+const boltSeeds = Array.from({ length: BOLT_COUNT }, () => ({
+  ang: rand() * Math.PI * 2,
+  spd: 2.2 + rand() * 3.2,
+  vy: 5.5 + rand() * 4.5,
+  spin: 12 + rand() * 14
+}));
+
+function updateSudsAndBolts(t) {
+  let anyS = false;
+  for (let i = 0; i < SUDS_COUNT; i++) {
+    const s = sudsSeeds[i];
+    const age = t - s.burst;
+    if (age <= 0 || age > 2.4) {
+      _dummy.position.set(0, -10, 0);
+      _dummy.scale.setScalar(0.0001);
+      _dummy.updateMatrix();
+      sudsInst.setMatrixAt(i, _dummy.matrix);
+      continue;
+    }
+    anyS = true;
+    const x = WM_BASE_POS.x + Math.cos(s.ang) * s.spd * age * 0.72;
+    const z = WM_BASE_POS.z + Math.sin(s.ang) * s.spd * age * 0.72 + (s.burst < 8 ? 0.55 : 0.0);
+    const groundY = getBeachHeight(x, z) + 0.08;
+    const y = Math.max(groundY, WM_BASE_POS.y + 1.05 + s.vy * age - 5.8 * age * age);
+    const sc = s.sz * (1 - smoothstep(1.3, 2.4, age)) * Math.min(1, age * 8);
+    _dummy.position.set(x, y, z);
+    _dummy.rotation.set(age * 3, s.ang, age * 2);
+    _dummy.scale.setScalar(Math.max(0.001, sc));
+    _dummy.updateMatrix();
+    sudsInst.setMatrixAt(i, _dummy.matrix);
+  }
+  sudsInst.visible = anyS;
+  if (anyS) sudsInst.instanceMatrix.needsUpdate = true;
+
+  const boltAge = t - 11.20;
+  boltInst.visible = boltAge > 0;
+  if (boltAge > 0) {
+    for (let i = 0; i < BOLT_COUNT; i++) {
+      const b = boltSeeds[i];
+      const G = 13.5;
+      const ox = WM_BASE_POS.x, oy = WM_BASE_POS.y + 1.35, oz = WM_BASE_POS.z;
+      const tHit = (b.vy + Math.sqrt(b.vy * b.vy + 2 * G * oy)) / G;
+      const ta = Math.min(boltAge, tHit);
+      const x = ox + Math.cos(b.ang) * b.spd * ta;
+      const z = oz + Math.sin(b.ang) * b.spd * ta;
+      const y = Math.max(getBeachHeight(x, z) + 0.02, oy + b.vy * ta - 0.5 * G * ta * ta);
+      _dummy.position.set(x, y, z);
+      _dummy.rotation.set(ta * b.spin, b.ang, ta * b.spin * 0.7);
+      _dummy.scale.setScalar(1.0);
+      _dummy.updateMatrix();
+      boltInst.setMatrixAt(i, _dummy.matrix);
+    }
+    boltInst.instanceMatrix.needsUpdate = true;
+  }
+}
+
+// ============================================================
+// STEP 5: FULL 18-SECOND CHOREOGRAPHY, PORTRAIT CAMERA & JUICE
+// ============================================================
+const _camPos = new THREE.Vector3();
+const _camLook = new THREE.Vector3();
+const _headPos = new THREE.Vector3();
+const _mid1 = new THREE.Vector3();
+const _mid2 = new THREE.Vector3();
+const _headRot = new THREE.Euler();
+
+// Subtle sunlit flash-bloom mesh mounted on camera ONLY during the final 0.25s loop reset (t=17.75..18.0)
+// Keeps t=0.0 completely crisp & immediate while making loop restarts seamless!
+const loopBloomMat = new THREE.MeshBasicMaterial({
+  color: 0xfff8e6,
+  transparent: true,
+  opacity: 0,
+  depthTest: false,
+  depthWrite: false
+});
+const loopBloomQuad = new THREE.Mesh(new THREE.PlaneGeometry(4, 4), loopBloomMat);
+loopBloomQuad.position.z = -0.35;
+loopBloomQuad.renderOrder = 9999;
+camera.add(loopBloomQuad);
+scene.add(camera);
+
+function computeCameraShake(t) {
+  let amp = 0;
+  // Impact thumps: machine hops, explosion, and house-tall toadstool landings!
+  const hits = [
+    [10.05, 0.08, 0.22],
+    [10.55, 0.11, 0.24],
+    [11.02, 0.14, 0.26],
+    [11.20, 0.26, 0.42],
+    [12.82, 0.34, 0.50],
+    [13.95, 0.22, 0.38]
+  ];
+  for (let i = 0; i < hits.length; i++) {
+    const dt = t - hits[i][0];
+    if (dt >= 0 && dt < hits[i][2]) {
+      amp += hits[i][1] * Math.pow(1 - dt / hits[i][2], 2);
+    }
+  }
+  // Subtle rumble right before explosion during washing machine swell
+  if (t > 9.65 && t < 11.20) {
+    amp += smoothstep(9.65, 11.15, t) * 0.045;
+  }
+  return amp;
+}
+
+function updateChoreography(t) {
+  // ------------------------------------------------------------
+  // A. WASHING MACHINE STATE (spin, door, slurp, swell, hops, burst!)
+  // ------------------------------------------------------------
+  const isBurst = t >= 11.20;
+  const burstAge = Math.max(0, t - 11.20);
+
+  // Drum rotation speed escalates wildly during Act 3 turbo-spin & Act 4 swell!
+  let spinRate = 4.2;
+  if (t >= 2.65 && t < 6.35) spinRate = 0.0;
+  else if (t >= 6.35 && t < 7.12) spinRate = 18.0;
+  else if (t >= 7.12 && t < 9.50) spinRate = 0.4;
+  else if (t >= 9.50 && t < 11.20) spinRate = 26.0;
+  else if (isBurst) spinRate = 0.0;
+
+  drumSpinner.rotation.z = -t * spinRate;
+  wmDial.rotation.z = -t * (spinRate > 10 ? 15.0 : 1.1);
+
+  // Swirling foam blobs inside drum
+  const sudsActive = t < 3.5 || (t >= 6.35 && t < 11.4);
+  drumSudsGroup.visible = sudsActive;
+  if (sudsActive) {
+    const foamSpeed = spinRate > 10 ? 9.5 : 3.2;
+    for (let i = 0; i < drumFoamBlobs.length; i++) {
+      const fb = drumFoamBlobs[i];
+      const a = fb.angle - t * foamSpeed * fb.speed;
+      const pulse = 1.0 + Math.sin(t * 7 + i) * 0.16;
+      fb.mesh.position.set(
+        Math.cos(a) * fb.dist,
+        Math.sin(a) * fb.dist,
+        fb.zOff + Math.sin(t * 5 + i) * 0.03
+      );
+      fb.mesh.scale.setScalar(pulse * (spinRate > 10 ? 1.25 : 0.92));
+    }
+  }
+
+  // ACT 1: Two striped socks whirling + SPAGHETTI SLURP within 3 seconds! (1.15s -> 2.35s)
+  const slurpProg = smoothstep(1.15, 2.35, t);
+  if (t < 2.65) {
+    updateSlurpSock(t, slurpProg);
+  } else {
+    drumSockBlueSlurp.visible = false;
+  }
+
+  // Sneaky eyes & curling pink slurping tongue inside the dark drum (0.95s -> 2.45s)
+  const sneakIn = smoothstep(0.95, 1.25, t) * (1 - smoothstep(2.25, 2.55, t));
+  drumSneakGroup.visible = sneakIn > 0.01 && t < 2.65;
+  if (drumSneakGroup.visible) {
+    drumSneakGroup.position.z = lerp(-0.42, -0.18, sneakIn);
+    const tongueReach = Math.sin(smoothstep(1.08, 1.72, t) * Math.PI);
+    sneakTongue.scale.set(1, 0.25 + tongueReach * 1.15, 1);
+    sneakTongue.position.z = 0.05 + tongueReach * 0.24;
+    sneakTongue.rotation.z = Math.sin(t * 28) * 0.22;
+  }
+
+  // Red & cream survivor sock inside drum (whirls 0..2.7s, sits waiting 2.7..3.25s, plucked out by flamingo at 3.25s!)
+  if (t < 3.25) {
+    drumSockRed.visible = true;
+    const redSpin = t < 2.65 ? t * 4.8 : 2.65 * 4.8;
+    const settle = smoothstep(2.55, 2.95, t);
+    drumSockRed.position.set(
+      lerp(Math.cos(redSpin) * 0.23, -0.06, settle),
+      lerp(Math.sin(redSpin) * 0.23, -0.22, settle),
+      lerp(0.28, 0.34, settle)
+    );
+    drumSockRed.rotation.set(
+      lerp(redSpin * 0.7, 0.35, settle),
+      lerp(0.5, -0.45, settle),
+      lerp(redSpin * 1.1, 0.65, settle)
+    );
+  } else {
+    drumSockRed.visible = false;
+  }
+
+  // Foam splatter slapping inside glass porthole right when sock slurps! (1.75s -> 2.75s)
+  const splatAmt = smoothstep(1.72, 1.92, t) * (1 - smoothstep(2.65, 2.90, t));
+  glassSplatterGroup.visible = splatAmt > 0.01;
+  if (glassSplatterGroup.visible) {
+    for (let i = 0; i < splatterBlobs.length; i++) {
+      const sb = splatterBlobs[i];
+      const slide = Math.max(0, t - 1.92) * 0.09;
+      sb.mesh.position.set(sb.baseX, sb.baseY - slide, 0.03);
+      sb.mesh.scale.set(1.2 * splatAmt, 1.0 * splatAmt, 0.32 * splatAmt);
+    }
+  }
+
+  // Hinged Round Chrome Door Angle (opens cleanly to RIGHT away from flamingo!)
+  let doorAngle = 0;
+  if (t >= 2.65 && t < 6.28) {
+    doorAngle = easeOutBack(smoothstep(2.65, 3.05, t)) * 1.88;
+  } else if (t >= 6.28 && t < 6.50) {
+    doorAngle = (1 - easeInOutCubic(smoothstep(6.28, 6.50, t))) * 1.88;
+  } else if (t >= 7.10 && t < 9.48) {
+    doorAngle = easeOutBack(smoothstep(7.10, 7.36, t)) * 2.02;
+  } else if (t >= 9.48 && t < 9.66) {
+    doorAngle = (1 - easeInOutCubic(smoothstep(9.48, 9.66, t))) * 2.02;
+  } else if (isBurst) {
+    doorAngle = easeOutBack(smoothstep(11.20, 11.48, t)) * 2.52;
+  }
+  wmDoorPivot.rotation.y = doorAngle;
+
+  // LED Status Indicator Color (green calm -> amber turbo -> frantic flashing red swell -> off when burst)
+  if (isBurst) {
+    ledMat.color.setHex(0x3a2a2a);
+    ledMat.emissive.setHex(0x000000);
+    ledMat.emissiveIntensity = 0;
+  } else if (t > 9.55) {
+    const flash = Math.sin(t * 28) > 0 ? 1 : 0.25;
+    ledMat.color.setHex(0xff2438);
+    ledMat.emissive.setHex(0xff1428);
+    ledMat.emissiveIntensity = 2.8 * flash;
+  } else if (t > 6.35 && t < 7.15) {
+    ledMat.color.setHex(0xffae1a);
+    ledMat.emissive.setHex(0xff8c00);
+    ledMat.emissiveIntensity = 2.2;
+  } else {
+    ledMat.color.setHex(0x35e88b);
+    ledMat.emissive.setHex(0x1fd474);
+    ledMat.emissiveIntensity = 1.5;
+  }
+
+  // Detergent Drawer pops out & foams during turbo spin + swell!
+  const drawerPop = (t > 6.45 && t < 7.45)
+    ? Math.sin(smoothstep(6.45, 7.45, t) * Math.PI) * 0.26
+    : (t > 9.8 && !isBurst ? smoothstep(9.8, 10.7, t) * 0.34 : (isBurst ? 0.38 : 0));
+  wmSoapDrawer.position.z = 0.60 + drawerPop;
+  drawerSuds.scale.setScalar(drawerPop > 0.04 ? clamp(drawerPop * 3.8, 0.001, 1.35) : 0.001);
+
+  // WASHING MACHINE SWELL, 3 HEAVY HOPS (9.65s -> 11.20s) & EXPLOSIVE BURST (11.20s+)!
+  let wmScaleX = 1, wmScaleY = 1, wmScaleZ = 1;
+  let wmHopY = 0, wmTiltZ = 0, wmTiltX = 0;
+
+  // Rattle during Act 3 turbo spin (6.45s -> 7.12s)
+  if (t >= 6.45 && t < 7.12) {
+    const intensity = smoothstep(6.45, 7.05, t);
+    wmTiltZ = Math.sin(t * 48) * 0.065 * intensity;
+    wmTiltX = Math.cos(t * 42) * 0.045 * intensity;
+    wmHopY = Math.abs(Math.sin(t * 28)) * 0.055 * intensity;
+    wmScaleX = 1 + Math.sin(t * 34) * 0.035 * intensity;
+    wmScaleY = 1 - Math.sin(t * 34) * 0.035 * intensity;
+  }
+  // ACT 4 SWELL & 3 HEAVY HOPS!
+  else if (t >= 9.65 && t < 11.20) {
+    const swell = smoothstep(9.65, 11.15, t);
+    const pulse = Math.sin(t * 24) * 0.065 * swell;
+    wmScaleX = 1.0 + swell * 0.42 + pulse;
+    wmScaleY = 1.0 + swell * 0.28 - pulse * 0.6;
+    wmScaleZ = 1.0 + swell * 0.40 + pulse;
+
+    // 3 escalating weighty hops with juicy squash on landing!
+    const hops = [
+      { s: 9.72, e: 10.05, h: 0.58, tilt:  0.16 },
+      { s: 10.16, e: 10.55, h: 0.92, tilt: -0.22 },
+      { s: 10.64, e: 11.02, h: 1.28, tilt:  0.26 }
+    ];
+    for (let i = 0; i < hops.length; i++) {
+      const hp = hops[i];
+      if (t >= hp.s && t <= hp.e) {
+        const u = (t - hp.s) / (hp.e - hp.s);
+        wmHopY = Math.sin(u * Math.PI) * hp.h;
+        wmTiltZ = Math.sin(u * Math.PI) * hp.tilt;
+        wmTiltX = Math.sin(u * Math.PI) * -0.10;
+        // Mid-air stretch!
+        wmScaleY *= 1 + Math.sin(u * Math.PI) * 0.14;
+        wmScaleX *= 1 - Math.sin(u * Math.PI) * 0.08;
+      } else if (t > hp.e && t < hp.e + 0.12) {
+        // Heavy beach landing squash!
+        const sq = Math.sin(((t - hp.e) / 0.12) * Math.PI);
+        wmScaleY *= 1 - sq * 0.24;
+        wmScaleX *= 1 + sq * 0.18;
+        wmScaleZ *= 1 + sq * 0.18;
+      }
+    }
+    // Final tense pre-burst inflation squash (11.02s -> 11.20s)
+    if (t > 11.02) {
+      const pre = smoothstep(11.02, 11.20, t);
+      wmScaleX = 1.46 + pre * 0.14;
+      wmScaleZ = 1.44 + pre * 0.14;
+      wmScaleY = 1.15 - pre * 0.14;
+      wmTiltZ = Math.sin(t * 65) * 0.08;
+    }
+  }
+  // BURST OPEN WRECKAGE (11.20s+)!
+  else if (isBurst) {
+    const recoil = Math.exp(-burstAge * 5.5) * Math.cos(burstAge * 26);
+    wmScaleX = 1.06 + recoil * 0.16;
+    wmScaleY = 0.94 - recoil * 0.12;
+    wmScaleZ = 1.05 + recoil * 0.14;
+    wmTiltZ = -0.07 + recoil * 0.12;
+  }
+
+  wmBodyGroup.position.set(0, wmHopY, 0);
+  wmBodyGroup.scale.set(wmScaleX, wmScaleY, wmScaleZ);
+  wmBodyGroup.rotation.set(wmTiltX, 0, wmTiltZ);
+
+  // Splay panels, blow top lid cleanly OFF behind the machine (so nothing blocks the giant socked foot!) & pop out wobbling coiled springs!
+  const splay = isBurst ? easeOutBack(smoothstep(11.20, 11.50, t)) : 0;
+  if (!isBurst) {
+    wmTopLidPivot.position.set(0, 1.50, -0.56);
+    wmTopLidPivot.rotation.set(0, 0, 0);
+  } else {
+    const lidAge = Math.min(burstAge, 0.85);
+    const lidU = lidAge / 0.85;
+    wmTopLidPivot.position.set(
+      lerp(0, -1.45, lidU),
+      Math.max(0.08, 1.50 + 4.8 * lidAge - 7.8 * lidAge * lidAge),
+      lerp(-0.56, -3.45, lidU)
+    );
+    wmTopLidPivot.rotation.set(-lidU * 3.8, lidU * 0.9, lidU * 0.6);
+  }
+  wmSideLeft.rotation.z = splay * 0.34;
+  wmSideLeft.position.x = -0.62 - splay * 0.14;
+  wmSideRight.rotation.z = -splay * 0.34;
+  wmSideRight.position.x = 0.62 + splay * 0.14;
+  wmBack.rotation.x = -splay * 0.24;
+
+  for (let i = 0; i < burstSprings.length; i++) {
+    const sp = burstSprings[i];
+    sp.mesh.visible = isBurst;
+    if (isBurst) {
+      const wob = Math.exp(-burstAge * 0.75) * Math.sin(burstAge * 16 + i * 1.9);
+      sp.mesh.rotation.z = sp.baseRz + wob * 0.45;
+      sp.mesh.rotation.x = wob * 0.32;
+      sp.mesh.scale.setScalar(clamp(splay, 0.01, 1.1));
+    }
+  }
+
+  // ------------------------------------------------------------
+  // B. 10 PAIRS THROWN IN (5.25s -> 6.38s) & 10 SINGLES BLASTED BACK (7.10s+)
+  // ------------------------------------------------------------
+  const drumMouth = new THREE.Vector3(WM_BASE_POS.x - 0.05, WM_BASE_POS.y + 0.81, WM_BASE_POS.z + 0.45);
+  for (let p = 0; p < tenPairGroups.length; p++) {
+    const pg = tenPairGroups[p];
+    const throwDur = 0.48;
+    if (t < pg.launchStart) {
+      pg.group.visible = true;
+      pg.group.position.copy(pg.restPos);
+      pg.group.rotation.copy(pg.restRot);
+      pg.group.scale.setScalar(1.0);
+    } else if (t < pg.launchStart + throwDur) {
+      const u = (t - pg.launchStart) / throwDur;
+      pg.group.visible = true;
+      pg.group.position.lerpVectors(pg.restPos, drumMouth, u);
+      pg.group.position.y += Math.sin(u * Math.PI) * pg.arcHeight;
+      pg.group.rotation.set(pg.restRot.x + u * 9.5, pg.restRot.y + u * 6.0, pg.restRot.z + u * 5.0);
+      pg.group.scale.setScalar(lerp(1.0, 0.62, smoothstep(0.65, 1.0, u)));
+    } else {
+      pg.group.visible = false;
+    }
+  }
+
+  // 10 UNMATCHED SINGLE SOCKS FLYING BACK OUT AT 7.10s!
+  const returnStart = 7.10;
+  for (let p = 0; p < tenReturnSingles.length; p++) {
+    const rs = tenReturnSingles[p];
+    const age = t - (returnStart + rs.delay);
+    if (age <= 0) {
+      rs.mesh.visible = false;
+    } else {
+      rs.mesh.visible = true;
+      const flightDur = 0.82;
+      if (age < flightDur) {
+        const u = age / flightDur;
+        rs.mesh.position.lerpVectors(drumMouth, rs.targetPos, easeOutCubic(u));
+        rs.mesh.position.y = lerp(drumMouth.y, rs.targetPos.y, u) + Math.sin(u * Math.PI) * rs.peakY;
+        rs.mesh.rotation.set(rs.spinRate.x * age, rs.spinRate.y * age, rs.spinRate.z * age);
+      } else {
+        const bounceAge = age - flightDur;
+        const bounce = bounceAge < 0.24 ? Math.sin((bounceAge / 0.24) * Math.PI) * 0.16 : 0;
+        rs.mesh.position.copy(rs.targetPos);
+        rs.mesh.position.y += bounce;
+        rs.mesh.rotation.copy(rs.landRot);
+      }
+    }
+  }
+
+  // ------------------------------------------------------------
+  // C. WASHING LINE YANKED IN (8.55s -> 9.48s)
+  // ------------------------------------------------------------
+  const lineYank = smoothstep(8.55, 9.48, t);
+  updateWashingLine(t, lineYank);
+
+  // ------------------------------------------------------------
+  // D. PARTICLE FOUNTAIN, SUDS, SAND IMPACTS & SOAP BUBBLES
+  // ------------------------------------------------------------
+  updateSockFountain(t, 11.20);
+  updateSandPuffs(t);
+  updateBubbles(t);
+  updateSudsAndBolts(t);
+
+  // ------------------------------------------------------------
+  // E. HERO #3: HOUSE-TALL BLUSHING ONE-FOOTED TOADSTOOL THIEF (11.75s -> 18.0s!)
+  // ------------------------------------------------------------
+  const thiefStart = 11.75;
+  thiefRoot.visible = t >= thiefStart;
+  if (thiefRoot.visible) {
+    const hop1Start = new THREE.Vector3(WM_BASE_POS.x, WM_BASE_POS.y + 0.55, WM_BASE_POS.z - 0.15);
+    const hop1Land  = new THREE.Vector3(2.72, getBeachHeight(2.72, -1.65), -1.65);
+    const hop2Land  = new THREE.Vector3(2.58, getBeachHeight(2.58, -1.30), -1.30);
+
+    let tx = hop2Land.x, ty = hop2Land.y, tz = hop2Land.z;
+    let tRotY = -0.68;
+    let tScale = 1.0;
+    let sqX = 1, sqY = 1, sqZ = 1;
+    let footTiltX = 0, footTiltZ = 0;
+    let capWobbleZ = 0, capWobbleX = 0;
+
+    if (t < 12.82) {
+      // HOP #1: Sprouts tall as a house straight out of the burst machine & lands thunderously on open sunlit sand!
+      const u = (t - thiefStart) / (12.82 - thiefStart);
+      tScale = easeOutBack(clamp(u * 2.2, 0, 1)) * 0.94;
+      tx = lerp(hop1Start.x, hop1Land.x, easeInOutCubic(u));
+      tz = lerp(hop1Start.z, hop1Land.z, easeInOutCubic(u));
+      ty = lerp(hop1Start.y, hop1Land.y, u) + Math.sin(u * Math.PI) * 3.85;
+      tRotY = lerp(0.15, -0.45, easeInOutCubic(u));
+      // Juicy mid-air vertical stretch!
+      const stretch = Math.sin(u * Math.PI);
+      sqY = 1.0 + stretch * 0.18;
+      sqX = sqZ = 1.0 - stretch * 0.09;
+      capWobbleX = -stretch * 0.15;
+    } else if (t < 13.38) {
+      // Thunderous landing squash + bouncy mushroom wobble!
+      const dt = t - 12.82;
+      tx = hop1Land.x; ty = hop1Land.y; tz = hop1Land.z;
+      tRotY = -0.45;
+      tScale = 0.94;
+      const damp = Math.exp(-dt * 5.2) * Math.sin(dt * 19.0);
+      sqY = 1.0 - Math.exp(-dt * 6.5) * 0.28 + damp * 0.12;
+      sqX = sqZ = 1.0 + Math.exp(-dt * 6.5) * 0.22 - damp * 0.08;
+      capWobbleZ = damp * 0.16;
+      capWobbleX = Math.exp(-dt * 5.0) * 0.14;
+    } else if (t < 13.95) {
+      // HOP #2: Adorable shy hop-turn toward the flamingo showcasing its ONE giant L-shaped striped socked foot!
+      const u = (t - 13.38) / (13.95 - 13.38);
+      tx = lerp(hop1Land.x, hop2Land.x, easeInOutCubic(u));
+      tz = lerp(hop1Land.z, hop2Land.z, easeInOutCubic(u));
+      ty = lerp(hop1Land.y, hop2Land.y, u) + Math.sin(u * Math.PI) * 1.45;
+      tRotY = lerp(-0.45, -0.68, easeInOutCubic(u));
+      tScale = 0.94;
+      const str = Math.sin(u * Math.PI);
+      sqY = 1.0 + str * 0.13;
+      sqX = sqZ = 1.0 - str * 0.065;
+      footTiltX = -str * 0.22; // showcases the giant sole & socked toes mid-hop!
+    } else {
+      // Settled on its ONE giant socked foot — bashfully shifts weight & wiggles giant socked toes!
+      const dt = t - 13.95;
+      const landDamp = dt < 0.45 ? Math.exp(-dt * 6.5) * Math.cos(dt * 18) : 0;
+      tScale = 0.94;
+      sqY = 1.0 - landDamp * 0.18 + Math.sin(t * 2.4) * 0.015;
+      sqX = sqZ = 1.0 + landDamp * 0.14 - Math.sin(t * 2.4) * 0.008;
+      tRotY = -0.68 + Math.sin(t * 1.8) * 0.05;
+      capWobbleZ = Math.sin(t * 2.2) * 0.045 + landDamp * 0.10;
+
+      // Shy toe-lift showcase at 14.1s–14.8s, then happy sock-tap at 15.3s–17.6s!
+      if (t >= 14.05 && t < 15.0) {
+        const shyLift = Math.sin(smoothstep(14.05, 15.0, t) * Math.PI);
+        footTiltX = -shyLift * 0.18;
+        footTiltZ = Math.sin(t * 12) * 0.06 * shyLift;
+      } else if (t >= 15.2) {
+        // Joyful relieved foot tap in sync with beaming flamingo!
+        footTiltX = -Math.max(0, Math.sin((t - 15.2) * 6.5)) * 0.14;
+      }
+    }
+
+    thiefRoot.position.set(tx, ty, tz);
+    thiefRoot.rotation.y = tRotY;
+    thiefRoot.scale.setScalar(Math.max(0.01, tScale));
+    thiefSquash.scale.set(sqX, sqY, sqZ);
+    thiefFootPivot.rotation.set(footTiltX, 0, footTiltZ);
+    thiefCapGroup.rotation.set(capWobbleX, 0, capWobbleZ);
+
+    // Expressive blushing face & shy fidgeting hands!
+    const isHappyEnd = smoothstep(15.05, 15.55, t);
+    const blushPulse = 0.85 + Math.sin(t * 5.2) * 0.15;
+    thiefBlushMat.opacity = clamp(0.88 + blushPulse * 0.12, 0, 1);
+    blushOverlayMat.opacity = 0.36 + blushPulse * 0.16;
+
+    // Big glossy chestnut eyes glance sheepishly down-left toward flamingo, then beam into happy relieved smiles!
+    [thiefEyeL, thiefEyeR].forEach((eye, idx) => {
+      const side = idx === 0 ? -1 : 1;
+      eye.gaze.rotation.y = lerp(-0.24, -0.14, isHappyEnd);
+      eye.gaze.rotation.x = lerp(0.22, 0.14, isHappyEnd);
+      eye.uLid.rotation.x = lerp(-0.62, -0.92, isHappyEnd);
+      eye.uLid.rotation.z = side * lerp(-0.14, 0.0, isHappyEnd);
+      eye.lLid.rotation.x = lerp(0.76, 0.28, isHappyEnd); // warm happy smile curve keeping glossy eyes bright!
+    });
+
+    // Shy fidgeting collar hands (wring nervously, then lift cheerfully at finale!)
+    const fidget = Math.sin(t * 9.0) * (1 - isHappyEnd * 0.65);
+    thiefHandL.rotation.z = lerp(0.18 + fidget * 0.12, -0.35 + Math.sin(t * 5) * 0.1, isHappyEnd);
+    thiefHandR.rotation.z = lerp(-0.18 - fidget * 0.12, 0.35 - Math.sin(t * 5) * 0.1, isHappyEnd);
+    thiefHandL.rotation.x = lerp(0.15, -0.25, isHappyEnd);
+    thiefHandR.rotation.x = lerp(0.15, -0.25, isHappyEnd);
+    guiltyYarn.rotation.z = Math.sin(t * 4.5) * 0.16;
+  }
+
+  // ------------------------------------------------------------
+  // F. HERO #1: THE FLAMINGO CHOREOGRAPHY (All 6 Acts!)
+  // ------------------------------------------------------------
+  // Flamingo root position & facing
+  let flamX = FLAMINGO_BASE_POS.x;
+  let flamZ = FLAMINGO_BASE_POS.z;
+  let flamRotY = 0.72; // faces slightly toward washing machine & camera
+  let torsoBobY = Math.sin(t * 3.0) * 0.015;
+  let torsoPitch = 0;
+  let wingFlap = 0;
+
+  // Leg articulation defaults (standing tall on both feet)
+  let legLHipX = 0, legLKneeX = 0, legLFootX = 0;
+  let legRHipX = 0, legRKneeX = 0, legRFootX = 0;
+
+  // Foot sock visibility (starts bare -> puts on red-and-cream striped sock at 3.92s!)
+  const hasFootSock = t >= 3.92;
+  flamingoLegR.wornSock.visible = hasFootSock;
+  flamingoLegR.bareFoot.visible = !hasFootSock;
+  beakHeldSock.visible = (t >= 3.25 && t < 3.92);
+
+  // Move flamingo smoothly back & forward-left during Act 4-6 so it shares hero framing with house-tall thief!
+  const stepBack = smoothstep(9.55, 10.35, t);
+  const finaleStep = smoothstep(14.15, 14.85, t);
+  flamX = lerp(FLAMINGO_BASE_POS.x, -1.55, stepBack);
+  flamZ = lerp(FLAMINGO_BASE_POS.z, 2.05, stepBack);
+  flamX = lerp(flamX, -1.10, finaleStep);
+  flamZ = lerp(flamZ, 4.95, finaleStep);
+
+  // Default standing pose facing camera/machine
+  if (t < 2.95) {
+    // ACT 1: Leaning eagerly close beside round glass porthole! Huge eyes fill upper-left!
+    flamRotY = 0.44;
+    const shock = smoothstep(1.92, 2.22, t);
+    const recoil = Math.sin(smoothstep(1.92, 2.55, t) * Math.PI);
+    _headPos.set(
+      0.56 - recoil * 0.14,
+      1.60 + shock * 0.08 + Math.sin(t * 4.5) * 0.018 * (1 - shock),
+      0.52 - recoil * 0.10
+    );
+    _mid1.set(0.18, 0.22, 0.12);
+    _mid2.set(0.16, 0.12, 0.14);
+    _headRot.set(
+      lerp(0.28, 0.08, shock),
+      lerp(0.10, -0.04, shock),
+      lerp(-0.14, 0.14, shock)
+    );
+    // Huge eyes circle tracking spinning socks -> snap WIDE OPEN in shock at spaghetti slurp!
+    const trackX = Math.cos(t * 5.0) * 0.22 * (1 - shock);
+    const trackY = (0.12 + Math.sin(t * 5.0) * 0.14) * (1 - shock) + shock * 0.08;
+    setFlamingoExpression({
+      gazeX: trackX,
+      gazeY: trackY,
+      pupilScale: lerp(1.06, 0.58, shock), // pupils shrink in comedic shock!
+      upperLid: lerp(-0.82, -1.24, shock),
+      lowerLid: lerp(0.64, 0.85, shock),
+      jawOpen: shock * 0.46,
+      crestPerk: shock * 1.15
+    });
+    wingFlap = shock * 0.35;
+  } else if (t < 5.20) {
+    // ACT 2: Plucks surviving red-and-cream striped sock -> slips on right foot -> "one foot warm, one bare!"
+    flamRotY = lerp(0.44, 0.32, smoothstep(2.95, 4.15, t));
+    if (t < 3.45) {
+      // Reach gracefully into open drum mouth!
+      const u = smoothstep(2.95, 3.35, t);
+      _headPos.set(lerp(0.46, 0.92, u), lerp(1.66, 0.88, u), lerp(0.46, 0.40, u));
+      _mid1.set(0.18, 0.28, 0.12);
+      _mid2.set(0.32, 0.22, 0.16);
+      _headRot.set(lerp(0.10, 0.32, u), lerp(0.0, 0.65, u), 0.0);
+      torsoPitch = u * 0.22;
+      setFlamingoExpression({ gazeX: 0.15, gazeY: 0.15, jawOpen: t < 3.25 ? 0.28 : 0.06 });
+    } else if (t < 4.15) {
+      // Swing sock down & slip it onto raised right leg!
+      const u = smoothstep(3.45, 3.92, t);
+      const liftR = Math.sin(smoothstep(3.48, 4.20, t) * Math.PI);
+      legRHipX = -liftR * 0.72;
+      legRKneeX = liftR * 0.45;
+      legRFootX = liftR * 0.25;
+      _headPos.set(lerp(0.92, 0.22, u), lerp(0.88, 0.52, u), lerp(0.40, 0.62, u));
+      _mid1.set(0.06, 0.26, 0.28);
+      _mid2.set(0.08, 0.10, 0.36);
+      _headRot.set(0.75, -0.05, 0.05);
+      torsoPitch = 0.28;
+      setFlamingoExpression({ gazeX: 0, gazeY: 0.32, jawOpen: t < 3.92 ? 0.12 : 0.0 });
+    } else {
+      // 4.15s - 5.20s: Showcase ONE FOOT WARM, ONE BARE!
+      const u = smoothstep(4.15, 4.55, t);
+      // Playfully lifts & wiggles its cozy red-and-cream socked right foot beside its bare pink foot!
+      const showLift = Math.sin(smoothstep(4.25, 5.10, t) * Math.PI);
+      legRHipX = -showLift * 0.32;
+      legRKneeX = showLift * 0.22;
+      legRFootX = Math.sin(t * 14) * 0.18 * showLift;
+      _headPos.set(0.14, lerp(0.65, 1.98, u), lerp(0.55, 0.48, u));
+      _mid1.set(0.0, 0.24, -0.14);
+      _mid2.set(0.02, 0.14, 0.22);
+      _headRot.set(0.62, 0.06, Math.sin(t * 3.5) * 0.16);
+      torsoPitch = lerp(0.24, 0.06, u);
+      // Looks down quizzically at its bare pink left foot!
+      setFlamingoExpression({
+        gazeX: -0.12, gazeY: 0.36,
+        upperLid: -0.64, lidTilt: 0.12, jawOpen: 0.0
+      });
+    }
+  } else if (t < 8.30) {
+    // ACT 3: Flings 10 pairs from basket into washing machine -> watches 10 single socks blast back!
+    flamRotY = lerp(0.32, 0.58, smoothstep(5.20, 5.55, t));
+    if (t < 6.38) {
+      // Hilarious rapid scooping & tossing motion!
+      const flingOsc = Math.sin((t - 5.20) * 19.0);
+      _headPos.set(0.18 + flingOsc * 0.46, 1.68 - Math.abs(flingOsc) * 0.32, 0.42 + flingOsc * 0.18);
+      _mid1.set(flingOsc * 0.15, 0.22, -0.10);
+      _mid2.set(flingOsc * 0.20, 0.18, 0.18);
+      _headRot.set(0.15 - flingOsc * 0.25, flingOsc * 0.58, -flingOsc * 0.22);
+      torsoPitch = 0.12 + Math.abs(flingOsc) * 0.10;
+      wingFlap = 0.45 + Math.abs(flingOsc) * 0.65;
+      setFlamingoExpression({ gazeX: flingOsc * 0.25, gazeY: 0.0, upperLid: -0.58, lidTilt: -0.22, jawOpen: Math.max(0, flingOsc) * 0.26 });
+    } else if (t < 7.10) {
+      // Waits eagerly watching the turbo-spinning machine!
+      _headPos.set(0.42, 1.98 + Math.sin(t * 14) * 0.04, 0.46);
+      _mid1.set(0.05, 0.28, -0.14);
+      _mid2.set(0.12, 0.16, 0.16);
+      _headRot.set(0.18, 0.32, 0.06);
+      setFlamingoExpression({ gazeX: 0.16, gazeY: 0.12, upperLid: -0.82, crestPerk: 0.35 });
+    } else {
+      // 7.10s - 8.30s: BIG MOMENT #2! Watches 10 single socks blast skyward & rain around it!
+      const u = smoothstep(7.10, 7.60, t);
+      const lookUp = Math.sin(smoothstep(7.10, 8.10, t) * Math.PI);
+      _headPos.set(0.16, 2.08 + lookUp * 0.18, 0.36 - lookUp * 0.16);
+      _mid1.set(-0.04, 0.32, -0.18);
+      _mid2.set(0.02, 0.24, 0.12);
+      _headRot.set(-lookUp * 0.34 + (1 - lookUp) * 0.32, 0.18, Math.sin(t * 11) * 0.12 * u);
+      wingFlap = lookUp * 0.55;
+      // Exasperated blink & determined frown as singles settle!
+      const frown = smoothstep(7.75, 8.20, t);
+      setFlamingoExpression({
+        gazeX: 0.05, gazeY: -lookUp * 0.32 + frown * 0.24,
+        pupilScale: lerp(0.72, 1.0, frown),
+        upperLid: lerp(-1.12, -0.45, frown),
+        lidTilt: -frown * 0.32,
+        jawOpen: lookUp * 0.35,
+        crestPerk: lookUp * 0.8 + frown * 0.6
+      });
+    }
+  } else if (t < 11.75) {
+    // ACT 4: Yanks whole washing line -> stuffs it into machine -> hops back watching it SWELL, HOP & BURST!
+    if (t < 9.55) {
+      flamRotY = lerp(0.58, 0.85, smoothstep(8.30, 8.85, t));
+      const yankOsc = Math.sin(smoothstep(8.45, 9.48, t) * Math.PI * 3.0);
+      _headPos.set(0.32 + yankOsc * 0.35, 1.88 + Math.abs(yankOsc) * 0.35, 0.38);
+      _mid1.set(0.08, 0.30, -0.12);
+      _mid2.set(0.18, 0.22, 0.16);
+      _headRot.set(-0.18 + yankOsc * 0.35, 0.45, yankOsc * 0.2);
+      wingFlap = 0.6 + Math.abs(yankOsc) * 0.55;
+      setFlamingoExpression({ upperLid: -0.46, lidTilt: -0.34, jawOpen: 0.22, crestPerk: 0.8 });
+    } else {
+      // Hops back watching the swelling hopping washing machine & sock fountain explosion!
+      flamRotY = lerp(0.85, 0.62, stepBack);
+      const jump = Math.sin(smoothstep(9.55, 10.35, t) * Math.PI) * 0.35;
+      torsoBobY += jump;
+      const blastReact = smoothstep(11.18, 11.42, t);
+      _headPos.set(0.15 - blastReact * 0.18, 2.08 + blastReact * 0.18, 0.32 - blastReact * 0.16);
+      _mid1.set(-0.08, 0.32, -0.18);
+      _mid2.set(-0.02, 0.25, 0.10);
+      _headRot.set(-0.22 - blastReact * 0.48, 0.32, blastReact * 0.14);
+      wingFlap = blastReact * 0.95 + Math.sin(t * 20) * 0.15 * blastReact;
+      setFlamingoExpression({
+        gazeX: 0.18, gazeY: -0.22 - blastReact * 0.18,
+        pupilScale: lerp(0.88, 0.60, blastReact),
+        upperLid: -1.18,
+        jawOpen: 0.18 + blastReact * 0.35,
+        crestPerk: 0.95
+      });
+    }
+  } else if (t < 14.35) {
+    // ACT 5: Cranes long S-neck WAY UP in sheer awe at the HOUSE-TALL BLUSHING TOADSTOOL GIANT!
+    flamRotY = 0.82;
+    const awe = smoothstep(11.75, 12.65, t);
+    const trackThief = smoothstep(12.2, 13.6, t);
+    _headPos.set(0.18, 2.18 + awe * 0.12, 0.24 - awe * 0.10);
+    _mid1.set(-0.08, 0.36, -0.22);
+    _mid2.set(0.0, 0.30, 0.08);
+    // Looks straight UP toward towering toadstool face, then glances down at its ONE giant socked foot at ~13.8s!
+    const glanceFoot = smoothstep(13.65, 14.20, t);
+    _headRot.set(lerp(-0.68, -0.18, glanceFoot), lerp(0.32, 0.45, trackThief), 0.08);
+    wingFlap = Math.exp(-(t - 11.75) * 1.4) * 0.55;
+    setFlamingoExpression({
+      gazeX: 0.16,
+      gazeY: lerp(-0.34, 0.10, glanceFoot),
+      pupilScale: lerp(0.66, 0.95, glanceFoot),
+      upperLid: lerp(-1.16, -0.82, glanceFoot),
+      jawOpen: lerp(0.36, 0.12, glanceFoot),
+      crestPerk: lerp(0.95, 0.35, glanceFoot)
+    });
+  } else {
+    // ACT 6 (14.35s -> 18.0s): LOOKS DOWN -> TUCKS UP BARE LEFT LEG -> BEAMS RADIANTLY! "One sock is enough!"
+    flamRotY = lerp(0.82, 0.08, smoothstep(14.35, 15.10, t)); // turns warmly toward viewer!
+    const lookDown = smoothstep(14.35, 14.68, t) * (1 - smoothstep(14.90, 15.32, t));
+    const tuck = easeInOutCubic(smoothstep(14.65, 15.28, t));
+    const beam = smoothstep(14.98, 15.42, t);
+
+    // ICONIC FLAMINGO ONE-LEG TUCK! Bare left leg folds gracefully right up into belly feathers!
+    legLHipX = tuck * 1.18;    // thigh swings backward/up
+    legLKneeX = -tuck * 2.48;  // lower leg tucks snugly forward-up against belly!
+    legLFootX = tuck * 0.75;   // webbed toes curl neatly tucked!
+
+    // Joyful happy proud bounce balancing on its ONE WARM RED-AND-CREAM STRIPED SOCKED FOOT!
+    const happyBob = beam * Math.sin((t - 15.0) * 5.2) * 0.045;
+    torsoBobY += happyBob;
+    torsoPitch = lookDown * 0.22 - beam * 0.05;
+
+    _headPos.set(
+      lerp(0.14, 0.04, beam),
+      lerp(2.06, 1.48, lookDown) + beam * 0.06 + happyBob * 1.2,
+      lerp(0.38, 0.56, lookDown) + beam * 0.06
+    );
+    _mid1.set(0.0, 0.32, -0.22);
+    _mid2.set(0.0, 0.22, 0.28);
+    _headRot.set(
+      lerp(0.0, 0.78, lookDown) - beam * 0.04,
+      lerp(0.22, 0.02, beam),
+      beam * (0.07 + Math.sin((t - 15.0) * 3.2) * 0.08)
+    );
+    // Happy gentle flutter when realizing one sock is enough!
+    wingFlap = Math.sin(smoothstep(14.85, 15.65, t) * Math.PI) * 0.42;
+
+    // RADIANT BEAMING EXPRESSION: sparkling huge golden eyes framed by happy smiling lower lids & rosy blush!
+    setFlamingoExpression({
+      gazeX: 0.0,
+      gazeY: lookDown * 0.36 - beam * 0.04,
+      pupilScale: lerp(1.0, 1.15, beam),
+      upperLid: lerp(-0.92, -1.04, beam),
+      lowerLid: lerp(0.78, 0.19, beam), // joyful crescent happy lower eyelids hugging bottom of golden iris!
+      jawOpen: beam * 0.18,
+      blush: beam * 0.92,
+      crestPerk: beam * 0.52
+    });
+  }
+
+  // Apply flamingo transforms
+  flamingoRoot.position.set(flamX, getBeachHeight(flamX, flamZ), flamZ);
+  flamingoRoot.rotation.y = flamRotY;
+  flamingoTorso.position.y = 1.28 + torsoBobY;
+  flamingoTorso.rotation.x = torsoPitch;
+  wingL.rotation.z = -wingFlap;
+  wingR.rotation.z =  wingFlap;
+
+  flamingoLegL.hipPivot.rotation.x = legLHipX;
+  flamingoLegL.kneePivot.rotation.x = legLKneeX;
+  flamingoLegL.footPivot.rotation.x = legLFootX;
+  flamingoLegR.hipPivot.rotation.x = legRHipX;
+  flamingoLegR.kneePivot.rotation.x = legRKneeX;
+  flamingoLegR.footPivot.rotation.x = legRFootX;
+
+  poseFlamingoNeck(_headPos, _mid1, _mid2, _headRot);
+
+  // ------------------------------------------------------------
+  // G. DYNAMIC PORTRAIT CAMERA RIG (Fills tall phone screen in every Act!)
+  // ------------------------------------------------------------
+  // Adapt camera distance smoothly if aspect ratio differs from 9:16 portrait (0.5625)
+  const portraitRef = 0.5625;
+  const aspectRatio = camera.aspect;
+  const aspectScale = aspectRatio < portraitRef ? (portraitRef / aspectRatio) : 1.0;
+
+  // Keyframed camera track for all 6 acts!
+  // Act 1 (0..2.85): Tight close-up — Flamingo's HUGE-EYED FACE & ROUND PORTHOLE fill the portrait screen!
+  const c1Pos  = new THREE.Vector3(0.08, 1.25, 2.75);
+  const c1Look = new THREE.Vector3(0.14, 1.15, 0.35);
+
+  // Act 2 (2.85..5.20): Pull back cleanly so full flamingo from crown crest to "one foot warm, one bare" has crisp breathing room!
+  const c2Pos  = new THREE.Vector3(-0.32, 1.20, 4.95);
+  const c2Look = new THREE.Vector3(-0.28, 1.10, 0.18);
+
+  // Act 3 (5.20..8.30): Frame basket of 10 pairs, flamingo, washing machine & flying single socks!
+  const c3Pos  = new THREE.Vector3(-0.35, 1.65, 5.95);
+  const c3Look = new THREE.Vector3(-0.22, 1.32, 0.10);
+
+  // Act 4 (8.30..11.45): Pull wider to capture full beach washing line, swelling hops & sky-high sock fountain!
+  const c4Pos  = new THREE.Vector3(0.12, 2.35, 8.85);
+  const c4Look = new THREE.Vector3(0.10, 2.25, -0.30);
+
+  // Act 5 (11.45..14.35): Dramatic low-angle hero portrait showing HOUSE-TALL blushing toadstool (with 100% UNOBSTRUCTED giant L-shaped socked foot!) & tiny flamingo!
+  const c5Pos  = new THREE.Vector3(-0.15, 2.35, 14.8);
+  const c5Look = new THREE.Vector3(1.10, 3.85, -1.00);
+
+  // Act 6 (14.35..18.00): Heartwarming 2-shot — Full beaming one-legged flamingo big in foreground + ENTIRE house-tall blushing thief & its UNOBSTRUCTED ONE giant socked foot behind!
+  const c6Pos  = new THREE.Vector3(-0.72, 1.85, 12.25);
+  const c6Look = new THREE.Vector3(0.62, 3.05, 0.05);
+
+  if (t < 2.75) {
+    // Gentle subtle push-in during spaghetti slurp for comedic tension!
+    const zoom = smoothstep(0.0, 2.3, t) * 0.16;
+    _camPos.copy(c1Pos).add(new THREE.Vector3(0, 0, -zoom));
+    _camLook.copy(c1Look);
+  } else if (t < 3.50) {
+    const u = easeInOutCubic(smoothstep(2.75, 3.50, t));
+    _camPos.lerpVectors(c1Pos, c2Pos, u);
+    _camLook.lerpVectors(c1Look, c2Look, u);
+  } else if (t < 5.05) {
+    // Gently dip down slightly at 4.2s–5.0s so the socked foot & bare foot are super crisp!
+    const dip = Math.sin(smoothstep(4.15, 5.05, t) * Math.PI) * 0.22;
+    _camPos.copy(c2Pos).add(new THREE.Vector3(0, -dip, -dip * 0.75));
+    _camLook.copy(c2Look).add(new THREE.Vector3(-0.18 * dip * 3, -dip * 1.4, 0));
+  } else if (t < 5.65) {
+    const u = easeInOutCubic(smoothstep(5.05, 5.65, t));
+    _camPos.lerpVectors(c2Pos, c3Pos, u);
+    _camLook.lerpVectors(c2Look, c3Look, u);
+  } else if (t < 8.15) {
+    // Slight upward tilt as 10 single socks blast skyward at 7.1s!
+    const up = Math.sin(smoothstep(7.05, 8.10, t) * Math.PI) * 0.48;
+    _camPos.copy(c3Pos).add(new THREE.Vector3(0, up * 0.35, up * 0.55));
+    _camLook.copy(c3Look).add(new THREE.Vector3(0, up * 0.95, 0));
+  } else if (t < 8.95) {
+    const u = easeInOutCubic(smoothstep(8.15, 8.95, t));
+    _camPos.lerpVectors(c3Pos, c4Pos, u);
+    _camLook.lerpVectors(c3Look, c4Look, u);
+  } else if (t < 11.45) {
+    // Track rising sock volcano at 11.2s!
+    const volc = smoothstep(11.15, 11.45, t);
+    _camPos.copy(c4Pos).add(new THREE.Vector3(0, volc * 0.45, volc * 1.4));
+    _camLook.copy(c4Look).add(new THREE.Vector3(0, volc * 1.65, 0));
+  } else if (t < 12.45) {
+    const u = easeInOutCubic(smoothstep(11.45, 12.45, t));
+    _camPos.lerpVectors(c4Pos, c5Pos, u);
+    _camLook.lerpVectors(c4Look, c5Look, u);
+  } else if (t < 14.30) {
+    // Subtle heroic orbit as house-tall toadstool hops & blushes!
+    const orb = smoothstep(12.45, 14.30, t);
+    _camPos.copy(c5Pos).add(new THREE.Vector3(-orb * 0.45, orb * 0.15, -orb * 0.45));
+    _camLook.copy(c5Look).add(new THREE.Vector3(0, -orb * 0.25, 0));
+  } else if (t < 15.10) {
+    const u = easeInOutCubic(smoothstep(14.30, 15.10, t));
+    _camPos.lerpVectors(c5Pos.clone().add(new THREE.Vector3(-0.45, 0.15, -0.45)), c6Pos, u);
+    _camLook.lerpVectors(c5Look.clone().add(new THREE.Vector3(0, -0.25, 0)), c6Look, u);
+  } else {
+    // Gentle warm breathing hold on beaming one-legged flamingo & towering happy blushing toadstool!
+    const drift = (t - 15.10) * 0.08;
+    _camPos.copy(c6Pos).add(new THREE.Vector3(Math.sin(drift) * 0.18, Math.sin(t * 1.1) * 0.04, -drift * 0.25));
+    _camLook.copy(c6Look);
+  }
+
+  // Apply aspect safety & subtle handheld breathing + physical impact shake!
+  if (aspectScale > 1.001) {
+    const dir = _camPos.clone().sub(_camLook).multiplyScalar(aspectScale);
+    _camPos.copy(_camLook).add(dir);
+  }
+  const shake = computeCameraShake(t);
+  camera.position.set(
+    _camPos.x + Math.sin(t * 53) * shake + Math.sin(t * 1.3) * 0.012,
+    _camPos.y + Math.cos(t * 61) * shake + Math.cos(t * 1.7) * 0.010,
+    _camPos.z
+  );
+  camera.lookAt(_camLook);
+
+  // Dynamically expand shadow frustum smoothly when the house-tall toadstool arrives so BOTH tiny close-up shadows AND colossal house-sized toadstool shadows are razor-sharp!
+  const bigShadow = smoothstep(11.1, 12.1, t);
+  const sRad = lerp(5.2, 12.8, bigShadow);
+  sunLight.shadow.camera.left = -sRad;
+  sunLight.shadow.camera.right = sRad;
+  sunLight.shadow.camera.top = lerp(7.5, 15.5, bigShadow);
+  sunLight.shadow.camera.bottom = -lerp(4.5, 10.5, bigShadow);
+  sunLight.shadow.camera.updateProjectionMatrix();
+
+  // Seamless 0.25s sunlit lens-bloom loop reset right at end of loop (t=17.75..18.0); t=0.0 is 100% crisp!
+  loopBloomMat.opacity = smoothstep(17.74, 17.99, t);
+}
+
+// ============================================================
+// MAIN RENDER LOOP & DETERMINISTIC TIME HOOK
+// ============================================================
+let manualTime = null;
+window.__setDemoTime = (t) => {
+  manualTime = ((t % LOOP_DURATION) + LOOP_DURATION) % LOOP_DURATION;
+  updateScene(manualTime);
+  renderer.render(scene, camera);
+};
+
+function updateScene(t) {
+  skyUniforms.uTime.value = t;
+  oceanUniforms.uTime.value = t;
+  for (let i = 0; i < grassBlades.length; i++) {
+    const b = grassBlades[i];
+    b.mesh.rotation.x = b.baseRx + Math.sin(t * 2.2 + b.phase) * 0.08;
+  }
+  if (typeof updateChoreography === 'function') {
+    updateChoreography(t);
+  }
+}
+
+let startTime = performance.now();
+function animate(now) {
+  requestAnimationFrame(animate);
+  if (manualTime !== null) return;
+  const elapsed = (now - startTime) * 0.001;
+  const t = elapsed % LOOP_DURATION;
+  updateScene(t);
+  renderer.render(scene, camera);
+}
+
+function handleResize() {
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  renderer.setSize(w, h);
+  if (manualTime !== null) {
+    updateScene(manualTime);
+    renderer.render(scene, camera);
+  }
+}
+window.addEventListener('resize', handleResize);
+updateScene(0);
+renderer.render(scene, camera);
+requestAnimationFrame(animate);
+</script>
+</body>
+</html>
