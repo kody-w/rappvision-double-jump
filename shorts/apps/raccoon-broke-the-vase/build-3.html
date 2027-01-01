@@ -1,0 +1,3713 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #ecc448;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+  }
+</style>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js';
+
+// ============================================================================
+// 1. RENDERER, SCENE, CAMERA & PROCEDURAL ENVIRONMENT
+// ============================================================================
+const LOOP_DURATION = 18.0;
+
+const renderer = new THREE.WebGLRenderer({
+  antialias: true,
+  powerPreference: 'high-performance',
+  alpha: false
+});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.08;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color('#f0c84b');
+
+const camera = new THREE.PerspectiveCamera(46, window.innerWidth / window.innerHeight, 0.1, 220);
+
+function updateProjection() {
+  const w = window.innerWidth || 450;
+  const h = window.innerHeight || 800;
+  const aspect = w / h;
+  camera.aspect = aspect;
+  // Tight portrait vertical FOV so main subjects fill most of a tall phone screen
+  camera.fov = aspect < 0.85 ? 46 : Math.max(36, 46 / Math.pow(aspect, 0.24));
+  camera.updateProjectionMatrix();
+  renderer.setSize(w, h);
+}
+window.addEventListener('resize', updateProjection);
+updateProjection();
+
+// Build a lightweight studio+sky PMREM environment map for crisp reflections on glasses, eyes, brass & porcelain
+function buildEnvMap() {
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const envScene = new THREE.Scene();
+  envScene.background = new THREE.Color('#c8dff5');
+
+  const domeGeo = new THREE.SphereGeometry(20, 24, 16);
+  const domeMat = new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    uniforms: {},
+    vertexShader: `
+      varying vec3 vPos;
+      void main() { vPos = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }
+    `,
+    fragmentShader: `
+      varying vec3 vPos;
+      void main() {
+        float y = vPos.y;
+        vec3 skyTop = vec3(0.32, 0.62, 0.96);
+        vec3 horizon = vec3(0.98, 0.94, 0.82);
+        vec3 ground = vec3(0.62, 0.44, 0.22);
+        vec3 col = y > 0.0 ? mix(horizon, skyTop, pow(y, 0.65)) : mix(horizon, ground, pow(-y, 0.55));
+        float sunDot = max(dot(vPos, normalize(vec3(0.6, 0.65, 0.45))), 0.0);
+        col += vec3(1.8, 1.55, 1.05) * pow(sunDot, 22.0);
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `
+  });
+  envScene.add(new THREE.Mesh(domeGeo, domeMat));
+
+  // Warm softbox bounce card
+  const card = new THREE.Mesh(
+    new THREE.PlaneGeometry(10, 10),
+    new THREE.MeshBasicMaterial({ color: '#fff3d4', side: THREE.DoubleSide })
+  );
+  card.position.set(8, 5, 7);
+  card.lookAt(0, 0, 0);
+  envScene.add(card);
+
+  const rt = pmrem.fromScene(envScene, 0.03);
+  pmrem.dispose();
+  return rt.texture;
+}
+scene.environment = buildEnvMap();
+
+// ============================================================================
+// 2. DETERMINISTIC PRNG & MATH HELPERS
+// ============================================================================
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0;
+    a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const smoothstep = (e0, e1, x) => {
+  const t = clamp((x - e0) / (e1 - e0), 0, 1);
+  return t * t * (3 - 2 * t);
+};
+const easeOutBack = (t) => {
+  const c1 = 1.70158, c3 = c1 + 1;
+  const x = clamp(t, 0, 1) - 1;
+  return 1 + c3 * x * x * x + c1 * x * x;
+};
+const easeOutCubic = (t) => 1 - Math.pow(1 - clamp(t, 0, 1), 3);
+const easeInOutCubic = (t) => {
+  const x = clamp(t, 0, 1);
+  return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+};
+
+// ============================================================================
+// 3. PROCEDURAL HIGH-RES PBR CANVAS TEXTURES
+// ============================================================================
+function makeCanvasTex(w, h, drawFn, repeatX = 1, repeatY = 1, isColor = true) {
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d');
+  drawFn(ctx, w, h);
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(repeatX, repeatY);
+  if (isColor) tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+const TEX = {};
+
+// Sunny yellow warm plaster wall
+TEX.yellowWall = makeCanvasTex(512, 512, (ctx, w, h) => {
+  const g = ctx.createLinearGradient(0, 0, 0, h);
+  g.addColorStop(0, '#f4cf58');
+  g.addColorStop(0.55, '#efc140');
+  g.addColorStop(1, '#e1ae2d');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, w, h);
+  const rnd = mulberry32(101);
+  for (let i = 0; i < 6500; i++) {
+    const x = rnd() * w, y = rnd() * h;
+    const r = 1 + rnd() * 5;
+    ctx.fillStyle = rnd() > 0.5 ? 'rgba(255,244,195,0.06)' : 'rgba(175,115,15,0.05)';
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+});
+TEX.plasterBump = makeCanvasTex(256, 256, (ctx, w, h) => {
+  ctx.fillStyle = '#808080';
+  ctx.fillRect(0, 0, w, h);
+  const rnd = mulberry32(102);
+  for (let i = 0; i < 4000; i++) {
+    const v = 110 + Math.floor(rnd() * 38);
+    ctx.fillStyle = `rgb(${v},${v},${v})`;
+    ctx.fillRect(rnd() * w, rnd() * h, 2 + rnd() * 6, 1 + rnd() * 3);
+  }
+}, 3, 3, false);
+
+// Rich wood grain generator
+function makeWoodTex(baseHex, grainHex, darkHex, seed) {
+  return makeCanvasTex(512, 512, (ctx, w, h) => {
+    ctx.fillStyle = baseHex;
+    ctx.fillRect(0, 0, w, h);
+    const rnd = mulberry32(seed);
+    for (let y = 0; y < h; y += 2) {
+      const wave = Math.sin(y * 0.045) * 10 + Math.sin(y * 0.13) * 4;
+      ctx.strokeStyle = rnd() > 0.35 ? grainHex : darkHex;
+      ctx.globalAlpha = 0.14 + rnd() * 0.18;
+      ctx.lineWidth = 1 + rnd() * 2.5;
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.bezierCurveTo(w * 0.33, y + wave, w * 0.66, y - wave, w, y);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+  });
+}
+TEX.walnut = makeWoodTex('#6e4427', '#8a5935', '#422512', 201);
+TEX.mahogany = makeWoodTex('#582319', '#773322', '#2e0e08', 202);
+TEX.floorWood = makeCanvasTex(512, 512, (ctx, w, h) => {
+  ctx.fillStyle = '#9a683a';
+  ctx.fillRect(0, 0, w, h);
+  const rnd = mulberry32(203);
+  const planks = 6;
+  const ph = h / planks;
+  for (let p = 0; p < planks; p++) {
+    const shade = Math.floor((rnd() - 0.5) * 24);
+    ctx.fillStyle = `rgb(${154 + shade},${102 + Math.floor(shade * 0.7)},${58 + Math.floor(shade * 0.4)})`;
+    ctx.fillRect(0, p * ph, w, ph - 2);
+    for (let s = 0; s < 35; s++) {
+      ctx.strokeStyle = 'rgba(70,36,14,0.18)';
+      ctx.lineWidth = 1 + rnd() * 2;
+      const yy = p * ph + rnd() * ph;
+      ctx.beginPath();
+      ctx.moveTo(0, yy);
+      ctx.lineTo(w, yy + (rnd() - 0.5) * 6);
+      ctx.stroke();
+    }
+    ctx.fillStyle = '#472812';
+    ctx.fillRect(0, (p + 1) * ph - 2, w, 2);
+  }
+}, 3, 3);
+
+// Fur texture generator (layered directional bristles)
+function makeFurTex(baseHex, midHex, lightHex, darkHex, seed) {
+  return makeCanvasTex(512, 512, (ctx, w, h) => {
+    ctx.fillStyle = baseHex;
+    ctx.fillRect(0, 0, w, h);
+    const rnd = mulberry32(seed);
+    const colors = [midHex, lightHex, darkHex];
+    for (let i = 0; i < 11000; i++) {
+      const x = rnd() * w;
+      const y = rnd() * h;
+      const len = 7 + rnd() * 14;
+      const dx = (rnd() - 0.5) * 3.5;
+      ctx.strokeStyle = colors[Math.floor(rnd() * colors.length)];
+      ctx.globalAlpha = 0.28 + rnd() * 0.42;
+      ctx.lineWidth = 1.0 + rnd() * 1.4;
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.lineTo(x + dx, y + len);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+  });
+}
+TEX.raccoonFur = makeFurTex('#7d7c79', '#999792', '#bebbb4', '#4b4946', 301);
+TEX.raccoonFur.repeat.set(2, 2);
+TEX.raccoonDarkFur = makeFurTex('#262423', '#3a3836', '#524f4c', '#121110', 302);
+TEX.raccoonDarkFur.repeat.set(2, 2);
+TEX.raccoonLightFur = makeFurTex('#dcd8cf', '#ece9e1', '#f8f6f2', '#aba69d', 303);
+TEX.raccoonLightFur.repeat.set(2, 2);
+TEX.bearFur = makeFurTex('#683b1e', '#824d29', '#9f6338', '#3e1f0e', 304);
+TEX.bearFur.repeat.set(3, 3);
+TEX.bearMuzzle = makeFurTex('#c49363', '#d6a777', '#e5c59d', '#96683f', 305);
+TEX.bearMuzzle.repeat.set(2, 2);
+TEX.furBump = makeCanvasTex(256, 256, (ctx, w, h) => {
+  ctx.fillStyle = '#808080';
+  ctx.fillRect(0, 0, w, h);
+  const rnd = mulberry32(306);
+  for (let i = 0; i < 5500; i++) {
+    const v = 70 + Math.floor(rnd() * 130);
+    ctx.strokeStyle = `rgb(${v},${v},${v})`;
+    ctx.lineWidth = 1.2;
+    const x = rnd() * w, y = rnd() * h;
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.lineTo(x + (rnd() - 0.5) * 2, y + 8 + rnd() * 10);
+    ctx.stroke();
+  }
+}, 2, 2, false);
+
+// Delft blue-and-white porcelain vase texture
+TEX.porcelain = makeCanvasTex(512, 512, (ctx, w, h) => {
+  ctx.fillStyle = '#f6f8fc';
+  ctx.fillRect(0, 0, w, h);
+  // Gold & cobalt trim bands
+  ctx.fillStyle = '#1d4d9b';
+  ctx.fillRect(0, 28, w, 16);
+  ctx.fillRect(0, h - 44, w, 18);
+  ctx.fillStyle = '#d4a63d';
+  ctx.fillRect(0, 20, w, 6);
+  ctx.fillRect(0, 48, w, 4);
+  ctx.fillRect(0, h - 50, w, 5);
+  // Cobalt botanical vines & rosettes
+  for (let i = 0; i < 8; i++) {
+    const cx = (i + 0.5) * (w / 8);
+    const cy = h * 0.5 + (i % 2 === 0 ? -36 : 36);
+    ctx.strokeStyle = '#1d4d9b';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 34, 0, Math.PI * 2);
+    ctx.stroke();
+    for (let p = 0; p < 6; p++) {
+      const a = (p / 6) * Math.PI * 2;
+      ctx.fillStyle = p % 2 === 0 ? '#2259b2' : '#4a7fd1';
+      ctx.beginPath();
+      ctx.ellipse(cx + Math.cos(a) * 18, cy + Math.sin(a) * 18, 12, 6, a, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = '#163b7a';
+    ctx.beginPath();
+    ctx.arc(cx, cy, 7, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // Scallop lattice top/bottom
+  ctx.strokeStyle = '#255db5';
+  ctx.lineWidth = 3;
+  for (let x = 0; x < w; x += 32) {
+    ctx.beginPath();
+    ctx.arc(x + 16, 76, 16, 0, Math.PI);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(x + 16, h - 76, 16, Math.PI, Math.PI * 2);
+    ctx.stroke();
+  }
+});
+
+// Enamel Roman-numeral Grandfather Clock Dial
+TEX.clockDial = makeCanvasTex(512, 512, (ctx, w, h) => {
+  const cx = w / 2, cy = h / 2, R = w * 0.47;
+  const bg = ctx.createRadialGradient(cx, cy, 20, cx, cy, R);
+  bg.addColorStop(0, '#fffdf5');
+  bg.addColorStop(0.82, '#f5ebd1');
+  bg.addColorStop(1, '#dec99b');
+  ctx.fillStyle = bg;
+  ctx.beginPath();
+  ctx.arc(cx, cy, R, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Outer minute track
+  ctx.strokeStyle = '#221810';
+  ctx.lineWidth = 5;
+  ctx.beginPath();
+  ctx.arc(cx, cy, R * 0.92, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  ctx.arc(cx, cy, R * 0.85, 0, Math.PI * 2);
+  ctx.stroke();
+
+  for (let i = 0; i < 60; i++) {
+    const a = (i / 60) * Math.PI * 2 - Math.PI / 2;
+    const isHr = i % 5 === 0;
+    ctx.strokeStyle = '#1f160e';
+    ctx.lineWidth = isHr ? 5 : 2;
+    ctx.beginPath();
+    ctx.moveTo(cx + Math.cos(a) * R * 0.85, cy + Math.sin(a) * R * 0.85);
+    ctx.lineTo(cx + Math.cos(a) * R * 0.92, cy + Math.sin(a) * R * 0.92);
+    ctx.stroke();
+  }
+
+  // Ornate inner gold ring
+  ctx.strokeStyle = '#c49635';
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.arc(cx, cy, R * 0.56, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // Crisp Roman numerals (rotated radially like a classic clock face)
+  const romans = ['XII', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X', 'XI'];
+  ctx.fillStyle = '#1a120b';
+  ctx.font = 'bold 42px Georgia, serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  for (let i = 0; i < 12; i++) {
+    const a = (i / 12) * Math.PI * 2 - Math.PI / 2;
+    const rx = cx + Math.cos(a) * R * 0.71;
+    const ry = cy + Math.sin(a) * R * 0.71;
+    ctx.save();
+    ctx.translate(rx, ry);
+    ctx.rotate(a + Math.PI / 2);
+    ctx.fillText(romans[i], 0, 0);
+    ctx.restore();
+  }
+
+  // Center filigree star
+  ctx.fillStyle = '#c49635';
+  ctx.beginPath();
+  ctx.arc(cx, cy, 24, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#2a1c10';
+  ctx.beginPath();
+  ctx.arc(cx, cy, 10, 0, Math.PI * 2);
+  ctx.fill();
+});
+
+// Terracotta tile texture
+TEX.terracotta = makeCanvasTex(256, 256, (ctx, w, h) => {
+  ctx.fillStyle = '#c45b35';
+  ctx.fillRect(0, 0, w, h);
+  const rnd = mulberry32(401);
+  for (let i = 0; i < 2400; i++) {
+    const x = rnd() * w, y = rnd() * h;
+    ctx.fillStyle = rnd() > 0.5 ? 'rgba(235,140,88,0.16)' : 'rgba(115,38,16,0.15)';
+    ctx.fillRect(x, y, 2 + rnd() * 7, 2 + rnd() * 7);
+  }
+});
+
+// Cratered pale lunar texture (rich sculptural crater relief)
+TEX.moon = makeCanvasTex(512, 512, (ctx, w, h) => {
+  ctx.fillStyle = '#dfe7f2';
+  ctx.fillRect(0, 0, w, h);
+  const rnd = mulberry32(501);
+  // Subtle lunar maria
+  for (let i = 0; i < 18; i++) {
+    const x = rnd() * w, y = rnd() * h, r = 35 + rnd() * 75;
+    const g = ctx.createRadialGradient(x, y, r * 0.1, x, y, r);
+    g.addColorStop(0, 'rgba(130,144,166,0.52)');
+    g.addColorStop(1, 'rgba(130,144,166,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // Crisp impact craters with recessed shadow & bright rim highlight
+  for (let i = 0; i < 46; i++) {
+    const x = rnd() * w, y = rnd() * h, r = 8 + rnd() * 28;
+    ctx.fillStyle = 'rgba(112,126,148,0.58)';
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(248,252,255,0.72)';
+    ctx.beginPath();
+    ctx.arc(x - r * 0.16, y - r * 0.16, r * 0.85, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(138,150,170,0.56)';
+    ctx.beginPath();
+    ctx.arc(x + r * 0.12, y + r * 0.12, r * 0.70, 0, Math.PI * 2);
+    ctx.fill();
+  }
+});
+
+// Soft radial dark contact shadow disc for weighty grounded realism
+TEX.contactShadow = makeCanvasTex(128, 128, (ctx, w, h) => {
+  const g = ctx.createRadialGradient(w / 2, h / 2, 0, w / 2, h / 2, w / 2);
+  g.addColorStop(0, 'rgba(28,16,6,0.58)');
+  g.addColorStop(0.55, 'rgba(28,16,6,0.28)');
+  g.addColorStop(1, 'rgba(28,16,6,0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, w, h);
+});
+
+// Golden-orange organic mottled octopus skin
+TEX.octopusSkin = makeCanvasTex(512, 512, (ctx, w, h) => {
+  const g = ctx.createLinearGradient(0, 0, 0, h);
+  g.addColorStop(0, '#ffae1f');
+  g.addColorStop(0.55, '#ff8f12');
+  g.addColorStop(1, '#e8660c');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, w, h);
+  const rnd = mulberry32(601);
+  // Organic chromatophore speckles & warm golden highlights
+  for (let i = 0; i < 950; i++) {
+    const x = rnd() * w, y = rnd() * h;
+    const r = 2 + rnd() * 11;
+    ctx.fillStyle = rnd() > 0.45 ? 'rgba(255,222,95,0.22)' : 'rgba(186,62,6,0.18)';
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  for (let i = 0; i < 65; i++) {
+    const x = rnd() * w, y = rnd() * h, r = 8 + rnd() * 18;
+    ctx.strokeStyle = 'rgba(185,68,8,0.22)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+});
+TEX.octopusBump = makeCanvasTex(256, 256, (ctx, w, h) => {
+  ctx.fillStyle = '#808080';
+  ctx.fillRect(0, 0, w, h);
+  const rnd = mulberry32(602);
+  for (let i = 0; i < 650; i++) {
+    const v = 90 + Math.floor(rnd() * 85);
+    ctx.fillStyle = `rgb(${v},${v},${v})`;
+    ctx.beginPath();
+    ctx.arc(rnd() * w, rnd() * h, 2 + rnd() * 6, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}, 2, 2, false);
+
+// Fiery turbulent solar crust texture for the shattered REAL sun
+TEX.realSun = makeCanvasTex(512, 512, (ctx, w, h) => {
+  ctx.fillStyle = '#ff9810';
+  ctx.fillRect(0, 0, w, h);
+  const rnd = mulberry32(701);
+  for (let i = 0; i < 700; i++) {
+    const x = rnd() * w, y = rnd() * h, r = 6 + rnd() * 26;
+    const g = ctx.createRadialGradient(x, y, 1, x, y, r);
+    const hot = rnd() > 0.42;
+    g.addColorStop(0, hot ? 'rgba(255,250,185,0.85)' : 'rgba(235,75,5,0.65)');
+    g.addColorStop(1, 'rgba(255,140,10,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // Scorched crack veins
+  ctx.strokeStyle = 'rgba(255,255,235,0.85)';
+  ctx.lineWidth = 3;
+  for (let i = 0; i < 18; i++) {
+    let x = rnd() * w, y = rnd() * h;
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    for (let s = 0; s < 5; s++) {
+      x += (rnd() - 0.5) * 60;
+      y += (rnd() - 0.5) * 60;
+      ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  }
+});
+
+// Soft radial glow sprite texture (dust motes, sparkles, halos)
+TEX.softGlow = makeCanvasTex(128, 128, (ctx, w, h) => {
+  const g = ctx.createRadialGradient(w / 2, h / 2, 0, w / 2, h / 2, w / 2);
+  g.addColorStop(0, 'rgba(255,255,255,1)');
+  g.addColorStop(0.28, 'rgba(255,244,205,0.68)');
+  g.addColorStop(0.65, 'rgba(255,215,120,0.18)');
+  g.addColorStop(1, 'rgba(255,200,90,0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, w, h);
+});
+
+// ============================================================================
+// 4. DETERMINISTIC MULTI-BOUNCE RIGID-BODY DEBRIS ENGINE
+// ============================================================================
+// Evaluates realistic gravity + multi-bounce + horizontal friction + spin damping
+// as a pure function of elapsed time so loops & scrubbing are 100% crisp and jitter-free.
+class DebrisBurst {
+  constructor(parent, pieces, opts = {}) {
+    this.group = new THREE.Group();
+    parent.add(this.group);
+    this.pieces = pieces;
+    this.g = opts.gravity ?? 19.0;
+    this.e = opts.restitution ?? 0.36;
+    this.floorY = opts.floorY ?? 0.02;
+    this.hasFloor = opts.hasFloor !== false;
+    this.fadeAfter = opts.fadeAfter ?? 99;
+    for (const p of pieces) {
+      this.group.add(p.mesh);
+    }
+    this.group.visible = false;
+  }
+
+  update(elapsed) {
+    if (elapsed < 0 || elapsed > this.fadeAfter) {
+      this.group.visible = false;
+      return;
+    }
+    this.group.visible = true;
+    const g = this.g;
+    const e = this.e;
+
+    for (let i = 0; i < this.pieces.length; i++) {
+      const p = this.pieces[i];
+      const dt = elapsed - (p.delay || 0);
+      if (dt < 0) {
+        p.mesh.visible = false;
+        continue;
+      }
+      p.mesh.visible = true;
+
+      if (!this.hasFloor) {
+        const x = p.x0 + p.vx * dt;
+        const y = p.y0 + p.vy * dt - 0.5 * g * dt * dt;
+        const z = p.z0 + p.vz * dt;
+        p.mesh.position.set(x, y, z);
+        p.mesh.rotation.set(
+          p.rx0 + p.wx * dt,
+          p.ry0 + p.wy * dt,
+          p.rz0 + p.wz * dt
+        );
+        continue;
+      }
+
+      // Piece-specific floor height (e.g., some vase shards stay on tabletop, others fall to floor)
+      const fy = p.floorY !== undefined ? p.floorY : this.floorY;
+
+      // Solve initial impact time t1: y0 + vy*t - 0.5*g*t^2 = fy
+      const dy = Math.max(0, p.y0 - fy);
+      const disc = p.vy * p.vy + 2 * g * dy;
+      const t1 = (p.vy + Math.sqrt(Math.max(0, disc))) / g;
+
+      if (dt <= t1) {
+        p.mesh.position.set(
+          p.x0 + p.vx * dt,
+          p.y0 + p.vy * dt - 0.5 * g * dt * dt,
+          p.z0 + p.vz * dt
+        );
+        p.mesh.rotation.set(p.rx0 + p.wx * dt, p.ry0 + p.wy * dt, p.rz0 + p.wz * dt);
+        continue;
+      }
+
+      // First bounce
+      const x1 = p.x0 + p.vx * t1;
+      const z1 = p.z0 + p.vz * t1;
+      const vyImpact1 = g * t1 - p.vy;
+      const vy1 = vyImpact1 * e;
+      const vx1 = p.vx * 0.58;
+      const vz1 = p.vz * 0.58;
+      const t2 = (2 * vy1) / g;
+      const dt1 = dt - t1;
+
+      if (dt1 <= t2 && vy1 > 0.45) {
+        p.mesh.position.set(
+          x1 + vx1 * dt1,
+          fy + vy1 * dt1 - 0.5 * g * dt1 * dt1,
+          z1 + vz1 * dt1
+        );
+        p.mesh.rotation.set(
+          p.rx0 + p.wx * t1 + p.wx * 0.5 * dt1,
+          p.ry0 + p.wy * t1 + p.wy * 0.5 * dt1,
+          p.rz0 + p.wz * t1 + p.wz * 0.5 * dt1
+        );
+        continue;
+      }
+
+      // Second smaller bounce
+      const x2 = x1 + vx1 * t2;
+      const z2 = z1 + vz1 * t2;
+      const vy2 = vy1 * e;
+      const vx2 = vx1 * 0.48;
+      const vz2 = vz1 * 0.48;
+      const t3 = (2 * vy2) / g;
+      const dt2 = Math.max(0, dt1 - t2);
+
+      if (dt2 <= t3 && vy2 > 0.25) {
+        p.mesh.position.set(
+          x2 + vx2 * dt2,
+          fy + vy2 * dt2 - 0.5 * g * dt2 * dt2,
+          z2 + vz2 * dt2
+        );
+        p.mesh.rotation.set(
+          p.rx0 + p.wx * (t1 + 0.5 * t2) + p.wx * 0.2 * dt2,
+          p.ry0 + p.wy * (t1 + 0.5 * t2) + p.wy * 0.2 * dt2,
+          p.rz0 + p.wz * (t1 + 0.5 * t2) + p.wz * 0.2 * dt2
+        );
+        continue;
+      }
+
+      // Settled with short friction slide
+      const dt3 = Math.max(0, dt2 - t3);
+      const slide = (1 - Math.exp(-dt3 * 7.5)) / 7.5;
+      p.mesh.position.set(
+        x2 + vx2 * t3 + vx2 * 0.35 * slide,
+        fy,
+        z2 + vz2 * t3 + vz2 * 0.35 * slide
+      );
+      const restMix = smoothstep(0, 0.18, dt3);
+      const endRx = p.rx0 + p.wx * (t1 + 0.5 * t2 + 0.2 * t3);
+      const endRy = p.ry0 + p.wy * (t1 + 0.5 * t2 + 0.2 * t3);
+      const endRz = p.rz0 + p.wz * (t1 + 0.5 * t2 + 0.2 * t3);
+      p.mesh.rotation.set(
+        lerp(endRx, p.restRx ?? 0, restMix),
+        endRy,
+        lerp(endRz, p.restRz ?? 0, restMix)
+      );
+    }
+  }
+}
+
+// Dust puff ring helper for crash impact bursts
+class DustBurst {
+  constructor(parent, count, colorHex, seed) {
+    this.group = new THREE.Group();
+    parent.add(this.group);
+    this.puffs = [];
+    const rnd = mulberry32(seed);
+    const geo = new THREE.SphereGeometry(0.18, 10, 8);
+    for (let i = 0; i < count; i++) {
+      const mat = new THREE.MeshStandardMaterial({
+        color: colorHex,
+        roughness: 1,
+        metalness: 0,
+        transparent: true,
+        opacity: 0.7,
+        depthWrite: false
+      });
+      const m = new THREE.Mesh(geo, mat);
+      this.group.add(m);
+      const ang = rnd() * Math.PI * 2;
+      const spd = 0.8 + rnd() * 2.4;
+      this.puffs.push({
+        mesh: m,
+        mat,
+        vx: Math.cos(ang) * spd,
+        vy: 0.4 + rnd() * 1.9,
+        vz: Math.sin(ang) * spd,
+        scale0: 0.45 + rnd() * 0.85,
+        life: 0.65 + rnd() * 0.55
+      });
+    }
+    this.group.visible = false;
+  }
+
+  update(elapsed, origin) {
+    if (elapsed < 0 || elapsed > 1.35) {
+      this.group.visible = false;
+      return;
+    }
+    this.group.visible = true;
+    this.group.position.copy(origin);
+    for (const p of this.puffs) {
+      const u = elapsed / p.life;
+      if (u >= 1) {
+        p.mesh.visible = false;
+        continue;
+      }
+      p.mesh.visible = true;
+      const drag = 1 - Math.exp(-elapsed * 3.4);
+      p.mesh.position.set(p.vx * drag * 0.6, p.vy * drag * 0.45 + elapsed * 0.15, p.vz * drag * 0.6);
+      const sc = p.scale0 * (0.6 + u * 2.1);
+      p.mesh.scale.setScalar(sc);
+      p.mat.opacity = 0.62 * (1 - u) * (1 - u);
+    }
+  }
+}
+
+// ============================================================================
+// 5. LIGHTING & ATMOSPHERE
+// ============================================================================
+const hemiLight = new THREE.HemisphereLight('#cfe8ff', '#a86f24', 0.52);
+scene.add(hemiLight);
+
+const keyLight = new THREE.DirectionalLight('#ffefd0', 3.35);
+keyLight.position.set(-5.8, 8.6, 5.4);
+keyLight.castShadow = true;
+keyLight.shadow.mapSize.set(1024, 1024);
+keyLight.shadow.camera.near = 1;
+keyLight.shadow.camera.far = 28;
+keyLight.shadow.camera.left = -5.8;
+keyLight.shadow.camera.right = 5.8;
+keyLight.shadow.camera.top = 6.2;
+keyLight.shadow.camera.bottom = -5.2;
+keyLight.shadow.bias = -0.0005;
+keyLight.shadow.normalBias = 0.025;
+scene.add(keyLight);
+scene.add(keyLight.target);
+
+const rimLight = new THREE.DirectionalLight('#ffd288', 1.45);
+rimLight.position.set(5.2, 5.5, -4.8);
+scene.add(rimLight);
+
+const fillLight = new THREE.DirectionalLight('#b4d4ff', 0.28);
+fillLight.position.set(5.0, 2.5, 5.5);
+scene.add(fillLight);
+
+const sunPointLight = new THREE.PointLight('#ffaa28', 0, 28, 1.4);
+scene.add(sunPointLight);
+
+// ============================================================================
+// 6. SHARED MATERIALS
+// ============================================================================
+const MAT = {
+  yellowWall: new THREE.MeshStandardMaterial({
+    map: TEX.yellowWall,
+    bumpMap: TEX.plasterBump,
+    bumpScale: 0.015,
+    roughness: 0.86,
+    metalness: 0.0
+  }),
+  floorWood: new THREE.MeshStandardMaterial({
+    map: TEX.floorWood,
+    roughness: 0.42,
+    metalness: 0.04
+  }),
+  walnut: new THREE.MeshPhysicalMaterial({
+    map: TEX.walnut,
+    roughness: 0.34,
+    metalness: 0.04,
+    clearcoat: 0.45,
+    clearcoatRoughness: 0.25
+  }),
+  mahogany: new THREE.MeshPhysicalMaterial({
+    map: TEX.mahogany,
+    roughness: 0.28,
+    metalness: 0.05,
+    clearcoat: 0.55,
+    clearcoatRoughness: 0.2
+  }),
+  brass: new THREE.MeshStandardMaterial({
+    color: '#deb24a',
+    roughness: 0.22,
+    metalness: 0.88
+  }),
+  darkMetal: new THREE.MeshStandardMaterial({
+    color: '#221c18',
+    roughness: 0.35,
+    metalness: 0.72
+  }),
+  porcelainOut: new THREE.MeshPhysicalMaterial({
+    map: TEX.porcelain,
+    roughness: 0.12,
+    metalness: 0.02,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.06,
+    side: THREE.FrontSide
+  }),
+  porcelainIn: new THREE.MeshStandardMaterial({
+    color: '#f3f1ea',
+    roughness: 0.78,
+    metalness: 0.0,
+    side: THREE.BackSide
+  }),
+  porcelainEdge: new THREE.MeshPhysicalMaterial({
+    map: TEX.porcelain,
+    roughness: 0.16,
+    metalness: 0.02,
+    clearcoat: 0.9,
+    side: THREE.DoubleSide
+  }),
+  water: new THREE.MeshPhysicalMaterial({
+    color: '#cbe8f8',
+    roughness: 0.05,
+    metalness: 0.05,
+    transparent: true,
+    opacity: 0.62,
+    clearcoat: 1.0
+  }),
+  glassShard: new THREE.MeshPhysicalMaterial({
+    color: '#dff2ff',
+    roughness: 0.06,
+    metalness: 0.08,
+    transparent: true,
+    opacity: 0.48,
+    clearcoat: 1.0,
+    side: THREE.DoubleSide
+  }),
+  terracotta: new THREE.MeshStandardMaterial({
+    map: TEX.terracotta,
+    roughness: 0.76,
+    metalness: 0.02
+  }),
+  moon: new THREE.MeshStandardMaterial({
+    map: TEX.moon,
+    bumpMap: TEX.moon,
+    bumpScale: 0.04,
+    roughness: 0.88,
+    metalness: 0.0,
+    emissive: '#dbe6f7',
+    emissiveIntensity: 0.32
+  }),
+  moonChunk: new THREE.MeshStandardMaterial({
+    map: TEX.moon,
+    roughness: 0.92,
+    metalness: 0.0,
+    emissive: '#cfdced',
+    emissiveIntensity: 0.18
+  }),
+  clockDialFace: new THREE.MeshPhysicalMaterial({
+    map: TEX.clockDial,
+    roughness: 0.25,
+    metalness: 0.04,
+    clearcoat: 0.55
+  })
+};
+
+// ============================================================================
+// 7. INDOOR SUNNY YELLOW ROOM & PROPS
+// ============================================================================
+const indoorGroup = new THREE.Group();
+scene.add(indoorGroup);
+
+// Plain sunny yellow plaster back wall
+const backWall = new THREE.Mesh(new THREE.PlaneGeometry(28, 18), MAT.yellowWall);
+backWall.position.set(0, 6.5, -2.25);
+backWall.receiveShadow = true;
+indoorGroup.add(backWall);
+
+// Side wall to bounce warm light cleanly on wide pans
+const sideWall = new THREE.Mesh(new THREE.PlaneGeometry(16, 18), MAT.yellowWall);
+sideWall.position.set(8.5, 6.5, 3.0);
+sideWall.rotation.y = -Math.PI / 2;
+sideWall.receiveShadow = true;
+indoorGroup.add(sideWall);
+
+// Hardwood floor
+const floorMesh = new THREE.Mesh(new THREE.PlaneGeometry(28, 22), MAT.floorWood);
+floorMesh.rotation.x = -Math.PI / 2;
+floorMesh.position.set(0, 0, 3.5);
+floorMesh.receiveShadow = true;
+indoorGroup.add(floorMesh);
+
+// Subtle sunlit window-mullion shadow caster placed off-camera in front-left keyLight path
+// Casts warm authentic sunny window light bars diagonally across the plain yellow wall!
+const goboGroup = new THREE.Group();
+const goboMat = new THREE.MeshBasicMaterial({ color: '#000', colorWrite: false, depthWrite: false });
+const goboBars = [
+  { s: [0.35, 16, 0.2], p: [-4.2, 6.8, 3.8] },
+  { s: [12, 0.35, 0.2], p: [-2.8, 8.2, 3.8] },
+  { s: [0.45, 16, 0.2], p: [-6.8, 6.8, 3.8] }
+];
+for (const b of goboBars) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(...b.s), goboMat);
+  m.position.set(...b.p);
+  m.castShadow = true;
+  goboGroup.add(m);
+}
+indoorGroup.add(goboGroup);
+
+// Subtle warm baseboard
+const baseboard = new THREE.Mesh(
+  new THREE.BoxGeometry(28, 0.24, 0.08),
+  new THREE.MeshStandardMaterial({ color: '#f2e4bd', roughness: 0.55 })
+);
+baseboard.position.set(0, 0.12, -2.21);
+baseboard.receiveShadow = true;
+indoorGroup.add(baseboard);
+
+// Walnut Console Table (tabletop at y = 1.40)
+const TABLE_Y = 1.40;
+const consoleTable = new THREE.Group();
+consoleTable.position.set(0, 0, -1.25);
+indoorGroup.add(consoleTable);
+
+const tableTop = new THREE.Mesh(new THREE.BoxGeometry(2.65, 0.11, 1.18), MAT.walnut);
+tableTop.position.set(0, TABLE_Y - 0.055, 0);
+tableTop.castShadow = true;
+tableTop.receiveShadow = true;
+consoleTable.add(tableTop);
+
+const tableApron = new THREE.Mesh(new THREE.BoxGeometry(2.38, 0.24, 0.96), MAT.walnut);
+tableApron.position.set(0, TABLE_Y - 0.22, 0);
+tableApron.castShadow = true;
+tableApron.receiveShadow = true;
+consoleTable.add(tableApron);
+
+// Brass drawer knob
+const knob = new THREE.Mesh(new THREE.SphereGeometry(0.045, 14, 12), MAT.brass);
+knob.position.set(0, TABLE_Y - 0.22, 0.50);
+consoleTable.add(knob);
+
+// Turned table legs
+const legCoords = [[-1.12, -0.42], [1.12, -0.42], [-1.12, 0.42], [1.12, 0.42]];
+for (const [lx, lz] of legCoords) {
+  const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.052, 0.036, TABLE_Y - 0.12, 12), MAT.walnut);
+  leg.position.set(lx, (TABLE_Y - 0.12) / 2, lz);
+  leg.castShadow = true;
+  leg.receiveShadow = true;
+  consoleTable.add(leg);
+}
+
+// Sunlit floating dust motes indoors
+const dustCount = 90;
+const dustGeo = new THREE.BufferGeometry();
+const dustPos = new Float32Array(dustCount * 3);
+const dustBase = [];
+const rndDust = mulberry32(991);
+for (let i = 0; i < dustCount; i++) {
+  const x = (rndDust() - 0.5) * 9;
+  const y = 0.6 + rndDust() * 5.5;
+  const z = -1.9 + rndDust() * 4.2;
+  dustPos[i * 3] = x;
+  dustPos[i * 3 + 1] = y;
+  dustPos[i * 3 + 2] = z;
+  dustBase.push({ x, y, z, ph: rndDust() * Math.PI * 2, spd: 0.4 + rndDust() * 0.7 });
+}
+dustGeo.setAttribute('position', new THREE.BufferAttribute(dustPos, 3));
+const dustPoints = new THREE.Points(
+  dustGeo,
+  new THREE.PointsMaterial({
+    map: TEX.softGlow,
+    color: '#fff6d0',
+    size: 0.09,
+    transparent: true,
+    opacity: 0.55,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending
+  })
+);
+indoorGroup.add(dustPoints);
+
+// ============================================================================
+// 8. DELFT PORCELAIN VASE + SHATTER DEBRIS + WATER PUDDLE
+// ============================================================================
+const intactVase = new THREE.Group();
+intactVase.position.set(0, TABLE_Y, -1.2);
+indoorGroup.add(intactVase);
+
+const vaseProfile = [
+  new THREE.Vector2(0.0, 0.0),
+  new THREE.Vector2(0.24, 0.0),
+  new THREE.Vector2(0.26, 0.06),
+  new THREE.Vector2(0.21, 0.14),
+  new THREE.Vector2(0.37, 0.42),
+  new THREE.Vector2(0.39, 0.62),
+  new THREE.Vector2(0.24, 0.84),
+  new THREE.Vector2(0.18, 0.96),
+  new THREE.Vector2(0.25, 1.08),
+  new THREE.Vector2(0.22, 1.10)
+];
+const vaseBodyMesh = new THREE.Mesh(new THREE.LatheGeometry(vaseProfile, 28), MAT.porcelainOut);
+vaseBodyMesh.castShadow = true;
+vaseBodyMesh.receiveShadow = true;
+intactVase.add(vaseBodyMesh);
+
+// Twin curved handles on the intact vase (so the raccoon's paws-on-hips mimicry hits immediately!)
+for (const side of [-1, 1]) {
+  const hCurve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(side * 0.22, 0.92, 0),
+    new THREE.Vector3(side * 0.48, 0.86, 0),
+    new THREE.Vector3(side * 0.49, 0.58, 0),
+    new THREE.Vector3(side * 0.36, 0.48, 0)
+  ]);
+  const handle = new THREE.Mesh(new THREE.TubeGeometry(hCurve, 16, 0.036, 10, false), MAT.porcelainEdge);
+  handle.castShadow = true;
+  intactVase.add(handle);
+}
+
+// Spreading glossy water puddle on the walnut tabletop
+const waterPuddle = new THREE.Mesh(new THREE.CircleGeometry(0.68, 28), MAT.water);
+waterPuddle.rotation.x = -Math.PI / 2;
+waterPuddle.position.set(0.08, TABLE_Y + 0.006, -1.16);
+waterPuddle.scale.set(0.01, 0.01, 1);
+indoorGroup.add(waterPuddle);
+
+// 26 Curved porcelain shards + 14 water splash droplets
+function buildVaseDebris() {
+  const pieces = [];
+  const rnd = mulberry32(1101);
+  // Curved shards
+  for (let i = 0; i < 26; i++) {
+    const arc = 0.35 + rnd() * 0.55;
+    const h = 0.14 + rnd() * 0.26;
+    const r = 0.24 + rnd() * 0.15;
+    const geo = new THREE.CylinderGeometry(r * (0.85 + rnd() * 0.25), r, h, 5, 1, true, 0, arc);
+    const shard = new THREE.Mesh(geo, MAT.porcelainEdge);
+    shard.castShadow = true;
+    shard.receiveShadow = true;
+
+    const ang = (i / 26) * Math.PI * 2 + (rnd() - 0.5) * 0.35;
+    const keepOnTable = i < 16;
+    const spd = keepOnTable ? (0.55 + rnd() * 0.72) : (1.2 + rnd() * 1.15);
+    // Keep table shards cleanly on & around the console table (never crossing into the clock plinth!)
+    const zBias = keepOnTable ? 0.32 : 0.45;
+    const vx = Math.min(Math.cos(ang) * spd, keepOnTable ? 0.78 : 0.88);
+    const vz = Math.sin(ang) * spd * 0.55 + zBias;
+    const restFloor = keepOnTable ? TABLE_Y + 0.025 : 0.03;
+
+    pieces.push({
+      mesh: shard,
+      x0: (rnd() - 0.5) * 0.25,
+      y0: TABLE_Y + 0.35 + rnd() * 0.55,
+      z0: -1.2 + (rnd() - 0.5) * 0.22,
+      vx,
+      vy: 1.8 + rnd() * 3.4,
+      vz,
+      rx0: rnd() * 6, ry0: rnd() * 6, rz0: rnd() * 6,
+      wx: (rnd() - 0.5) * 14, wy: (rnd() - 0.5) * 14, wz: (rnd() - 0.5) * 14,
+      floorY: restFloor,
+      restRx: Math.PI / 2 + (rnd() - 0.5) * 0.35,
+      restRz: (rnd() - 0.5) * 0.35
+    });
+  }
+  // Water splash droplets
+  const dropGeo = new THREE.SphereGeometry(0.038, 8, 6);
+  for (let i = 0; i < 14; i++) {
+    const drop = new THREE.Mesh(dropGeo, MAT.water);
+    const ang = rnd() * Math.PI * 2;
+    const spd = 1.2 + rnd() * 2.2;
+    pieces.push({
+      mesh: drop,
+      x0: (rnd() - 0.5) * 0.2,
+      y0: TABLE_Y + 0.55 + rnd() * 0.35,
+      z0: -1.2 + (rnd() - 0.5) * 0.2,
+      vx: Math.cos(ang) * spd,
+      vy: 2.8 + rnd() * 3.5,
+      vz: Math.sin(ang) * spd * 0.7 + 0.3,
+      rx0: 0, ry0: 0, rz0: 0, wx: 0, wy: 0, wz: 0,
+      floorY: TABLE_Y + 0.015
+    });
+  }
+  return new DebrisBurst(indoorGroup, pieces, { gravity: 18.5, restitution: 0.34, floorY: TABLE_Y + 0.025 });
+}
+const vaseDebris = buildVaseDebris();
+const vaseDust = new DustBurst(indoorGroup, 14, '#f8f2e2', 1102);
+
+// ============================================================================
+// 9. LUSH VIBRANT FLOWER BOUQUET (Used in Bear's paw & Raccoon's mouth!)
+// ============================================================================
+function buildFlowerBouquet() {
+  const bouquet = new THREE.Group();
+  const stemMat = new THREE.MeshStandardMaterial({ color: '#2f7a2d', roughness: 0.72 });
+  const leafMat = new THREE.MeshStandardMaterial({ color: '#3b9634', roughness: 0.65, side: THREE.DoubleSide });
+
+  const flowers = [
+    // Big sunny yellow sunflowers
+    { x: 0.00, y: 0.66, z: 0.02, tiltX: 0.08, tiltZ: 0.02, type: 'sunflower', col: '#ffca18', center: '#4d2b12', sc: 1.15 },
+    { x: -0.22, y: 0.56, z: 0.08, tiltX: 0.22, tiltZ: 0.38, type: 'sunflower', col: '#ffd228', center: '#5a3214', sc: 0.92 },
+    // Crimson tulips
+    { x: 0.20, y: 0.60, z: 0.06, tiltX: 0.16, tiltZ: -0.35, type: 'tulip', col: '#e62a3d', sc: 1.05 },
+    { x: -0.10, y: 0.64, z: -0.12, tiltX: -0.25, tiltZ: 0.18, type: 'tulip', col: '#ff4258', sc: 0.95 },
+    { x: 0.12, y: 0.50, z: 0.18, tiltX: 0.42, tiltZ: -0.22, type: 'tulip', col: '#d91f38', sc: 0.90 },
+    // Bright violet & pink daisies
+    { x: -0.26, y: 0.46, z: -0.06, tiltX: -0.15, tiltZ: 0.55, type: 'daisy', col: '#9e62ff', center: '#ffe045', sc: 0.95 },
+    { x: 0.27, y: 0.48, z: -0.08, tiltX: -0.18, tiltZ: -0.52, type: 'daisy', col: '#ff6eb4', center: '#ffe045', sc: 0.98 },
+    { x: 0.02, y: 0.54, z: 0.20, tiltX: 0.48, tiltZ: 0.05, type: 'daisy', col: '#ffffff', center: '#ffb818', sc: 0.88 },
+    { x: -0.02, y: 0.58, z: -0.18, tiltX: -0.38, tiltZ: -0.08, type: 'daisy', col: '#ff7d30', center: '#ffe55c', sc: 0.86 }
+  ];
+
+  const petalGeo = new THREE.SphereGeometry(0.055, 8, 6);
+  petalGeo.scale(0.55, 1.35, 0.25);
+  const tulipCupGeo = new THREE.SphereGeometry(0.085, 12, 10, 0, Math.PI * 2, 0.35, 2.2);
+  const leafGeo = new THREE.SphereGeometry(0.09, 8, 6);
+  leafGeo.scale(0.45, 1.5, 0.16);
+
+  for (const f of flowers) {
+    const fg = new THREE.Group();
+    const curve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(f.x * 0.12, 0, f.z * 0.12),
+      new THREE.Vector3(f.x * 0.55, f.y * 0.5, f.z * 0.55),
+      new THREE.Vector3(f.x, f.y, f.z)
+    ]);
+    const stem = new THREE.Mesh(new THREE.TubeGeometry(curve, 8, 0.015, 6, false), stemMat);
+    stem.castShadow = true;
+    fg.add(stem);
+
+    const head = new THREE.Group();
+    head.position.set(f.x, f.y, f.z);
+    head.rotation.set(f.tiltX, 0, f.tiltZ);
+    head.scale.setScalar(f.sc);
+
+    if (f.type === 'tulip') {
+      const mat = new THREE.MeshStandardMaterial({ color: f.col, roughness: 0.45, side: THREE.DoubleSide });
+      const cup = new THREE.Mesh(tulipCupGeo, mat);
+      cup.rotation.x = Math.PI;
+      cup.position.y = 0.05;
+      cup.castShadow = true;
+      head.add(cup);
+      for (let p = 0; p < 5; p++) {
+        const a = (p / 5) * Math.PI * 2;
+        const pet = new THREE.Mesh(petalGeo, mat);
+        pet.position.set(Math.cos(a) * 0.05, 0.06, Math.sin(a) * 0.05);
+        pet.rotation.set(Math.sin(a) * 0.25, -a, -Math.cos(a) * 0.25);
+        head.add(pet);
+      }
+    } else {
+      const pCount = f.type === 'sunflower' ? 12 : 9;
+      const pMat = new THREE.MeshStandardMaterial({ color: f.col, roughness: 0.48 });
+      const cMat = new THREE.MeshStandardMaterial({ color: f.center, roughness: 0.85 });
+      const center = new THREE.Mesh(new THREE.SphereGeometry(f.type === 'sunflower' ? 0.068 : 0.045, 10, 8), cMat);
+      center.scale.set(1, 0.55, 1);
+      head.add(center);
+      for (let p = 0; p < pCount; p++) {
+        const a = (p / pCount) * Math.PI * 2;
+        const pet = new THREE.Mesh(petalGeo, pMat);
+        const rad = f.type === 'sunflower' ? 0.095 : 0.075;
+        pet.position.set(Math.cos(a) * rad, 0.008, Math.sin(a) * rad);
+        pet.rotation.set(Math.PI / 2 - 0.18, 0, -a + Math.PI / 2);
+        pet.castShadow = true;
+        head.add(pet);
+      }
+    }
+    fg.add(head);
+
+    // Pair of crisp green leaves partway up stem
+    const leaf = new THREE.Mesh(leafGeo, leafMat);
+    leaf.position.set(f.x * 0.65, f.y * 0.45, f.z * 0.65);
+    leaf.rotation.set(0.4 + f.tiltX, f.x * 2, f.tiltZ * 1.3);
+    fg.add(leaf);
+
+    bouquet.add(fg);
+  }
+  return bouquet;
+}
+const flowerBouquet = buildFlowerBouquet();
+scene.add(flowerBouquet);
+
+// ============================================================================
+// 10. ORNATE GRANDFATHER CLOCK + SHATTER DEBRIS + BELLY CLOCK DIAL
+// ============================================================================
+const CLOCK_POS = new THREE.Vector3(1.88, 0, -1.32);
+
+const intactClock = new THREE.Group();
+intactClock.position.copy(CLOCK_POS);
+indoorGroup.add(intactClock);
+
+// Stepped plinth base
+const clkBase = new THREE.Mesh(new THREE.BoxGeometry(0.96, 0.68, 0.66), MAT.mahogany);
+clkBase.position.y = 0.34;
+clkBase.castShadow = true;
+clkBase.receiveShadow = true;
+intactClock.add(clkBase);
+
+const clkBaseTrim = new THREE.Mesh(new THREE.BoxGeometry(1.04, 0.1, 0.72), MAT.mahogany);
+clkBaseTrim.position.y = 0.68;
+clkBaseTrim.castShadow = true;
+intactClock.add(clkBaseTrim);
+
+// Tall hollow-feeling waist trunk (sides + back + front glass window)
+const clkBack = new THREE.Mesh(new THREE.BoxGeometry(0.76, 1.75, 0.12), MAT.mahogany);
+clkBack.position.set(0, 1.56, -0.22);
+clkBack.castShadow = true;
+intactClock.add(clkBack);
+for (const s of [-1, 1]) {
+  const side = new THREE.Mesh(new THREE.BoxGeometry(0.11, 1.75, 0.56), MAT.mahogany);
+  side.position.set(s * 0.35, 1.56, 0);
+  side.castShadow = true;
+  intactClock.add(side);
+}
+const clkGlass = new THREE.Mesh(new THREE.PlaneGeometry(0.58, 1.56), MAT.glassShard);
+clkGlass.position.set(0, 1.56, 0.27);
+intactClock.add(clkGlass);
+
+// Brass pendulum visible behind glass
+const clkPendPivot = new THREE.Group();
+clkPendPivot.position.set(0, 2.38, 0.05);
+intactClock.add(clkPendPivot);
+const clkPendRod = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.015, 1.25, 8), MAT.brass);
+clkPendRod.position.y = -0.62;
+clkPendPivot.add(clkPendRod);
+const clkPendBob = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.14, 0.04, 20), MAT.brass);
+clkPendBob.rotation.x = Math.PI / 2;
+clkPendBob.position.y = -1.26;
+clkPendPivot.add(clkPendBob);
+
+// Ornate bonnet hood + clock face
+const clkHood = new THREE.Mesh(new THREE.BoxGeometry(0.98, 0.96, 0.66), MAT.mahogany);
+clkHood.position.set(0, 2.90, 0);
+clkHood.castShadow = true;
+intactClock.add(clkHood);
+
+// Split arched swan-neck crown & brass finial
+for (const s of [-1, 1]) {
+  const arch = new THREE.Mesh(new THREE.TorusGeometry(0.24, 0.065, 10, 16, Math.PI * 0.9), MAT.mahogany);
+  arch.position.set(s * 0.24, 3.38, 0.02);
+  arch.rotation.z = s * -0.15;
+  arch.castShadow = true;
+  intactClock.add(arch);
+}
+const finial = new THREE.Mesh(new THREE.SphereGeometry(0.07, 12, 10), MAT.brass);
+finial.position.set(0, 3.60, 0.02);
+intactClock.add(finial);
+const finialBase = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.06, 0.16, 10), MAT.brass);
+finialBase.position.set(0, 3.46, 0.02);
+intactClock.add(finialBase);
+
+// Intact clock dial face
+const clkBezel = new THREE.Mesh(new THREE.TorusGeometry(0.36, 0.032, 12, 28), MAT.brass);
+clkBezel.position.set(0, 2.90, 0.34);
+intactClock.add(clkBezel);
+const clkFace = new THREE.Mesh(new THREE.CircleGeometry(0.35, 28), MAT.clockDialFace);
+clkFace.position.set(0, 2.90, 0.335);
+intactClock.add(clkFace);
+
+// Remaining broken clock pedestal base left behind after crash (raccoon stands on/in front of it!)
+const brokenClockBase = new THREE.Group();
+brokenClockBase.position.copy(CLOCK_POS);
+brokenClockBase.visible = false;
+indoorGroup.add(brokenClockBase);
+const bBase = new THREE.Mesh(new THREE.BoxGeometry(0.98, 0.42, 0.68), MAT.mahogany);
+bBase.position.y = 0.21;
+bBase.castShadow = true;
+bBase.receiveShadow = true;
+brokenClockBase.add(bBase);
+// Jagged splintered wooden corner posts rising briefly from the ruined base
+for (const [sx, sz, h] of [[-0.38, -0.22, 0.68], [0.38, -0.22, 0.54], [-0.36, 0.22, 0.36]]) {
+  const sp = new THREE.Mesh(new THREE.BoxGeometry(0.11, h, 0.11), MAT.mahogany);
+  sp.position.set(sx, 0.42 + h / 2, sz);
+  sp.rotation.z = (sx > 0 ? -0.14 : 0.12);
+  sp.castShadow = true;
+  brokenClockBase.add(sp);
+}
+
+// Helper to create a real toothed brass clock gear
+function makeGearMesh(radius, teeth, thickness) {
+  const shape = new THREE.Shape();
+  const inner = radius * 0.78;
+  for (let i = 0; i < teeth * 2; i++) {
+    const a = (i / (teeth * 2)) * Math.PI * 2;
+    const r = i % 2 === 0 ? radius : inner;
+    const x = Math.cos(a) * r, y = Math.sin(a) * r;
+    if (i === 0) shape.moveTo(x, y);
+    else shape.lineTo(x, y);
+  }
+  shape.closePath();
+  const hole = new THREE.Path();
+  hole.absarc(0, 0, radius * 0.28, 0, Math.PI * 2, true);
+  shape.holes.push(hole);
+  const geo = new THREE.ExtrudeGeometry(shape, { depth: thickness, bevelEnabled: false });
+  geo.center();
+  const mesh = new THREE.Mesh(geo, MAT.brass);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  return mesh;
+}
+
+// 34 Weighty Grandfather Clock Crash Pieces (planks, brass gears, springs, glass, weights)
+function buildClockDebris() {
+  const pieces = [];
+  const rnd = mulberry32(2201);
+  // 16 mahogany planks & cabinet splinters
+  for (let i = 0; i < 16; i++) {
+    const w = 0.14 + rnd() * 0.26;
+    const h = 0.42 + rnd() * 0.78;
+    const d = 0.05 + rnd() * 0.08;
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), MAT.mahogany);
+    m.castShadow = true;
+    m.receiveShadow = true;
+    const ang = rnd() * Math.PI * 2;
+    const spd = 1.4 + rnd() * 3.1;
+    pieces.push({
+      mesh: m,
+      x0: CLOCK_POS.x + (rnd() - 0.5) * 0.5,
+      y0: 0.9 + rnd() * 2.5,
+      z0: CLOCK_POS.z + (rnd() - 0.5) * 0.4,
+      vx: Math.cos(ang) * spd + 0.45,
+      vy: 1.5 + rnd() * 4.0,
+      vz: Math.abs(Math.sin(ang)) * spd * 0.7 + 0.5,
+      rx0: rnd() * 6, ry0: rnd() * 6, rz0: rnd() * 6,
+      wx: (rnd() - 0.5) * 11, wy: (rnd() - 0.5) * 11, wz: (rnd() - 0.5) * 11,
+      floorY: 0.04,
+      restRx: Math.PI / 2,
+      restRz: (rnd() - 0.5) * 0.3
+    });
+  }
+  // 9 gleaming brass toothed gears
+  for (let i = 0; i < 9; i++) {
+    const rad = 0.09 + rnd() * 0.11;
+    const gear = makeGearMesh(rad, 8 + Math.floor(rnd() * 6), 0.025);
+    const ang = rnd() * Math.PI * 2;
+    const spd = 1.6 + rnd() * 2.8;
+    pieces.push({
+      mesh: gear,
+      x0: CLOCK_POS.x + (rnd() - 0.5) * 0.3,
+      y0: 2.2 + rnd() * 0.9,
+      z0: CLOCK_POS.z + 0.1,
+      vx: Math.cos(ang) * spd - 0.3,
+      vy: 2.4 + rnd() * 3.8,
+      vz: 0.8 + rnd() * 2.1,
+      rx0: rnd() * 6, ry0: rnd() * 6, rz0: rnd() * 6,
+      wx: (rnd() - 0.5) * 18, wy: (rnd() - 0.5) * 16, wz: (rnd() - 0.5) * 18,
+      floorY: 0.025,
+      restRx: Math.PI / 2,
+      restRz: 0
+    });
+  }
+  // 5 glass door shards
+  for (let i = 0; i < 5; i++) {
+    const sh = new THREE.Mesh(new THREE.BoxGeometry(0.16 + rnd() * 0.22, 0.18 + rnd() * 0.24, 0.012), MAT.glassShard);
+    pieces.push({
+      mesh: sh,
+      x0: CLOCK_POS.x + (rnd() - 0.5) * 0.4,
+      y0: 1.4 + rnd() * 1.1,
+      z0: CLOCK_POS.z + 0.28,
+      vx: (rnd() - 0.4) * 3.6,
+      vy: 1.6 + rnd() * 2.8,
+      vz: 1.4 + rnd() * 2.2,
+      rx0: rnd() * 6, ry0: rnd() * 6, rz0: rnd() * 6,
+      wx: (rnd() - 0.5) * 15, wy: (rnd() - 0.5) * 15, wz: (rnd() - 0.5) * 15,
+      floorY: 0.015,
+      restRx: Math.PI / 2,
+      restRz: 0
+    });
+  }
+  // 2 heavy brass clock weights + 2 coiled springs
+  for (let i = 0; i < 2; i++) {
+    const wt = new THREE.Mesh(new THREE.CylinderGeometry(0.065, 0.065, 0.34, 14), MAT.brass);
+    wt.castShadow = true;
+    pieces.push({
+      mesh: wt,
+      x0: CLOCK_POS.x + (i === 0 ? -0.15 : 0.15),
+      y0: 1.75,
+      z0: CLOCK_POS.z + 0.1,
+      vx: (i === 0 ? -1.1 : 1.4),
+      vy: 1.2,
+      vz: 1.3 + i * 0.4,
+      rx0: 0.2, ry0: 0, rz0: 0.3,
+      wx: 7, wy: 3, wz: -8,
+      floorY: 0.07,
+      restRx: Math.PI / 2,
+      restRz: 0.5 * (i === 0 ? -1 : 1)
+    });
+    const spr = new THREE.Mesh(new THREE.TorusGeometry(0.08, 0.014, 8, 18), MAT.brass);
+    pieces.push({
+      mesh: spr,
+      x0: CLOCK_POS.x,
+      y0: 2.6,
+      z0: CLOCK_POS.z + 0.2,
+      vx: (i === 0 ? -1.9 : 1.7),
+      vy: 3.4,
+      vz: 1.6,
+      rx0: 0, ry0: 0, rz0: 0,
+      wx: 16, wy: 14, wz: 15,
+      floorY: 0.02,
+      restRx: Math.PI / 2,
+      restRz: 0
+    });
+  }
+  return new DebrisBurst(indoorGroup, pieces, { gravity: 20.0, restitution: 0.38, floorY: 0.03 });
+}
+const clockDebris = buildClockDebris();
+const clockDust = new DustBurst(indoorGroup, 18, '#e3cfa6', 2202);
+
+// Standalone Belly Clock Dial (mounted onto the raccoon's belly during Act 2!)
+function buildBellyClockDial() {
+  const g = new THREE.Group();
+  const bezel = new THREE.Mesh(new THREE.TorusGeometry(0.37, 0.038, 14, 32), MAT.brass);
+  bezel.castShadow = true;
+  g.add(bezel);
+  const backPlate = new THREE.Mesh(new THREE.CylinderGeometry(0.37, 0.37, 0.04, 28), MAT.brass);
+  backPlate.rotation.x = Math.PI / 2;
+  backPlate.position.z = -0.02;
+  g.add(backPlate);
+  const face = new THREE.Mesh(new THREE.CircleGeometry(0.355, 32), MAT.clockDialFace);
+  face.position.z = 0.006;
+  g.add(face);
+
+  // Articulated minute & hour hands
+  const hourPivot = new THREE.Group();
+  hourPivot.position.z = 0.024;
+  const hourHand = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.20, 0.012), MAT.darkMetal);
+  hourHand.position.y = 0.085;
+  hourPivot.add(hourHand);
+  g.add(hourPivot);
+
+  const minPivot = new THREE.Group();
+  minPivot.position.z = 0.036;
+  const minHand = new THREE.Mesh(new THREE.BoxGeometry(0.022, 0.29, 0.012), MAT.darkMetal);
+  minHand.position.y = 0.125;
+  minPivot.add(minHand);
+  g.add(minPivot);
+
+  const centerPin = new THREE.Mesh(new THREE.SphereGeometry(0.032, 10, 8), MAT.brass);
+  centerPin.position.z = 0.042;
+  g.add(centerPin);
+
+  g.userData = { hourPivot, minPivot };
+  return g;
+}
+const bellyClockDial = buildBellyClockDial();
+
+// ============================================================================
+// 11. OUTDOOR ROOF, CERULEAN BLUE SKY, 3D CLOUDS & PALE CRATERED MOON
+// ============================================================================
+const outdoorGroup = new THREE.Group();
+outdoorGroup.visible = false;
+scene.add(outdoorGroup);
+
+// Rich sunlit cerulean sky dome
+const skyDome = new THREE.Mesh(
+  new THREE.SphereGeometry(115, 32, 24),
+  new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    depthWrite: false,
+    uniforms: {},
+    vertexShader: `
+      varying vec3 vDir;
+      void main() {
+        vDir = normalize(position);
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      varying vec3 vDir;
+      void main() {
+        float h = clamp(vDir.y * 0.85 + 0.15, 0.0, 1.0);
+        vec3 horizon = vec3(0.56, 0.82, 0.99);
+        vec3 midSky  = vec3(0.20, 0.56, 0.94);
+        vec3 zenith  = vec3(0.09, 0.33, 0.78);
+        vec3 col = mix(horizon, midSky, smoothstep(0.0, 0.35, h));
+        col = mix(col, zenith, smoothstep(0.32, 0.95, h));
+        // Subtle warm glow toward the right sky where the sun sits
+        float sunGlow = max(dot(vDir, normalize(vec3(0.45, 0.42, -0.78))), 0.0);
+        col += vec3(0.35, 0.28, 0.12) * pow(sunGlow, 5.0);
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `
+  })
+);
+outdoorGroup.add(skyDome);
+
+// Painterly puffy 3D cumulus clouds drifting gently across the blue sky
+const cloudsGroup = new THREE.Group();
+outdoorGroup.add(cloudsGroup);
+const cloudMat = new THREE.MeshStandardMaterial({
+  color: '#ffffff',
+  roughness: 0.95,
+  metalness: 0.0,
+  emissive: '#cce2ff',
+  emissiveIntensity: 0.18
+});
+const cloudConfigs = [
+  { p: [-10, 10.5, -24], s: 2.3 },
+  { p: [9.5, 12.0, -28], s: 2.6 },
+  { p: [-2.0, 4.2, -26], s: 2.1 },
+  { p: [18.0, 7.5, -30], s: 2.8 },
+  { p: [-16.0, 6.2, -25], s: 2.2 },
+  { p: [4.5, 14.5, -32], s: 2.5 },
+  { p: [22.0, 13.5, -26], s: 2.4 },
+  { p: [-7.0, 15.5, -30], s: 2.0 }
+];
+const cloudSphGeo = new THREE.SphereGeometry(1, 14, 12);
+const rndCloud = mulberry32(3301);
+for (const c of cloudConfigs) {
+  const cg = new THREE.Group();
+  cg.position.set(...c.p);
+  cg.scale.setScalar(c.s);
+  const puffOffsets = [
+    [0, 0, 0, 1.0], [-0.95, -0.18, 0.1, 0.78], [0.98, -0.15, -0.05, 0.82],
+    [-0.45, 0.42, -0.15, 0.75], [0.48, 0.36, 0.12, 0.72], [1.65, -0.32, 0.05, 0.56], [-1.62, -0.34, -0.05, 0.55]
+  ];
+  for (const [px, py, pz, pr] of puffOffsets) {
+    const m = new THREE.Mesh(cloudSphGeo, cloudMat);
+    m.position.set(px + (rndCloud() - 0.5) * 0.15, py, pz);
+    m.scale.set(pr * 1.15, pr * 0.82, pr * 0.92);
+    cg.add(m);
+  }
+  cloudsGroup.add(cg);
+}
+
+// Steep Terracotta-Tiled Roof Assembly
+// Roof plane runs upward along X from (-5.5, 0.6) up to peak ridge at (1.5, 3.8)
+const roofGroup = new THREE.Group();
+outdoorGroup.add(roofGroup);
+
+const ROOF_SLOPE = 0.44; // ~25.2 degrees rising toward +X
+const ROOF_PEAK = new THREE.Vector3(1.55, 3.85, -1.2);
+
+// Solid warm timber/stucco house gable under the roof
+const roofDeckGroup = new THREE.Group();
+roofDeckGroup.position.set(-1.6, 2.38, -1.2);
+roofDeckGroup.rotation.z = ROOF_SLOPE;
+roofGroup.add(roofDeckGroup);
+
+const roofDeck = new THREE.Mesh(
+  new THREE.BoxGeometry(8.2, 0.24, 5.4),
+  new THREE.MeshStandardMaterial({ color: '#6b3a22', roughness: 0.88 })
+);
+roofDeck.receiveShadow = true;
+roofDeck.castShadow = true;
+roofDeckGroup.add(roofDeck);
+
+// Back slope descending down to the right beyond the peak
+const backSlope = new THREE.Mesh(
+  new THREE.BoxGeometry(5.6, 0.24, 5.4),
+  new THREE.MeshStandardMaterial({ color: '#9c4324', roughness: 0.82 })
+);
+backSlope.position.set(3.9, 2.68, -1.2);
+backSlope.rotation.z = -ROOF_SLOPE;
+backSlope.receiveShadow = true;
+roofGroup.add(backSlope);
+
+// Warm cream stucco gable wall beneath the roof peaks
+const gableShape = new THREE.Shape();
+gableShape.moveTo(-5.8, -3.0);
+gableShape.lineTo(6.6, -3.0);
+gableShape.lineTo(6.6, 1.45);
+gableShape.lineTo(1.55, 3.82);
+gableShape.lineTo(-5.8, 0.45);
+gableShape.closePath();
+const gableWall = new THREE.Mesh(
+  new THREE.ExtrudeGeometry(gableShape, { depth: 4.8, bevelEnabled: false }),
+  new THREE.MeshStandardMaterial({ color: '#f0d896', roughness: 0.88 })
+);
+gableWall.position.set(0, 0, -3.6);
+gableWall.receiveShadow = true;
+roofGroup.add(gableWall);
+
+// Instanced overlapping curved terracotta barrel roof tiles (crisp shadows, super fast!)
+const tileGeo = new THREE.CylinderGeometry(0.145, 0.165, 0.56, 10, 1, false, 0, Math.PI);
+tileGeo.rotateZ(Math.PI / 2);
+const tileRows = 14;
+const tileCols = 16;
+const tileInst = new THREE.InstancedMesh(tileGeo, MAT.terracotta, tileRows * tileCols);
+tileInst.castShadow = true;
+tileInst.receiveShadow = true;
+const dummy = new THREE.Object3D();
+const tileColor = new THREE.Color();
+const rndTile = mulberry32(4401);
+let ti = 0;
+for (let r = 0; r < tileRows; r++) {
+  for (let c = 0; c < tileCols; c++) {
+    const lx = -3.65 + r * 0.53;
+    const lz = -2.42 + c * 0.32 + (r % 2) * 0.04;
+    dummy.position.set(lx, 0.155, lz);
+    dummy.rotation.set(
+      (rndTile() - 0.5) * 0.04,
+      (rndTile() - 0.5) * 0.04,
+      0.08 + (rndTile() - 0.5) * 0.03
+    );
+    dummy.scale.set(1, 0.78, 1);
+    dummy.updateMatrix();
+    tileInst.setMatrixAt(ti, dummy.matrix);
+    const tint = 0.86 + rndTile() * 0.28;
+    tileColor.setRGB(0.84 * tint, 0.39 * tint, 0.23 * tint);
+    tileInst.setColorAt(ti, tileColor);
+    ti++;
+  }
+}
+tileInst.instanceMatrix.needsUpdate = true;
+tileInst.instanceColor.needsUpdate = true;
+roofDeckGroup.add(tileInst);
+
+// Terracotta curved ridge cap tiles running along the roof peak
+for (let i = 0; i < 12; i++) {
+  const cap = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.19, 0.19, 0.48, 12, 1, false, 0, Math.PI),
+    MAT.terracotta
+  );
+  cap.rotation.x = Math.PI / 2;
+  cap.position.set(ROOF_PEAK.x, ROOF_PEAK.y + 0.06, -3.55 + i * 0.45);
+  cap.castShadow = true;
+  cap.receiveShadow = true;
+  roofGroup.add(cap);
+}
+
+// Cozy brick chimney on left side of roof
+const chimney = new THREE.Mesh(
+  new THREE.BoxGeometry(0.95, 2.2, 0.95),
+  new THREE.MeshStandardMaterial({ color: '#9c4532', roughness: 0.9 })
+);
+chimney.position.set(-3.1, 3.05, -2.55);
+chimney.castShadow = true;
+chimney.receiveShadow = true;
+roofGroup.add(chimney);
+const chimneyCap = new THREE.Mesh(
+  new THREE.BoxGeometry(1.12, 0.16, 1.12),
+  new THREE.MeshStandardMaterial({ color: '#c8b89d', roughness: 0.85 })
+);
+chimneyCap.position.set(-3.1, 4.18, -2.55);
+roofGroup.add(chimneyCap);
+
+// Attic Dormer Window Frame near lower-left slope (where the bear leans out & watches!)
+const dormerGroup = new THREE.Group();
+dormerGroup.position.set(-1.35, 2.65, -0.45);
+roofGroup.add(dormerGroup);
+const dormerFrameMat = new THREE.MeshStandardMaterial({ color: '#f7efd8', roughness: 0.6 });
+const dormerRoof = new THREE.Mesh(new THREE.ConeGeometry(1.25, 0.8, 4), MAT.terracotta);
+dormerRoof.rotation.y = Math.PI / 4;
+dormerRoof.position.set(0, 1.05, 0.15);
+dormerRoof.castShadow = true;
+dormerGroup.add(dormerRoof);
+const dormerSill = new THREE.Mesh(new THREE.BoxGeometry(1.65, 0.16, 0.45), dormerFrameMat);
+dormerSill.position.set(0, -0.42, 0.35);
+dormerSill.castShadow = true;
+dormerGroup.add(dormerSill);
+for (const s of [-1, 1]) {
+  const jamb = new THREE.Mesh(new THREE.BoxGeometry(0.16, 1.25, 0.38), dormerFrameMat);
+  jamb.position.set(s * 0.74, 0.22, 0.32);
+  dormerGroup.add(jamb);
+}
+const dormerInterior = new THREE.Mesh(
+  new THREE.BoxGeometry(1.36, 1.18, 0.35),
+  new THREE.MeshStandardMaterial({ color: '#5c3c18', roughness: 0.95 })
+);
+dormerInterior.position.set(0, 0.2, 0.08);
+dormerGroup.add(dormerInterior);
+
+// Helper to get surface Y on the front terracotta roof slope for any X
+function roofSurfaceY(x) {
+  return 2.58 + (x + 1.6) * Math.tan(ROOF_SLOPE);
+}
+
+// Clattering loose terracotta roof tiles triggered during the raccoon's scramble & slip
+function buildRoofTileDebris() {
+  const pieces = [];
+  const rnd = mulberry32(4501);
+  for (let i = 0; i < 9; i++) {
+    const m = new THREE.Mesh(tileGeo, MAT.terracotta);
+    m.castShadow = true;
+    const sx = -1.2 + i * 0.34;
+    pieces.push({
+      mesh: m,
+      delay: i * 0.15,
+      x0: sx,
+      y0: roofSurfaceY(sx) + 0.12,
+      z0: -0.75 + (rnd() - 0.5) * 0.7,
+      vx: -2.2 - rnd() * 1.4,
+      vy: 0.8 + rnd() * 1.2,
+      vz: 0.6 + rnd() * 0.9,
+      rx0: 0, ry0: rnd() * 3, rz0: ROOF_SLOPE,
+      wx: (rnd() - 0.5) * 9, wy: (rnd() - 0.5) * 8, wz: 6 + rnd() * 7
+    });
+  }
+  return new DebrisBurst(outdoorGroup, pieces, { gravity: 15.0, hasFloor: false });
+}
+const roofTileDebris = buildRoofTileDebris();
+
+// ============================================================================
+// 12. THE PALE CRATERED MOON + SHATTER DEBRIS + RACCOON-MOON HALO
+// ============================================================================
+const MOON_POS = new THREE.Vector3(2.35, 6.95, -1.65);
+
+const paleMoonGroup = new THREE.Group();
+paleMoonGroup.position.copy(MOON_POS);
+outdoorGroup.add(paleMoonGroup);
+
+const paleMoonSphere = new THREE.Mesh(new THREE.SphereGeometry(1.08, 32, 24), MAT.moon);
+paleMoonSphere.castShadow = true;
+paleMoonGroup.add(paleMoonSphere);
+
+// Soft pale lunar aura sprite
+const moonHaloMat = new THREE.SpriteMaterial({
+  map: TEX.softGlow,
+  color: '#e8f1ff',
+  transparent: true,
+  opacity: 0.58,
+  blending: THREE.AdditiveBlending,
+  depthWrite: false
+});
+const paleMoonHalo = new THREE.Sprite(moonHaloMat);
+paleMoonHalo.scale.set(4.6, 4.6, 1);
+paleMoonGroup.add(paleMoonHalo);
+
+// Jagged organic branching fracture cracks projected right onto the curved front of the pale moon!
+const moonCrackGroup = new THREE.Group();
+const crackDarkMat = new THREE.MeshBasicMaterial({ color: '#1b2433' });
+const crackCoreMat = new THREE.MeshBasicMaterial({ color: '#ffffff' });
+const crackPaths = [
+  [[0.0, -0.82], [-0.08, -0.45], [0.06, -0.10], [-0.10, 0.25], [0.04, 0.62]],
+  [[-0.08, -0.45], [-0.36, -0.28], [-0.62, -0.05], [-0.78, 0.14]],
+  [[0.06, -0.10], [0.35, -0.22], [0.64, -0.14], [0.82, -0.32]],
+  [[-0.10, 0.25], [-0.40, 0.42], [-0.58, 0.66]],
+  [[0.06, -0.10], [0.28, 0.24], [0.54, 0.48], [0.70, 0.58]],
+  [[-0.36, -0.28], [-0.48, -0.58], [-0.38, -0.78]]
+];
+for (const pts2d of crackPaths) {
+  const pts3d = pts2d.map(([x, y]) => {
+    const z = Math.sqrt(Math.max(0.05, 1.095 * 1.095 - x * x - y * y));
+    return new THREE.Vector3(x, y, z);
+  });
+  const curve = new THREE.CatmullRomCurve3(pts3d, false, 'catmullrom', 0.05);
+  moonCrackGroup.add(new THREE.Mesh(new THREE.TubeGeometry(curve, 14, 0.026, 6, false), crackDarkMat));
+  const glowPts = pts3d.map(v => v.clone().multiplyScalar(1.008));
+  const gCurve = new THREE.CatmullRomCurve3(glowPts, false, 'catmullrom', 0.05);
+  moonCrackGroup.add(new THREE.Mesh(new THREE.TubeGeometry(gCurve, 14, 0.010, 5, false), crackCoreMat));
+}
+moonCrackGroup.visible = false;
+paleMoonGroup.add(moonCrackGroup);
+
+// Pale silver lunar halo that illuminates the round curled-up raccoon in the sky!
+const raccoonMoonHalo = new THREE.Sprite(
+  new THREE.SpriteMaterial({
+    map: TEX.softGlow,
+    color: '#e5f0ff',
+    transparent: true,
+    opacity: 0.0,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false
+  })
+);
+raccoonMoonHalo.position.copy(MOON_POS);
+raccoonMoonHalo.scale.set(4.8, 4.8, 1);
+outdoorGroup.add(raccoonMoonHalo);
+
+// 32 Jagged rocky lunar debris chunks falling past the roof when the moon shatters!
+function buildMoonDebris() {
+  const pieces = [];
+  const rnd = mulberry32(5501);
+  const rockGeo = new THREE.DodecahedronGeometry(0.24, 0);
+  for (let i = 0; i < 32; i++) {
+    const m = new THREE.Mesh(rockGeo, MAT.moonChunk);
+    const s = 0.55 + rnd() * 1.45;
+    m.scale.set(s * (0.7 + rnd() * 0.6), s * (0.6 + rnd() * 0.7), s * (0.7 + rnd() * 0.5));
+    m.castShadow = true;
+    const th = rnd() * Math.PI * 2;
+    const ph = Math.acos(2 * rnd() - 1);
+    const rad = 0.35 + rnd() * 0.72;
+    const dx = Math.sin(ph) * Math.cos(th);
+    const dy = Math.cos(ph);
+    const dz = Math.sin(ph) * Math.sin(th);
+    const spd = 2.0 + rnd() * 3.8;
+    pieces.push({
+      mesh: m,
+      x0: MOON_POS.x + dx * rad,
+      y0: MOON_POS.y + dy * rad,
+      z0: MOON_POS.z + dz * rad,
+      vx: dx * spd,
+      vy: dy * spd + 1.4,
+      vz: dz * spd * 0.6 + 0.5,
+      rx0: rnd() * 6, ry0: rnd() * 6, rz0: rnd() * 6,
+      wx: (rnd() - 0.5) * 10, wy: (rnd() - 0.5) * 10, wz: (rnd() - 0.5) * 10
+    });
+  }
+  return new DebrisBurst(outdoorGroup, pieces, { gravity: 15.5, hasFloor: false });
+}
+const moonDebris = buildMoonDebris();
+const moonDust = new DustBurst(outdoorGroup, 20, '#eef4ff', 5502);
+
+// ============================================================================
+// 13. HERO CHARACTER 1: ARTICULATED RACCOON
+// ============================================================================
+function buildRaccoon() {
+  const root = new THREE.Group();
+  scene.add(root);
+
+  const furGrey = new THREE.MeshPhysicalMaterial({
+    map: TEX.raccoonFur,
+    bumpMap: TEX.furBump,
+    bumpScale: 0.018,
+    roughness: 0.84,
+    sheen: 0.55,
+    sheenRoughness: 0.72,
+    sheenColor: new THREE.Color('#ebe6dc')
+  });
+  const furDark = new THREE.MeshPhysicalMaterial({
+    map: TEX.raccoonDarkFur,
+    bumpMap: TEX.furBump,
+    bumpScale: 0.016,
+    roughness: 0.88,
+    sheen: 0.35,
+    sheenRoughness: 0.78,
+    sheenColor: new THREE.Color('#6a6764')
+  });
+  const furLight = new THREE.MeshPhysicalMaterial({
+    map: TEX.raccoonLightFur,
+    bumpMap: TEX.furBump,
+    bumpScale: 0.014,
+    roughness: 0.82,
+    sheen: 0.6,
+    sheenRoughness: 0.68,
+    sheenColor: new THREE.Color('#ffffff')
+  });
+  const noseMat = new THREE.MeshPhysicalMaterial({
+    color: '#171516',
+    roughness: 0.16,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.08
+  });
+  const scleraMat = new THREE.MeshPhysicalMaterial({
+    color: '#fbfbf8',
+    roughness: 0.08,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.04
+  });
+  const irisMat = new THREE.MeshStandardMaterial({ color: '#4a2b13', roughness: 0.18 });
+  const pupilMat = new THREE.MeshBasicMaterial({ color: '#080707' });
+  const catchMat = new THREE.MeshBasicMaterial({ color: '#ffffff' });
+  const mouthInMat = new THREE.MeshStandardMaterial({ color: '#5c1824', roughness: 0.7 });
+  const tongueMat = new THREE.MeshStandardMaterial({ color: '#e56f82', roughness: 0.55 });
+
+  // Pelvis / body container (origin at soles of feet when standing)
+  const bodyPivot = new THREE.Group();
+  bodyPivot.position.y = 0.56;
+  root.add(bodyPivot);
+
+  // Plump pear-shaped furry torso (naturally doubles as a vase body AND a round moon!)
+  const torsoMesh = new THREE.Mesh(new THREE.SphereGeometry(0.42, 24, 20), furGrey);
+  torsoMesh.scale.set(0.96, 1.18, 0.90);
+  torsoMesh.position.y = 0.14;
+  torsoMesh.castShadow = true;
+  torsoMesh.receiveShadow = true;
+  bodyPivot.add(torsoMesh);
+
+  // Soft pale-grey furry belly patch
+  const bellyPatch = new THREE.Mesh(new THREE.SphereGeometry(0.35, 18, 14), furLight);
+  bellyPatch.scale.set(0.84, 1.05, 0.55);
+  bellyPatch.position.set(0, 0.10, 0.22);
+  bodyPivot.add(bellyPatch);
+
+  // Mount point on front of belly for the Roman-numeral clock dial!
+  const bellyDialAnchor = new THREE.Group();
+  bellyDialAnchor.position.set(0, 0.14, 0.41);
+  bodyPivot.add(bellyDialAnchor);
+  bellyDialAnchor.add(bellyClockDial);
+  bellyClockDial.visible = false;
+
+  // --- HEAD GROUP (large, expressive, fills half the tall frame!) ---
+  const headPivot = new THREE.Group();
+  headPivot.position.set(0, 0.64, 0.04);
+  bodyPivot.add(headPivot);
+
+  // Broad fluffy cranium
+  const skull = new THREE.Mesh(new THREE.SphereGeometry(0.39, 26, 20), furGrey);
+  skull.scale.set(1.16, 0.96, 0.96);
+  skull.position.y = 0.18;
+  skull.castShadow = true;
+  skull.receiveShadow = true;
+  headPivot.add(skull);
+
+  // Flared fluffy cheek ruffs (classic broad triangular raccoon silhouette!)
+  for (const s of [-1, 1]) {
+    const cheek = new THREE.Mesh(new THREE.SphereGeometry(0.24, 16, 14), furLight);
+    cheek.scale.set(1.12, 0.78, 0.76);
+    cheek.position.set(s * 0.31, 0.07, 0.06);
+    cheek.rotation.z = s * -0.22;
+    cheek.castShadow = true;
+    headPivot.add(cheek);
+
+    const cheekTuft = new THREE.Mesh(new THREE.ConeGeometry(0.11, 0.22, 10), furLight);
+    cheekTuft.position.set(s * 0.47, 0.04, 0.02);
+    cheekTuft.rotation.z = s * -1.35;
+    headPivot.add(cheekTuft);
+  }
+
+  // Unmistakable charcoal-black raccoon bandit mask around eyes + forehead blaze
+  for (const s of [-1, 1]) {
+    const maskPatch = new THREE.Mesh(new THREE.SphereGeometry(0.185, 18, 14), furDark);
+    maskPatch.scale.set(1.18, 0.86, 0.56);
+    maskPatch.position.set(s * 0.195, 0.21, 0.27);
+    maskPatch.rotation.z = s * -0.18;
+    maskPatch.rotation.y = s * 0.26;
+    headPivot.add(maskPatch);
+
+    // Contrasting crisp white eyebrow band curving above mask
+    const whiteBrow = new THREE.Mesh(new THREE.SphereGeometry(0.13, 14, 10), furLight);
+    whiteBrow.scale.set(1.3, 0.5, 0.55);
+    whiteBrow.position.set(s * 0.18, 0.34, 0.28);
+    whiteBrow.rotation.z = s * 0.16;
+    whiteBrow.rotation.y = s * 0.22;
+    headPivot.add(whiteBrow);
+  }
+  // Dark center vertical raccoon forehead stripe
+  const centerStripe = new THREE.Mesh(new THREE.SphereGeometry(0.085, 12, 10), furDark);
+  centerStripe.scale.set(0.68, 2.35, 0.55);
+  centerStripe.position.set(0, 0.32, 0.32);
+  headPivot.add(centerStripe);
+
+  // HUGE GLOSSY EXPRESSIVE EYES (left & right with movable pupils & eyelids!)
+  const eyes = [];
+  for (const s of [-1, 1]) {
+    const eyeGroup = new THREE.Group();
+    eyeGroup.position.set(s * 0.175, 0.225, 0.335);
+    eyeGroup.rotation.y = s * 0.16;
+    headPivot.add(eyeGroup);
+
+    const eyeball = new THREE.Mesh(new THREE.SphereGeometry(0.132, 20, 16), scleraMat);
+    eyeball.scale.set(1.0, 1.08, 0.86);
+    eyeGroup.add(eyeball);
+
+    const pupilGroup = new THREE.Group();
+    eyeGroup.add(pupilGroup);
+
+    const iris = new THREE.Mesh(new THREE.SphereGeometry(0.072, 16, 12), irisMat);
+    iris.position.set(0, 0, 0.080);
+    iris.scale.set(1, 1.04, 0.55);
+    pupilGroup.add(iris);
+
+    const pupil = new THREE.Mesh(new THREE.SphereGeometry(0.046, 14, 12), pupilMat);
+    pupil.position.set(0, 0, 0.110);
+    pupil.scale.set(1, 1.04, 0.35);
+    pupilGroup.add(pupil);
+
+    // Double specular catchlights so eyes shine brightly!
+    const c1 = new THREE.Mesh(new THREE.SphereGeometry(0.024, 8, 8), catchMat);
+    c1.position.set(0.034, 0.040, 0.128);
+    pupilGroup.add(c1);
+    const c2 = new THREE.Mesh(new THREE.SphereGeometry(0.012, 8, 8), catchMat);
+    c2.position.set(-0.026, -0.026, 0.128);
+    pupilGroup.add(c2);
+
+    // Upper & lower eyelids
+    const upperLid = new THREE.Mesh(
+      new THREE.SphereGeometry(0.138, 16, 12, 0, Math.PI * 2, 0, Math.PI * 0.5),
+      furDark
+    );
+    upperLid.scale.set(1.02, 1.08, 0.90);
+    upperLid.rotation.x = -0.98; // wide open by default
+    eyeGroup.add(upperLid);
+
+    // Soft rounded furry eyebrow ridge (expressive & organic!)
+    const brow = new THREE.Mesh(new THREE.CapsuleGeometry(0.022, 0.14, 6, 8), furDark);
+    brow.position.set(0, 0.155, 0.068);
+    brow.rotation.z = Math.PI / 2 + s * 0.22;
+    eyeGroup.add(brow);
+
+    eyes.push({ eyeGroup, pupilGroup, pupil, upperLid, brow, side: s });
+  }
+
+  // Pointed pale muzzle + wet shiny black nose + whiskers
+  const snoutUpper = new THREE.Mesh(new THREE.SphereGeometry(0.17, 18, 14), furLight);
+  snoutUpper.scale.set(1.12, 0.72, 1.28);
+  snoutUpper.position.set(0, 0.095, 0.36);
+  snoutUpper.castShadow = true;
+  headPivot.add(snoutUpper);
+
+  const nose = new THREE.Mesh(new THREE.SphereGeometry(0.068, 16, 12), noseMat);
+  nose.scale.set(1.22, 0.88, 0.95);
+  nose.position.set(0, 0.135, 0.555);
+  headPivot.add(nose);
+
+  // Delicate curved dark whiskers (5 per side)
+  const whiskerMat = new THREE.MeshBasicMaterial({ color: '#2b2826' });
+  for (const s of [-1, 1]) {
+    for (let w = 0; w < 4; w++) {
+      const len = 0.24 + (w % 2) * 0.05;
+      const wh = new THREE.Mesh(new THREE.CylinderGeometry(0.004, 0.0018, len, 5), whiskerMat);
+      wh.position.set(s * (0.20 + w * 0.01), 0.085 - w * 0.022, 0.43 - w * 0.015);
+      wh.rotation.z = s * (1.42 + w * 0.11);
+      wh.rotation.y = s * -0.25;
+      headPivot.add(wh);
+    }
+  }
+
+  // Articulated wide-open mouth (jaw hinges down -> open round O-mouth like a vase!)
+  const mouthCavity = new THREE.Mesh(new THREE.SphereGeometry(0.135, 16, 14), mouthInMat);
+  mouthCavity.scale.set(0.95, 0.92, 0.95);
+  mouthCavity.position.set(0, 0.01, 0.37);
+  headPivot.add(mouthCavity);
+
+  const jawPivot = new THREE.Group();
+  jawPivot.position.set(0, 0.02, 0.30);
+  headPivot.add(jawPivot);
+
+  const lowerJaw = new THREE.Mesh(new THREE.SphereGeometry(0.135, 16, 12), furLight);
+  lowerJaw.scale.set(1.0, 0.55, 1.25);
+  lowerJaw.position.set(0, -0.055, 0.10);
+  jawPivot.add(lowerJaw);
+
+  const tongue = new THREE.Mesh(new THREE.SphereGeometry(0.075, 12, 10), tongueMat);
+  tongue.scale.set(1.0, 0.35, 1.2);
+  tongue.position.set(0, -0.01, 0.12);
+  jawPivot.add(tongue);
+
+  // Anchor right inside the raccoon's open mouth — angled cleanly forward-outward so the
+  // colorful bouquet bursts out of its mouth WITHOUT EVER blocking its big panicked eyes!
+  const mouthFlowerAnchor = new THREE.Group();
+  mouthFlowerAnchor.position.set(0, -0.04, 0.44);
+  mouthFlowerAnchor.rotation.set(1.24, 0, 0);
+  headPivot.add(mouthFlowerAnchor);
+
+  // Soft contact shadow disc right under the raccoon's feet for grounded weight
+  const contactShadow = new THREE.Mesh(
+    new THREE.PlaneGeometry(1.15, 1.15),
+    new THREE.MeshBasicMaterial({ map: TEX.contactShadow, transparent: true, opacity: 0.72, depthWrite: false })
+  );
+  contactShadow.rotation.x = -Math.PI / 2;
+  contactShadow.position.y = 0.012;
+  root.add(contactShadow);
+
+  // Two perky rounded raccoon ears with white furry edges (left ear twists for winding!)
+  function makeEar(side) {
+    const pivot = new THREE.Group();
+    pivot.position.set(side * 0.27, 0.44, 0.01);
+    pivot.rotation.z = side * -0.34;
+    const outer = new THREE.Mesh(new THREE.SphereGeometry(0.14, 16, 12), furLight);
+    outer.scale.set(0.88, 1.28, 0.44);
+    outer.position.y = 0.09;
+    outer.castShadow = true;
+    pivot.add(outer);
+    const back = new THREE.Mesh(new THREE.SphereGeometry(0.125, 14, 10), furDark);
+    back.scale.set(0.82, 1.18, 0.38);
+    back.position.set(0, 0.085, -0.025);
+    pivot.add(back);
+    const inner = new THREE.Mesh(new THREE.SphereGeometry(0.088, 12, 10), furDark);
+    inner.scale.set(0.75, 1.05, 0.25);
+    inner.position.set(0, 0.08, 0.038);
+    pivot.add(inner);
+    headPivot.add(pivot);
+    return pivot;
+  }
+  const leftEarPivot = makeEar(-1); // viewer-left ear (bear's side!)
+  const rightEarPivot = makeEar(1);
+
+  // --- ARTICULATED ARMS (Curve seamlessly into amphora vase handles!) ---
+  function makeArm(side) {
+    const shoulder = new THREE.Group();
+    shoulder.position.set(side * 0.35, 0.42, 0.04);
+    bodyPivot.add(shoulder);
+
+    const upper = new THREE.Mesh(new THREE.CapsuleGeometry(0.088, 0.24, 8, 12), furGrey);
+    upper.position.y = -0.15;
+    upper.castShadow = true;
+    shoulder.add(upper);
+
+    const elbow = new THREE.Group();
+    elbow.position.y = -0.30;
+    shoulder.add(elbow);
+
+    const fore = new THREE.Mesh(new THREE.CapsuleGeometry(0.072, 0.22, 8, 12), furDark);
+    fore.position.y = -0.14;
+    fore.castShadow = true;
+    elbow.add(fore);
+
+    const paw = new THREE.Group();
+    paw.position.y = -0.28;
+    elbow.add(paw);
+    const palm = new THREE.Mesh(new THREE.SphereGeometry(0.072, 12, 10), furDark);
+    palm.scale.set(1.05, 0.72, 1.25);
+    paw.add(palm);
+    for (let f = -1.5; f <= 1.5; f += 1) {
+      const finger = new THREE.Mesh(new THREE.CapsuleGeometry(0.017, 0.055, 5, 6), furDark);
+      finger.position.set(f * 0.025, -0.02, 0.055);
+      finger.rotation.x = 1.15;
+      paw.add(finger);
+    }
+    return { shoulder, elbow, paw };
+  }
+  const leftArm = makeArm(-1);
+  const rightArm = makeArm(1);
+
+  // --- ARTICULATED LEGS ---
+  function makeLeg(side) {
+    const hip = new THREE.Group();
+    hip.position.set(side * 0.19, -0.28, 0.02);
+    bodyPivot.add(hip);
+    const thigh = new THREE.Mesh(new THREE.CapsuleGeometry(0.095, 0.18, 8, 12), furGrey);
+    thigh.position.y = -0.10;
+    thigh.castShadow = true;
+    hip.add(thigh);
+    const foot = new THREE.Mesh(new THREE.SphereGeometry(0.092, 12, 10), furDark);
+    foot.scale.set(0.88, 0.52, 1.52);
+    foot.position.set(0, -0.24, 0.06);
+    foot.castShadow = true;
+    hip.add(foot);
+    return { hip };
+  }
+  const leftLeg = makeLeg(-1);
+  const rightLeg = makeLeg(1);
+
+  // --- 6-SEGMENT BUSHY RINGED TAIL (Whip + Clock Pendulum + Moon Wrap!) ---
+  const tailBase = new THREE.Group();
+  tailBase.position.set(0, -0.22, -0.28);
+  bodyPivot.add(tailBase);
+
+  const tailSegments = [];
+  let prevParent = tailBase;
+  const ringRadii = [0.115, 0.138, 0.148, 0.142, 0.125, 0.098];
+  const ringLens = [0.22, 0.23, 0.23, 0.22, 0.21, 0.22];
+  for (let i = 0; i < 6; i++) {
+    const segPivot = new THREE.Group();
+    if (i > 0) segPivot.position.y = -ringLens[i - 1] * 0.84;
+    prevParent.add(segPivot);
+
+    const mat = i % 2 === 1 ? furDark : furLight;
+    const segMesh = new THREE.Mesh(new THREE.SphereGeometry(ringRadii[i], 14, 12), mat);
+    segMesh.scale.set(1.0, (ringLens[i] * 0.68) / ringRadii[i], 1.0);
+    segMesh.position.y = -ringLens[i] * 0.42;
+    segMesh.castShadow = true;
+    segPivot.add(segMesh);
+
+    tailSegments.push(segPivot);
+    prevParent = segPivot;
+  }
+
+  // Soft pale moon-glow helper for Act 4 ("Up in the blue sky shines a round raccoon")
+  // Keeps dark charcoal bandit mask crisp while silver-grey & white fur glow radiantly!
+  function setMoonGlow(amount) {
+    const c = new THREE.Color('#dbe8ff');
+    furGrey.emissive.copy(c);
+    furGrey.emissiveIntensity = amount * 0.38;
+    furLight.emissive.copy(c);
+    furLight.emissiveIntensity = amount * 0.44;
+    furDark.emissive.copy(c);
+    furDark.emissiveIntensity = amount * 0.07;
+  }
+
+  return {
+    root,
+    bodyPivot,
+    torsoMesh,
+    headPivot,
+    jawPivot,
+    mouthFlowerAnchor,
+    bellyDialAnchor,
+    eyes,
+    leftEarPivot,
+    rightEarPivot,
+    leftArm,
+    rightArm,
+    leftLeg,
+    rightLeg,
+    tailBase,
+    tailSegments,
+    contactShadow,
+    setMoonGlow
+  };
+}
+const raccoon = buildRaccoon();
+
+// ============================================================================
+// 14. HERO CHARACTER 2: HUGE BEAR IN GLASSES
+// ============================================================================
+function buildBear() {
+  const root = new THREE.Group();
+  scene.add(root);
+
+  const bearFur = new THREE.MeshPhysicalMaterial({
+    map: TEX.bearFur,
+    bumpMap: TEX.furBump,
+    bumpScale: 0.025,
+    roughness: 0.85,
+    sheen: 0.45,
+    sheenRoughness: 0.72,
+    sheenColor: new THREE.Color('#c88b55')
+  });
+  const bearMuzzleMat = new THREE.MeshPhysicalMaterial({
+    map: TEX.bearMuzzle,
+    bumpMap: TEX.furBump,
+    bumpScale: 0.015,
+    roughness: 0.82,
+    sheen: 0.35,
+    sheenColor: new THREE.Color('#f0cf9e')
+  });
+  const noseMat = new THREE.MeshPhysicalMaterial({
+    color: '#18110e',
+    roughness: 0.16,
+    clearcoat: 1.0
+  });
+  const frameMat = new THREE.MeshStandardMaterial({
+    color: '#3c2410', // Rich dark tortoiseshell-bronze frame
+    roughness: 0.24,
+    metalness: 0.55
+  });
+  const goldTrimMat = new THREE.MeshStandardMaterial({
+    color: '#dfad42',
+    roughness: 0.2,
+    metalness: 0.9
+  });
+  const lensMat = new THREE.MeshPhysicalMaterial({
+    color: '#eef8ff',
+    roughness: 0.04,
+    metalness: 0.05,
+    transparent: true,
+    opacity: 0.28,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.03
+  });
+  const glintMat = new THREE.MeshBasicMaterial({
+    color: '#ffffff',
+    transparent: true,
+    opacity: 0.52,
+    depthWrite: false
+  });
+
+  // Massive towering bear torso
+  const body = new THREE.Group();
+  body.position.y = 1.65;
+  root.add(body);
+
+  const chest = new THREE.Mesh(new THREE.SphereGeometry(0.95, 28, 22), bearFur);
+  chest.scale.set(1.12, 1.32, 0.96);
+  chest.castShadow = true;
+  chest.receiveShadow = true;
+  body.add(chest);
+
+  // Soft rounded darker-warm chest patch (blends smoothly without a sharp jagged intersection!)
+  const bearBellyMat = new THREE.MeshPhysicalMaterial({
+    map: TEX.bearFur,
+    bumpMap: TEX.furBump,
+    bumpScale: 0.02,
+    color: '#d4a374',
+    roughness: 0.86,
+    sheen: 0.4,
+    sheenColor: new THREE.Color('#e0b384')
+  });
+  const belly = new THREE.Mesh(new THREE.SphereGeometry(0.72, 24, 20), bearBellyMat);
+  belly.scale.set(0.88, 1.06, 0.62);
+  belly.position.set(0, -0.18, 0.42);
+  body.add(belly);
+
+  // Sturdy bear legs (lower base)
+  for (const s of [-1, 1]) {
+    const leg = new THREE.Mesh(new THREE.CapsuleGeometry(0.32, 0.85, 8, 12), bearFur);
+    leg.position.set(s * 0.48, -1.15, 0.05);
+    leg.castShadow = true;
+    body.add(leg);
+  }
+
+  // --- HUGE EXPRESSIVE BEAR HEAD + PROMINENT GLASSES ---
+  const headPivot = new THREE.Group();
+  headPivot.position.set(0, 1.18, 0.22);
+  body.add(headPivot);
+
+  const cranium = new THREE.Mesh(new THREE.SphereGeometry(0.66, 26, 20), bearFur);
+  cranium.scale.set(1.08, 0.98, 1.02);
+  cranium.position.y = 0.34;
+  cranium.castShadow = true;
+  cranium.receiveShadow = true;
+  headPivot.add(cranium);
+
+  // Plush bear cheeks
+  for (const s of [-1, 1]) {
+    const ch = new THREE.Mesh(new THREE.SphereGeometry(0.34, 16, 14), bearFur);
+    ch.position.set(s * 0.44, 0.16, 0.16);
+    ch.scale.set(1.05, 0.88, 0.85);
+    ch.castShadow = true;
+    headPivot.add(ch);
+
+    // Classic round fuzzy bear ears
+    const ear = new THREE.Mesh(new THREE.SphereGeometry(0.21, 16, 12), bearFur);
+    ear.scale.set(1.0, 1.0, 0.58);
+    ear.position.set(s * 0.52, 0.86, -0.02);
+    ear.castShadow = true;
+    headPivot.add(ear);
+    const earIn = new THREE.Mesh(new THREE.SphereGeometry(0.12, 12, 10), bearMuzzleMat);
+    earIn.scale.set(1.0, 1.0, 0.4);
+    earIn.position.set(s * 0.52, 0.86, 0.07);
+    headPivot.add(earIn);
+  }
+
+  // Broad warm-tan muzzle + big wet black nose + gentle calm mouth
+  const muzzle = new THREE.Mesh(new THREE.SphereGeometry(0.34, 20, 16), bearMuzzleMat);
+  muzzle.scale.set(1.08, 0.85, 1.18);
+  muzzle.position.set(0, 0.16, 0.55);
+  muzzle.castShadow = true;
+  headPivot.add(muzzle);
+
+  const bearNose = new THREE.Mesh(new THREE.SphereGeometry(0.135, 18, 14), noseMat);
+  bearNose.scale.set(1.32, 0.86, 0.88);
+  bearNose.position.set(0, 0.25, 0.90);
+  headPivot.add(bearNose);
+
+  // Subtle calm warm mouth line
+  const smileCurve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(-0.18, 0.05, 0.82),
+    new THREE.Vector3(0, 0.01, 0.89),
+    new THREE.Vector3(0.18, 0.05, 0.82)
+  ]);
+  const smileMesh = new THREE.Mesh(
+    new THREE.TubeGeometry(smileCurve, 12, 0.016, 6, false),
+    new THREE.MeshBasicMaterial({ color: '#2b190d' })
+  );
+  headPivot.add(smileMesh);
+
+  // Warm gentle scholarly bear eyes behind the glasses
+  const bScleraMat = new THREE.MeshStandardMaterial({ color: '#f7f3ea', roughness: 0.15 });
+  const bPupilMat = new THREE.MeshBasicMaterial({ color: '#1b1108' });
+  const bCatchMat = new THREE.MeshBasicMaterial({ color: '#ffffff' });
+  for (const s of [-1, 1]) {
+    const eye = new THREE.Mesh(new THREE.SphereGeometry(0.088, 14, 12), bScleraMat);
+    eye.position.set(s * 0.23, 0.44, 0.56);
+    headPivot.add(eye);
+    const pup = new THREE.Mesh(new THREE.SphereGeometry(0.056, 12, 10), bPupilMat);
+    pup.position.set(s * 0.23, 0.44, 0.625);
+    headPivot.add(pup);
+    const ca = new THREE.Mesh(new THREE.SphereGeometry(0.018, 8, 8), bCatchMat);
+    ca.position.set(s * 0.23 + 0.02, 0.46, 0.67);
+    headPivot.add(ca);
+    // Warm furry brow
+    const brow = new THREE.Mesh(new THREE.CapsuleGeometry(0.042, 0.18, 6, 8), bearFur);
+    brow.rotation.z = Math.PI / 2 + s * -0.08;
+    brow.position.set(s * 0.24, 0.61, 0.59);
+    headPivot.add(brow);
+  }
+
+  // --- PROMINENT ROUND GLASSES (Unmistakable!) ---
+  const glassesGroup = new THREE.Group();
+  glassesGroup.position.set(0, 0.44, 0.72);
+  headPivot.add(glassesGroup);
+
+  for (const s of [-1, 1]) {
+    // Bold dark tortoiseshell-brass circular rim
+    const rim = new THREE.Mesh(new THREE.TorusGeometry(0.195, 0.026, 14, 32), frameMat);
+    rim.position.set(s * 0.245, 0, 0);
+    rim.castShadow = true;
+    glassesGroup.add(rim);
+
+    // Subtle inner gold accent rim
+    const goldRim = new THREE.Mesh(new THREE.TorusGeometry(0.182, 0.01, 10, 28), goldTrimMat);
+    goldRim.position.set(s * 0.245, 0, 0.012);
+    glassesGroup.add(goldRim);
+
+    // Transparent glossy glass lens
+    const lens = new THREE.Mesh(new THREE.CircleGeometry(0.185, 28), lensMat);
+    lens.position.set(s * 0.245, 0, 0.005);
+    glassesGroup.add(lens);
+
+    // Crisp diagonal glass catchlight glint streaks so glasses read INSTANTLY!
+    const glint1 = new THREE.Mesh(new THREE.PlaneGeometry(0.045, 0.24), glintMat);
+    glint1.position.set(s * 0.245 - 0.045, 0.02, 0.018);
+    glint1.rotation.z = -0.45;
+    glassesGroup.add(glint1);
+    const glint2 = new THREE.Mesh(new THREE.PlaneGeometry(0.018, 0.20), glintMat);
+    glint2.position.set(s * 0.245 + 0.03, -0.01, 0.018);
+    glint2.rotation.z = -0.45;
+    glassesGroup.add(glint2);
+
+    // Gold temple arm curving back toward the bear's ear
+    const temple = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.014, 0.72, 8), goldTrimMat);
+    temple.rotation.x = Math.PI / 2;
+    temple.position.set(s * 0.44, 0.04, -0.35);
+    temple.rotation.y = s * -0.18;
+    glassesGroup.add(temple);
+  }
+  // Curved brass bridge over the bear's nose
+  const bridge = new THREE.Mesh(new THREE.TorusGeometry(0.07, 0.018, 10, 16, Math.PI), goldTrimMat);
+  bridge.position.set(0, 0.02, 0.01);
+  glassesGroup.add(bridge);
+
+  // --- HUGE ARTICULATED BEAR ARMS ---
+  function makeBearArm(side) {
+    const shoulder = new THREE.Group();
+    shoulder.position.set(side * 0.88, 0.65, 0.14);
+    body.add(shoulder);
+
+    const upper = new THREE.Mesh(new THREE.CapsuleGeometry(0.24, 0.56, 10, 14), bearFur);
+    upper.position.y = -0.34;
+    upper.castShadow = true;
+    shoulder.add(upper);
+
+    const elbow = new THREE.Group();
+    elbow.position.y = -0.68;
+    shoulder.add(elbow);
+
+    const fore = new THREE.Mesh(new THREE.CapsuleGeometry(0.21, 0.52, 10, 14), bearFur);
+    fore.position.y = -0.30;
+    fore.castShadow = true;
+    elbow.add(fore);
+
+    const paw = new THREE.Group();
+    paw.position.y = -0.64;
+    elbow.add(paw);
+
+    const palm = new THREE.Mesh(new THREE.SphereGeometry(0.22, 14, 12), bearFur);
+    palm.scale.set(1.08, 0.76, 1.18);
+    palm.castShadow = true;
+    paw.add(palm);
+
+    const pad = new THREE.Mesh(new THREE.SphereGeometry(0.13, 12, 10), bearMuzzleMat);
+    pad.scale.set(1.05, 0.4, 1.0);
+    pad.position.set(0, -0.09, 0.04);
+    paw.add(pad);
+
+    for (let d = -1.5; d <= 1.5; d += 1) {
+      const toe = new THREE.Mesh(new THREE.SphereGeometry(0.058, 10, 8), bearFur);
+      toe.position.set(d * 0.085, -0.04, 0.19);
+      paw.add(toe);
+      const claw = new THREE.Mesh(new THREE.ConeGeometry(0.02, 0.06, 6), noseMat);
+      claw.position.set(d * 0.085, -0.06, 0.25);
+      claw.rotation.x = Math.PI * 0.62;
+      paw.add(claw);
+    }
+
+    const gripAnchor = new THREE.Group();
+    gripAnchor.position.set(0, -0.08, 0.20);
+    paw.add(gripAnchor);
+
+    return { shoulder, elbow, paw, gripAnchor };
+  }
+  const leftArm = makeBearArm(-1);
+  const rightArm = makeBearArm(1);
+
+  return { root, body, headPivot, glassesGroup, leftArm, rightArm };
+}
+const bear = buildBear();
+
+// ============================================================================
+// 15. HERO CHARACTER 3: THE GOLDEN OCTOPUS SUN + REAL SHATTERED SUN BEHIND BACK!
+// ============================================================================
+const SUN_POS = new THREE.Vector3(10.8, 8.2, -3.5);
+
+// Builds an organically tapered 3D octopus tentacle + rows of pale-cream 3D suction cups!
+function buildOctopusTentacle(points, rStart, rEnd, cupNormalDir, skinMat, cupMat, cupCount = 16) {
+  const group = new THREE.Group();
+  const curve = new THREE.CatmullRomCurve3(points);
+  const segs = 28;
+  const radSegs = 12;
+
+  const positions = [];
+  const uvs = [];
+  const indices = [];
+  const frames = curve.computeFrenetFrames(segs, false);
+
+  for (let i = 0; i <= segs; i++) {
+    const u = i / segs;
+    const pt = curve.getPointAt(u);
+    // Smooth organic muscular taper from base to fine curled tip
+    const rad = lerp(rStart, rEnd, Math.pow(u, 0.82));
+    const N = frames.normals[i];
+    const B = frames.binormals[i];
+    for (let j = 0; j <= radSegs; j++) {
+      const v = j / radSegs;
+      const th = v * Math.PI * 2;
+      const sin = Math.sin(th), cos = Math.cos(th);
+      const vx = pt.x + rad * (cos * N.x + sin * B.x);
+      const vy = pt.y + rad * (cos * N.y + sin * B.y);
+      const vz = pt.z + rad * (cos * N.z + sin * B.z);
+      positions.push(vx, vy, vz);
+      uvs.push(u * 2.5, v);
+    }
+  }
+  for (let i = 0; i < segs; i++) {
+    for (let j = 0; j < radSegs; j++) {
+      const a = i * (radSegs + 1) + j;
+      const b = (i + 1) * (radSegs + 1) + j;
+      const c = (i + 1) * (radSegs + 1) + (j + 1);
+      const d = i * (radSegs + 1) + (j + 1);
+      indices.push(a, b, d, b, c, d);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  const mesh = new THREE.Mesh(geo, skinMat);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  group.add(mesh);
+
+  // Double staggered rows of crisp 3D cream-ivory suction cups via InstancedMesh (super fast 60 FPS!)
+  const cupOuterGeo = new THREE.CylinderGeometry(1.0, 0.78, 0.48, 10);
+  const cupCenterGeo = new THREE.CylinderGeometry(0.62, 0.62, 0.52, 8);
+  const cupInnerMat = new THREE.MeshStandardMaterial({ color: '#c45b14', roughness: 0.55 });
+  const outerInst = new THREE.InstancedMesh(cupOuterGeo, cupMat, cupCount);
+  const innerInst = new THREE.InstancedMesh(cupCenterGeo, cupInnerMat, cupCount);
+  const upVec = new THREE.Vector3(0, 1, 0);
+  const q = new THREE.Quaternion();
+  const mat4 = new THREE.Matrix4();
+  const scVec = new THREE.Vector3();
+
+  for (let k = 0; k < cupCount; k++) {
+    const u = 0.14 + (k / (cupCount - 1)) * 0.76;
+    const pt = curve.getPointAt(u);
+    const tan = curve.getTangentAt(u).normalize();
+    const rad = lerp(rStart, rEnd, Math.pow(u, 0.82));
+    const nDir = cupNormalDir.clone().addScaledVector(tan, -cupNormalDir.dot(tan)).normalize();
+    const sideDir = new THREE.Vector3().crossVectors(tan, nDir).normalize();
+    const stagger = (k % 2 === 0 ? 1 : -1) * rad * 0.36;
+    const cupRad = rad * 0.42;
+
+    const cupPos = pt.clone()
+      .addScaledVector(nDir, rad * 0.84)
+      .addScaledVector(sideDir, stagger);
+    const outDir = nDir.clone().addScaledVector(sideDir, (k % 2 === 0 ? 0.32 : -0.32)).normalize();
+    q.setFromUnitVectors(upVec, outDir);
+    scVec.set(cupRad, cupRad, cupRad);
+
+    mat4.compose(cupPos, q, scVec);
+    outerInst.setMatrixAt(k, mat4);
+
+    cupPos.addScaledVector(outDir, cupRad * 0.08);
+    mat4.compose(cupPos, q, scVec);
+    innerInst.setMatrixAt(k, mat4);
+  }
+  outerInst.instanceMatrix.needsUpdate = true;
+  innerInst.instanceMatrix.needsUpdate = true;
+  group.add(outerInst);
+  group.add(innerInst);
+
+  return group;
+}
+
+function buildOctopusSun() {
+  const root = new THREE.Group();
+  root.position.copy(SUN_POS);
+  outdoorGroup.add(root);
+
+  const octoSkinMat = new THREE.MeshPhysicalMaterial({
+    map: TEX.octopusSkin,
+    bumpMap: TEX.octopusBump,
+    bumpScale: 0.025,
+    roughness: 0.34,
+    metalness: 0.02,
+    clearcoat: 0.48,
+    clearcoatRoughness: 0.25,
+    emissive: '#ff8808',
+    emissiveIntensity: 0.38
+  });
+
+  const suctionCupMat = new THREE.MeshStandardMaterial({
+    color: '#fff1c8',
+    roughness: 0.45,
+    emissive: '#ffd275',
+    emissiveIntensity: 0.16
+  });
+
+  // --- OCTOPUS BODY & HEAD ---
+  const octoBody = new THREE.Group();
+  root.add(octoBody);
+
+  // Classic bulbous octopus mantle/head (tilted gracefully upward-back)
+  const mantle = new THREE.Mesh(new THREE.SphereGeometry(1.18, 32, 24), octoSkinMat);
+  mantle.scale.set(1.06, 1.24, 1.02);
+  mantle.position.set(0, 0.46, -0.10);
+  mantle.rotation.x = -0.22;
+  mantle.castShadow = true;
+  mantle.receiveShadow = true;
+  octoBody.add(mantle);
+
+  // Rounded lower face/tentacle collar hub
+  const headBase = new THREE.Mesh(new THREE.SphereGeometry(0.96, 26, 20), octoSkinMat);
+  headBase.scale.set(1.12, 0.88, 0.96);
+  headBase.position.set(0, -0.18, 0.14);
+  headBase.castShadow = true;
+  octoBody.add(headBase);
+
+  // Cute organic side ear-like mantle flaps / siphons for unmistakable cephalopod silhouette
+  const siphon = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.20, 0.44, 12), octoSkinMat);
+  siphon.position.set(-0.92, -0.28, -0.15);
+  siphon.rotation.z = 1.15;
+  octoBody.add(siphon);
+
+  // --- HUGE EXPRESSIVE OCTOPUS EYES (Authentic horizontal slit pupils + WINK!) ---
+  const eyeAmberMat = new THREE.MeshPhysicalMaterial({
+    color: '#ffdf5e',
+    roughness: 0.08,
+    clearcoat: 1.0,
+    emissive: '#ffb818',
+    emissiveIntensity: 0.28
+  });
+  const pupilBlackMat = new THREE.MeshBasicMaterial({ color: '#140c04' });
+  const eyeGlintMat = new THREE.MeshBasicMaterial({ color: '#ffffff' });
+
+  const octoEyes = [];
+  for (const s of [-1, 1]) {
+    const eg = new THREE.Group();
+    eg.position.set(s * 0.56, 0.06, 0.88);
+    eg.rotation.y = s * 0.34;
+    octoBody.add(eg);
+
+    // Fleshy octopus eye socket bulge
+    const socket = new THREE.Mesh(new THREE.SphereGeometry(0.38, 18, 14), octoSkinMat);
+    socket.scale.set(1.1, 1.04, 0.78);
+    socket.position.z = -0.08;
+    eg.add(socket);
+
+    // Big glossy amber eyeball
+    const ball = new THREE.Mesh(new THREE.SphereGeometry(0.31, 20, 16), eyeAmberMat);
+    ball.scale.set(1.0, 0.96, 0.86);
+    eg.add(ball);
+
+    // Authentic OCTOPUS HORIZONTAL BAR PUPIL!
+    const hPupil = new THREE.Mesh(new THREE.CapsuleGeometry(0.055, 0.24, 6, 10), pupilBlackMat);
+    hPupil.rotation.z = Math.PI / 2;
+    hPupil.position.set(0, 0, 0.255);
+    hPupil.scale.set(1, 1, 0.45);
+    eg.add(hPupil);
+
+    // Bright glossy catchlights
+    const c1 = new THREE.Mesh(new THREE.SphereGeometry(0.058, 10, 8), eyeGlintMat);
+    c1.position.set(0.09, 0.11, 0.265);
+    eg.add(c1);
+    const c2 = new THREE.Mesh(new THREE.SphereGeometry(0.028, 8, 8), eyeGlintMat);
+    c2.position.set(-0.08, -0.07, 0.27);
+    eg.add(c2);
+
+    // Heavy upper & lower articulated fleshy eyelids for a SUPER-READABLE CHEEKY WINK!
+    const upperLid = new THREE.Mesh(
+      new THREE.SphereGeometry(0.345, 18, 12, 0, Math.PI * 2, 0, Math.PI * 0.54),
+      octoSkinMat
+    );
+    upperLid.scale.set(1.03, 1.0, 0.92);
+    upperLid.rotation.x = -1.05; // open
+    eg.add(upperLid);
+
+    const lowerLid = new THREE.Mesh(
+      new THREE.SphereGeometry(0.345, 18, 12, 0, Math.PI * 2, Math.PI * 0.46, Math.PI * 0.54),
+      octoSkinMat
+    );
+    lowerLid.scale.set(1.03, 1.0, 0.92);
+    lowerLid.rotation.x = 0.85; // open
+    eg.add(lowerLid);
+
+    // Crisp dark wink crease arc (pops visible when the eye shuts in a smiling cheeky wink!)
+    const winkArc = new THREE.Mesh(
+      new THREE.TorusGeometry(0.18, 0.028, 8, 18, Math.PI * 0.82),
+      new THREE.MeshBasicMaterial({ color: '#7a2c04' })
+    );
+    winkArc.position.set(0, -0.05, 0.32);
+    winkArc.rotation.z = 0.28;
+    winkArc.visible = false;
+    eg.add(winkArc);
+
+    octoEyes.push({ eg, upperLid, lowerLid, winkArc, side: s });
+  }
+
+  // Cheeky conspiratorial smirk tucked right below the eyes
+  const smirkCurve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(-0.24, -0.34, 0.98),
+    new THREE.Vector3(-0.02, -0.43, 1.05),
+    new THREE.Vector3(0.28, -0.30, 0.97)
+  ]);
+  const octoSmirk = new THREE.Mesh(
+    new THREE.TubeGeometry(smirkCurve, 14, 0.032, 8, false),
+    new THREE.MeshBasicMaterial({ color: '#8f3005' })
+  );
+  octoBody.add(octoSmirk);
+
+  // --- 6 RADIATING SUNBEAM TENTACLES (Look like wavy sun rays from the front, studded with suction cups!) ---
+  const radialTentacles = [];
+  const rayAngles = [
+    0.18,               // Right-up
+    Math.PI * 0.36,     // Upper-right
+    Math.PI * 0.64,     // Upper-left
+    Math.PI - 0.18,     // Left-up
+    Math.PI + 0.36,     // Lower-left
+    -0.36               // Lower-right
+  ];
+  for (let i = 0; i < rayAngles.length; i++) {
+    const a = rayAngles[i];
+    const ca = Math.cos(a), sa = Math.sin(a);
+    const px = -sa, py = ca; // perpendicular wave axis
+    const pivot = new THREE.Group();
+    pivot.position.set(ca * 0.72, sa * 0.62 - 0.05, 0.18);
+    octoBody.add(pivot);
+
+    const waveSign = i % 2 === 0 ? 1 : -1;
+    const pts = [
+      new THREE.Vector3(0, 0, 0),
+      new THREE.Vector3(ca * 0.75 + px * 0.18 * waveSign, sa * 0.75 + py * 0.18 * waveSign, 0.14),
+      new THREE.Vector3(ca * 1.55 - px * 0.24 * waveSign, sa * 1.55 - py * 0.24 * waveSign, 0.06),
+      new THREE.Vector3(ca * 2.28 + px * 0.26 * waveSign, sa * 2.28 + py * 0.26 * waveSign, -0.06),
+      new THREE.Vector3(ca * 2.85 + px * 0.04 * waveSign, sa * 2.85 + py * 0.04 * waveSign, 0.12)
+    ];
+    // Face suction cups slightly forward-and-downward so they read crisply from front & 3/4 angles!
+    const cupDir = new THREE.Vector3(px * 0.35 * waveSign, py * 0.35 * waveSign - 0.25, 0.88).normalize();
+    const tentacle = buildOctopusTentacle(pts, 0.28, 0.045, cupDir, octoSkinMat, suctionCupMat, 16);
+    pivot.add(tentacle);
+    radialTentacles.push({ pivot, baseAngle: a, phase: i * 1.15 });
+  }
+
+  // --- 2 REAR TENTACLES WRAPPED BEHIND ITS BACK HOLDING THE BROKEN REAL SUN! ---
+  const rearTentacleL = new THREE.Group();
+  rearTentacleL.position.set(-0.62, -0.36, -0.15);
+  octoBody.add(rearTentacleL);
+  const rearPtsL = [
+    new THREE.Vector3(0, 0, 0),
+    new THREE.Vector3(-0.72, -0.25, -0.65),
+    new THREE.Vector3(-0.68, 0.08, -1.55),
+    new THREE.Vector3(-0.12, 0.42, -2.05),
+    new THREE.Vector3(0.45, 0.28, -1.92)
+  ];
+  rearTentacleL.add(
+    buildOctopusTentacle(rearPtsL, 0.29, 0.06, new THREE.Vector3(0.45, 0.2, 0.85).normalize(), octoSkinMat, suctionCupMat, 16)
+  );
+
+  const rearTentacleR = new THREE.Group();
+  rearTentacleR.position.set(0.62, -0.38, -0.15);
+  octoBody.add(rearTentacleR);
+  const rearPtsR = [
+    new THREE.Vector3(0, 0, 0),
+    new THREE.Vector3(0.76, -0.32, -0.68),
+    new THREE.Vector3(0.66, -0.58, -1.62),
+    new THREE.Vector3(0.05, -0.78, -2.08),
+    new THREE.Vector3(-0.48, -0.52, -1.86)
+  ];
+  rearTentacleR.add(
+    buildOctopusTentacle(rearPtsR, 0.29, 0.06, new THREE.Vector3(-0.35, 0.65, 0.65).normalize(), octoSkinMat, suctionCupMat, 16)
+  );
+
+  // --- BEHIND ITS BACK: THE REAL SUN, IN PIECES! ---
+  const realSunBrokenGroup = new THREE.Group();
+  realSunBrokenGroup.position.set(0.05, -0.05, -1.92);
+  octoBody.add(realSunBrokenGroup);
+
+  const realSunOuterMat = new THREE.MeshStandardMaterial({
+    map: TEX.realSun,
+    color: '#ff9624',
+    roughness: 0.45,
+    metalness: 0.08,
+    emissive: '#d64500',
+    emissiveIntensity: 0.42,
+    side: THREE.DoubleSide
+  });
+  const realSunCrackMat = new THREE.MeshStandardMaterial({
+    color: '#ffdf38',
+    roughness: 0.25,
+    emissive: '#ff8800',
+    emissiveIntensity: 0.72,
+    side: THREE.DoubleSide
+  });
+  const realSunRayMat = new THREE.MeshStandardMaterial({
+    color: '#ffa812',
+    roughness: 0.35,
+    emissive: '#d94d00',
+    emissiveIntensity: 0.48
+  });
+
+  // 8 thick curved fractured chunks of the shattered REAL sun-sphere!
+  // Crisp blue sky shows cleanly THROUGH the fracture cracks between pieces so "IN PIECES" reads INSTANTLY!
+  const chunkSpecs = [
+    { phi0: 0.0,  phiL: 1.38, th0: 0.18, thL: 0.96, off: [0.30, 0.38, 0.20],   rot: [0.18, 0.14, -0.24] },
+    { phi0: 1.65, phiL: 1.38, th0: 0.20, thL: 0.95, off: [-0.30, 0.38, 0.14],  rot: [-0.16, -0.20, 0.24] },
+    { phi0: 3.25, phiL: 1.36, th0: 0.22, thL: 0.98, off: [-0.34, 0.28, -0.34], rot: [0.24, -0.14, 0.20] },
+    { phi0: 4.82, phiL: 1.30, th0: 0.18, thL: 1.00, off: [0.34, 0.32, -0.30],  rot: [-0.20, 0.18, -0.18] },
+    { phi0: 0.22, phiL: 1.36, th0: 1.35, thL: 1.06, off: [0.34, -0.28, 0.24],  rot: [0.20, -0.18, 0.26] },
+    { phi0: 1.80, phiL: 1.38, th0: 1.32, thL: 1.04, off: [-0.32, -0.26, 0.16], rot: [-0.22, 0.16, -0.24] },
+    { phi0: 3.40, phiL: 1.34, th0: 1.38, thL: 1.04, off: [-0.30, -0.36, -0.34],rot: [0.26, 0.24, 0.16] },
+    { phi0: 4.95, phiL: 1.26, th0: 1.40, thL: 1.04, off: [0.32, -0.44, -0.28], rot: [-0.30, -0.22, -0.24] } // slipping piece!
+  ];
+
+  const brokenSunChunks = [];
+  for (let i = 0; i < chunkSpecs.length; i++) {
+    const sp = chunkSpecs[i];
+    const cg = new THREE.Group();
+    cg.position.set(...sp.off);
+    cg.rotation.set(...sp.rot);
+
+    // Outer fiery curved solar crust shard
+    const outerShell = new THREE.Mesh(
+      new THREE.SphereGeometry(0.92, 12, 10, sp.phi0, sp.phiL, sp.th0, sp.thL),
+      realSunOuterMat
+    );
+    outerShell.castShadow = true;
+    cg.add(outerShell);
+
+    // Glowing thick golden molten inner fracture shell
+    const innerGlow = new THREE.Mesh(
+      new THREE.SphereGeometry(0.80, 10, 8, sp.phi0 + 0.03, sp.phiL - 0.06, sp.th0 + 0.03, sp.thL - 0.06),
+      realSunCrackMat
+    );
+    cg.add(innerGlow);
+
+    // Bold snapped-off triangular golden sunbeam spikes sticking out of the broken sun pieces!
+    const midPhi = sp.phi0 + sp.phiL * 0.5;
+    const midTh = sp.th0 + sp.thL * 0.5;
+    const dir = new THREE.Vector3(
+      Math.sin(midTh) * Math.cos(midPhi),
+      Math.cos(midTh),
+      Math.sin(midTh) * Math.sin(midPhi)
+    ).normalize();
+    const raySpike = new THREE.Mesh(new THREE.ConeGeometry(0.24, 0.72, 4), realSunRayMat);
+    raySpike.position.copy(dir).multiplyScalar(1.22);
+    raySpike.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
+    cg.add(raySpike);
+
+    // Broken glowing dark-rimmed cracked edge rim accents
+    const brokenShardTip = new THREE.Mesh(new THREE.DodecahedronGeometry(0.18, 0), realSunCrackMat);
+    brokenShardTip.position.copy(dir).multiplyScalar(0.68);
+    brokenShardTip.scale.set(1.4, 0.5, 1.1);
+    cg.add(brokenShardTip);
+
+    realSunBrokenGroup.add(cg);
+    brokenSunChunks.push({ group: cg, baseOff: new THREE.Vector3(...sp.off), baseRot: new THREE.Euler(...sp.rot) });
+  }
+
+  // Drifting fiery sparks escaping from the shattered real sun behind its back!
+  const sparkCount = 26;
+  const sparks = [];
+  const sparkGeo = new THREE.SphereGeometry(0.052, 6, 6);
+  const sparkMat = new THREE.MeshBasicMaterial({ color: '#ffd93d' });
+  const rndSp = mulberry32(7701);
+  for (let i = 0; i < sparkCount; i++) {
+    const m = new THREE.Mesh(sparkGeo, sparkMat);
+    realSunBrokenGroup.add(m);
+    sparks.push({
+      mesh: m,
+      ang: rndSp() * Math.PI * 2,
+      elev: (rndSp() - 0.5) * 1.8,
+      rad: 0.75 + rndSp() * 0.95,
+      spd: 0.7 + rndSp() * 1.1,
+      ph: rndSp() * 6.28
+    });
+  }
+
+  // Soft radiant golden solar corona behind the octopus (bright initially, dials down so octopus reads crisp!)
+  const sunCoronaMat = new THREE.SpriteMaterial({
+    map: TEX.softGlow,
+    color: '#ffbe2e',
+    transparent: true,
+    opacity: 0.78,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false
+  });
+  const sunCorona = new THREE.Sprite(sunCoronaMat);
+  sunCorona.scale.set(8.8, 8.8, 1);
+  sunCorona.position.set(0, 0.1, -0.5);
+  root.add(sunCorona);
+
+  // Dazzling initial glare flash sprite (hides identity for the first 0.5s as camera pans to sun, then clears!)
+  const sunGlareMat = new THREE.SpriteMaterial({
+    map: TEX.softGlow,
+    color: '#fff6c8',
+    transparent: true,
+    opacity: 0.0,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false
+  });
+  const sunGlare = new THREE.Sprite(sunGlareMat);
+  sunGlare.scale.set(6.5, 6.5, 1);
+  sunGlare.position.set(0, 0.1, 1.35);
+  root.add(sunGlare);
+
+  // Subtle warm orange aura behind broken real sun (kept low so crisp blue sky shows clearly through cracks!)
+  const brokenSunAura = new THREE.Sprite(
+    new THREE.SpriteMaterial({
+      map: TEX.softGlow,
+      color: '#ff6a00',
+      transparent: true,
+      opacity: 0.22,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false
+    })
+  );
+  brokenSunAura.scale.set(4.2, 4.2, 1);
+  realSunBrokenGroup.add(brokenSunAura);
+
+  return {
+    root,
+    octoBody,
+    octoEyes,
+    radialTentacles,
+    rearTentacleL,
+    rearTentacleR,
+    realSunBrokenGroup,
+    brokenSunChunks,
+    sparks,
+    sunCoronaMat,
+    sunGlareMat
+  };
+}
+const octopusSun = buildOctopusSun();
+
+// ============================================================================
+// 16. MASTER 18-SECOND CHOREOGRAPHY, ANIMATION & CAMERA DIRECTOR
+// ============================================================================
+const tmpVecA = new THREE.Vector3();
+const tmpVecB = new THREE.Vector3();
+const tmpCamPos = new THREE.Vector3();
+const tmpCamLook = new THREE.Vector3();
+const worldTmpPos = new THREE.Vector3();
+const worldTmpQuat = new THREE.Quaternion();
+
+// Attach flower bouquet cleanly to whichever holder owns it at time t
+let currentFlowerParent = scene;
+function attachFlowersTo(parent, pos, rot, scale = 1.0) {
+  if (currentFlowerParent !== parent) {
+    parent.add(flowerBouquet);
+    currentFlowerParent = parent;
+  }
+  flowerBouquet.position.set(pos[0], pos[1], pos[2]);
+  flowerBouquet.rotation.set(rot[0], rot[1], rot[2]);
+  flowerBouquet.scale.setScalar(scale);
+}
+
+// Smooth camera shake offset for the 3 big crashes
+function addCrashShake(vec, elapsed, amp = 0.14) {
+  if (elapsed < 0 || elapsed > 0.55) return;
+  const decay = Math.exp(-elapsed * 8.5);
+  vec.x += Math.sin(elapsed * 68) * amp * decay;
+  vec.y += Math.cos(elapsed * 82) * amp * 0.85 * decay;
+}
+
+// Helper to drive the 6-segment articulated raccoon tail
+function poseTail(baseRotX, baseRotY, baseRotZ, segPitch, segYaw, segRoll, waveAmp = 0, waveFreq = 0, waveTime = 0, phaseStep = 0.55) {
+  raccoon.tailBase.rotation.set(baseRotX, baseRotY, baseRotZ);
+  for (let i = 0; i < raccoon.tailSegments.length; i++) {
+    const seg = raccoon.tailSegments[i];
+    const w = waveAmp * Math.sin(waveTime * waveFreq - i * phaseStep);
+    seg.rotation.set(segPitch, segYaw, segRoll + w);
+  }
+}
+
+// Reset raccoon joint defaults cleanly every frame before applying active beat pose
+function resetRaccoonPose() {
+  // Reset raccoon contact shadow & joints
+  raccoon.contactShadow.visible = false;
+  raccoon.root.visible = true;
+  raccoon.root.scale.setScalar(1);
+  raccoon.root.rotation.set(0, 0, 0);
+  raccoon.bodyPivot.position.set(0, 0.56, 0);
+  raccoon.bodyPivot.rotation.set(0, 0, 0);
+  raccoon.bodyPivot.scale.set(1, 1, 1);
+  raccoon.torsoMesh.scale.set(0.96, 1.18, 0.90);
+  raccoon.headPivot.position.set(0, 0.64, 0.04);
+  raccoon.headPivot.rotation.set(0, 0, 0);
+  raccoon.headPivot.scale.set(1, 1, 1);
+  raccoon.jawPivot.rotation.set(0, 0, 0);
+  raccoon.leftEarPivot.position.set(-0.27, 0.44, 0.01);
+  raccoon.leftEarPivot.rotation.set(0, 0, 0.34);
+  raccoon.leftEarPivot.scale.set(1, 1, 1);
+  raccoon.rightEarPivot.position.set(0.27, 0.44, 0.01);
+  raccoon.rightEarPivot.rotation.set(0, 0, -0.34);
+  raccoon.rightEarPivot.scale.set(1, 1, 1);
+  raccoon.leftArm.shoulder.rotation.set(0, 0, 0);
+  raccoon.leftArm.elbow.rotation.set(0, 0, 0);
+  raccoon.rightArm.shoulder.rotation.set(0, 0, 0);
+  raccoon.rightArm.elbow.rotation.set(0, 0, 0);
+  raccoon.leftLeg.hip.rotation.set(0, 0, 0);
+  raccoon.leftLeg.hip.position.set(-0.19, -0.28, 0.02);
+  raccoon.rightLeg.hip.rotation.set(0, 0, 0);
+  raccoon.rightLeg.hip.position.set(0.19, -0.28, 0.02);
+  raccoon.tailBase.position.set(0, -0.22, -0.28);
+  bellyClockDial.visible = false;
+  bellyClockDial.scale.setScalar(1);
+  raccoon.setMoonGlow(0);
+  for (const e of raccoon.eyes) {
+    e.pupilGroup.position.set(0, 0, 0);
+    e.pupilGroup.rotation.set(0, 0, 0);
+    e.pupil.scale.set(1, 1.04, 0.35);
+    e.upperLid.rotation.x = -0.95; // wide open
+    e.brow.position.y = 0.135;
+  }
+}
+
+function resetBearPose() {
+  bear.root.visible = false;
+  bear.root.scale.setScalar(1.0);
+  bear.root.rotation.set(0, 0, 0);
+  bear.body.rotation.set(0, 0, 0);
+  bear.headPivot.rotation.set(0, 0, 0);
+  bear.leftArm.shoulder.rotation.set(0.15, 0, -0.18);
+  bear.leftArm.elbow.rotation.set(-0.35, 0, 0.12);
+  bear.rightArm.shoulder.rotation.set(0.15, 0, 0.18);
+  bear.rightArm.elbow.rotation.set(-0.35, 0, -0.12);
+}
+
+// Evaluate complete scene state deterministically at loop timestamp t in [0, 18)
+function updateScene(rawT) {
+  const t = ((rawT % LOOP_DURATION) + LOOP_DURATION) % LOOP_DURATION;
+  const isIndoor = t < 8.20;
+
+  indoorGroup.visible = isIndoor;
+  outdoorGroup.visible = !isIndoor;
+  resetRaccoonPose();
+  resetBearPose();
+
+  // Ambient dust motes animation indoors
+  if (isIndoor) {
+    const posArr = dustGeo.attributes.position.array;
+    for (let i = 0; i < dustCount; i++) {
+      const d = dustBase[i];
+      posArr[i * 3] = d.x + Math.sin(t * d.spd + d.ph) * 0.18;
+      posArr[i * 3 + 1] = d.y + Math.cos(t * d.spd * 0.8 + d.ph) * 0.14;
+      posArr[i * 3 + 2] = d.z;
+    }
+    dustGeo.attributes.position.needsUpdate = true;
+  }
+
+  // ==========================================================================
+  // ACT 1 & 2: INDOOR SUNNY YELLOW ROOM (t = 0.00s -> 8.20s)
+  // ==========================================================================
+  if (isIndoor) {
+    scene.background.set('#ecc242');
+    hemiLight.color.set('#cde6ff');
+    hemiLight.groundColor.set('#a86e20');
+    hemiLight.intensity = 0.50;
+    keyLight.color.set('#ffefd0');
+    keyLight.intensity = 3.45;
+    keyLight.position.set(-5.8, 8.6, 5.4);
+    keyLight.target.position.set(0.6, 1.8, -1.2);
+    keyLight.target.updateMatrixWorld();
+    rimLight.color.set('#ffd994');
+    rimLight.intensity = 1.45;
+    fillLight.intensity = 0.24;
+    sunPointLight.intensity = 0;
+
+    // --- CRASH #1: VASE SHATTERS (t = 0.10s) ---
+    const vaseCrashT = t - 0.10;
+    intactVase.visible = vaseCrashT < 0;
+    if (intactVase.visible) {
+      intactVase.rotation.z = -smoothstep(0, 0.10, t) * 0.25;
+    }
+    vaseDebris.update(vaseCrashT);
+    vaseDust.update(vaseCrashT, tmpVecA.set(0, TABLE_Y + 0.45, -1.15));
+    const puddleGrow = easeOutCubic(clamp(vaseCrashT / 0.85, 0, 1));
+    waterPuddle.visible = vaseCrashT >= 0;
+    waterPuddle.scale.set(0.01 + puddleGrow * 1.1, 0.01 + puddleGrow * 0.82, 1);
+
+    // --- CRASH #2: GRANDFATHER CLOCK SHATTERS (t = 4.35s) ---
+    const clkCrashT = t - 4.35;
+    intactClock.visible = clkCrashT < 0;
+    brokenClockBase.visible = clkCrashT >= 0;
+    if (intactClock.visible) {
+      clkPendPivot.rotation.z = Math.sin(t * 3.8) * 0.18;
+      // Violent lurch on tail impact right before shattering (t = 4.18 -> 4.35)
+      const hitU = smoothstep(4.18, 4.35, t);
+      intactClock.rotation.z = -hitU * 0.34;
+      intactClock.position.x = CLOCK_POS.x + hitU * 0.22;
+    } else {
+      intactClock.rotation.z = 0;
+      intactClock.position.x = CLOCK_POS.x;
+    }
+    clockDebris.update(clkCrashT);
+    clockDust.update(clkCrashT, tmpVecA.set(CLOCK_POS.x, 1.4, CLOCK_POS.z));
+
+    // ========================================================================
+    // BEAT 1A (0.00 -> 1.95s): CRASH! RACCOON STANDS IN AS VASE!
+    // Paws on hips like handles, mouth open, frozen big-eyed face fills half screen!
+    // ========================================================================
+    if (t < 3.90) {
+      // Hop onto vase spot right after crash (0.00 -> 0.52s)
+      const hopU = easeOutBack(clamp((t - 0.06) / 0.48, 0, 1));
+      const rx = lerp(-1.35, 0.0, clamp(hopU, 0, 1.05));
+      const hopArc = Math.sin(clamp((t - 0.06) / 0.48, 0, 1) * Math.PI) * 0.52;
+      raccoon.root.position.set(rx, TABLE_Y + hopArc, -1.18);
+      raccoon.contactShadow.visible = t >= 0.45;
+
+      // Subtle squash & stretch landing bounce
+      if (t >= 0.48 && t < 0.78) {
+        const sU = (t - 0.48) / 0.30;
+        const squash = Math.sin(sU * Math.PI) * 0.14 * (1 - sU);
+        raccoon.bodyPivot.scale.set(1 + squash, 1 - squash, 1 + squash);
+      }
+
+      // VASE POSE: Paws firmly on hips like amphora vase handles!
+      const poseU = easeOutCubic(clamp((t - 0.36) / 0.30, 0, 1));
+      raccoon.leftArm.shoulder.rotation.set(0.08 * poseU, 0, -0.96 * poseU);
+      raccoon.leftArm.elbow.rotation.set(0.14 * poseU, 0, 1.74 * poseU);
+      raccoon.rightArm.shoulder.rotation.set(0.08 * poseU, 0, 0.96 * poseU);
+      raccoon.rightArm.elbow.rotation.set(0.14 * poseU, 0, -1.74 * poseU);
+
+      // Mouth wide open (like vase opening!), frozen huge wide-eyed panic!
+      const mouthOpen = easeOutCubic(clamp((t - 0.38) / 0.25, 0, 1));
+      raccoon.jawPivot.rotation.x = 0.65 * mouthOpen;
+      raccoon.headPivot.rotation.x = -0.10 * mouthOpen;
+
+      // Tiny nervous panic micro-tremble + shrunken panicked pupils
+      const tremble = t > 0.65 ? Math.sin(t * 58) * 0.008 : 0;
+      raccoon.headPivot.rotation.z = tremble;
+      for (const e of raccoon.eyes) {
+        e.pupil.scale.set(0.70, 0.74, 0.35);
+        e.brow.position.y = 0.168; // raised high in shock
+        const glanceX = smoothstep(2.05, 2.45, t) * -0.022;
+        const glanceY = smoothstep(2.15, 2.75, t) * 0.018;
+        e.pupilGroup.position.set(glanceX, glanceY, 0);
+      }
+
+      // Ringed tail curled nervously behind back during vase pose
+      poseTail(1.35, 0.15, 0.32, 0.14, 0, 0.18, 0.06, 8.0, t);
+
+      // Flower bouquet before bear picks it up (0.0 -> 1.95s): tossed onto left side of table
+      if (t < 1.95) {
+        const dropU = easeOutCubic(clamp(t / 0.45, 0, 1));
+        attachFlowersTo(
+          indoorGroup,
+          [lerp(-0.2, -0.92, dropU), TABLE_Y + 0.08 + Math.sin(dropU * Math.PI) * 0.55, -0.92],
+          [1.35, 0.35, 0.62],
+          0.88
+        );
+      }
+
+      // ======================================================================
+      // BEAT 1B (1.95 -> 3.90s): HUGE BEAR IN GLASSES PUTS FLOWERS IN ITS MOUTH!
+      // ======================================================================
+      if (t >= 1.85) {
+        bear.root.visible = true;
+        bear.root.scale.setScalar(1.14);
+        const enterU = easeOutCubic(clamp((t - 1.85) / 0.55, 0, 1));
+        bear.root.position.set(lerp(-2.75, -1.24, enterU), 0.22, -1.55);
+        bear.root.rotation.y = lerp(0.85, 0.48, enterU);
+
+        // Bear gently leans down, looking calmly through his gleaming round glasses at the "vase"
+        const leanU = smoothstep(2.10, 2.90, t) * (1 - smoothstep(3.25, 3.85, t) * 0.40);
+        bear.headPivot.rotation.set(0.22 * leanU, 0.18 * leanU, -0.05 * leanU);
+
+        // Bear's giant right arm smoothly brings colorful bouquet from above-left directly into raccoon's open mouth!
+        if (t < 2.95) {
+          const liftU = easeInOutCubic(clamp((t - 1.95) / 0.45, 0, 1));
+          const insertU = easeInOutCubic(clamp((t - 2.38) / 0.57, 0, 1));
+          bear.rightArm.shoulder.rotation.set(
+            lerp(-0.65, -1.35, liftU) + insertU * 0.32,
+            0.08,
+            lerp(0.25, -0.22, insertU)
+          );
+          bear.rightArm.elbow.rotation.set(
+            lerp(-0.55, -0.85, liftU) + insertU * 0.32,
+            0,
+            -0.20 * insertU
+          );
+          // Hold bouquet by lower stems so colorful blooms project brightly UP & OUT above the paw!
+          attachFlowersTo(bear.rightArm.gripAnchor, [0.06, 0.18, 0.18], [0.55, 0.15, -0.25], 0.88);
+        } else {
+          // Flowers now jammed cleanly into the raccoon's wide-open mouth, fanning forward-outward BELOW its big panicked eyes!
+          const settleU = easeOutBack(clamp((t - 2.95) / 0.25, 0, 1));
+          attachFlowersTo(
+            raccoon.mouthFlowerAnchor,
+            [0, -0.02 + (1 - settleU) * 0.16, 0.04],
+            [0.08, 0, 0],
+            0.80
+          );
+          // Bear withdraws paw cleanly back beside chest & gently nudges his glasses!
+          const withdrawU = easeInOutCubic(clamp((t - 2.95) / 0.55, 0, 1));
+          bear.rightArm.shoulder.rotation.set(lerp(-1.03, -0.45, withdrawU), 0.1, lerp(-0.22, 0.18, withdrawU));
+          bear.rightArm.elbow.rotation.set(lerp(-0.53, -0.85, withdrawU), 0, 0);
+          // Raccoon eyes widen even MORE from flowers tickling its tongue!
+          const gagU = smoothstep(2.95, 3.35, t);
+          raccoon.headPivot.rotation.z = Math.sin(t * 70) * 0.02 * gagU;
+          for (const e of raccoon.eyes) {
+            e.pupil.scale.set(0.56, 0.60, 0.35);
+          }
+        }
+      }
+
+      // --- CAMERA FOR ACT 1 ---
+      // 0.00 -> 1.85s: Hero tight portrait shot — raccoon's frozen big-eyed face fills HALF the tall sunny picture
+      // with BOTH curved paws-on-hips amphora vase handles & porcelain shards cleanly inside frame!
+      // 1.85 -> 3.90s: Smooth pull-back to frame BOTH the huge bear in glasses AND the frozen raccoon receiving flowers!
+      const pullU = easeInOutCubic(clamp((t - 1.82) / 0.68, 0, 1));
+      tmpCamPos.set(
+        lerp(0.0, -0.42, pullU),
+        lerp(2.42, 2.75, pullU),
+        lerp(1.82, 3.68, pullU)
+      );
+      tmpCamLook.set(
+        lerp(0.0, -0.42, pullU),
+        lerp(2.38, 2.70, pullU),
+        -1.18
+      );
+      addCrashShake(tmpCamPos, vaseCrashT, 0.16);
+    }
+
+    // ========================================================================
+    // BEAT 2A (3.90 -> 4.95s): CRASH #2! TAIL WHIPS INTO GRANDFATHER CLOCK!
+    // ========================================================================
+    else if (t < 4.95) {
+      // Flowers remain cleanly in raccoon's mouth (below eyes)!
+      attachFlowersTo(raccoon.mouthFlowerAnchor, [0, -0.02, 0.04], [0.08, 0, 0], 0.78);
+      raccoon.jawPivot.rotation.x = 0.58;
+
+      // Bear stands on left, startled & turning head toward the clock crash!
+      bear.root.visible = true;
+      bear.root.scale.setScalar(1.14);
+      bear.root.position.set(-1.24, 0.22, -1.55);
+      bear.root.rotation.y = lerp(0.48, 0.72, smoothstep(4.25, 4.85, t));
+      bear.headPivot.rotation.set(0.08, lerp(0.12, -0.35, smoothstep(4.25, 4.75, t)), 0);
+
+      if (t < 4.52) {
+        // Raccoon on console table whips its long ringed tail hard right -> SMACK!
+        raccoon.root.position.set(0.05, TABLE_Y, -1.18);
+        raccoon.contactShadow.visible = true;
+        const windUp = smoothstep(3.90, 4.10, t);
+        const whip = easeOutCubic(clamp((t - 4.10) / 0.18, 0, 1));
+        raccoon.bodyPivot.rotation.y = lerp(0, -0.55, windUp) + whip * 1.15;
+        raccoon.leftArm.shoulder.rotation.set(-0.4, 0, -0.8 - whip * 0.6);
+        raccoon.rightArm.shoulder.rotation.set(-0.4, 0, 0.8 + whip * 0.6);
+        const tailSwingZ = lerp(-0.6, 1.55, whip);
+        poseTail(0.15, 0, tailSwingZ, 0, 0, 0.12 * whip);
+      } else {
+        // Rapid scramble leap from table onto ruined clock spot (4.52 -> 4.95s)!
+        const leapU = easeInOutCubic(clamp((t - 4.52) / 0.43, 0, 1));
+        raccoon.root.position.set(
+          lerp(0.05, CLOCK_POS.x, leapU),
+          lerp(TABLE_Y, 0.88, leapU) + Math.sin(leapU * Math.PI) * 0.95,
+          lerp(-1.18, CLOCK_POS.z + 0.08, leapU)
+        );
+        raccoon.bodyPivot.rotation.z = Math.sin(leapU * Math.PI) * -0.45;
+        raccoon.leftArm.shoulder.rotation.set(-1.6, 0, -0.5);
+        raccoon.rightArm.shoulder.rotation.set(-1.6, 0, 0.5);
+        poseTail(0.4, 0, 0.3, 0.1, 0, 0.12);
+      }
+
+      // Camera pans cleanly right to showcase the grandfather clock explosion!
+      const panU = easeInOutCubic(clamp((t - 3.90) / 0.45, 0, 1));
+      tmpCamPos.set(lerp(-0.42, 1.25, panU), lerp(2.75, 2.15, panU), lerp(3.68, 4.45, panU));
+      tmpCamLook.set(lerp(-0.42, 1.28, panU), lerp(2.70, 1.85, panU), -1.25);
+      addCrashShake(tmpCamPos, clkCrashT, 0.22);
+    }
+
+    // ========================================================================
+    // BEAT 2B (4.95 -> 8.20s): DIAL ON BELLY, TAIL AS PENDULUM, BEAR WINDS EAR!
+    // ========================================================================
+    else {
+      // Flowers still sticking forward-outward from raccoon's open mouth (eyes 100% clear!)
+      attachFlowersTo(raccoon.mouthFlowerAnchor, [0, -0.02, 0.04], [0.08, 0, 0], 0.74);
+      raccoon.jawPivot.rotation.x = 0.58;
+
+      // Raccoon stands rigidly atop the splintered clock plinth, pretending to be the clock!
+      const launchU = clamp((t - 7.78) / 0.42, 0, 1);
+      const launchY = launchU * launchU * 6.8;
+      raccoon.root.position.set(
+        CLOCK_POS.x + launchU * 1.4,
+        0.92 + launchY,
+        CLOCK_POS.z + 0.12
+      );
+      raccoon.root.rotation.y = launchU * Math.PI * 5.0; // overwound spin-out launch!
+
+      // Rigid upright clock posture — arms pressed at sides, legs splayed cleanly wide so tail pendulum swings unobstructed!
+      raccoon.leftArm.shoulder.rotation.set(0.05, 0, -0.14);
+      raccoon.leftArm.elbow.rotation.set(-0.22, 0, 0.12);
+      raccoon.rightArm.shoulder.rotation.set(0.05, 0, 0.14);
+      raccoon.rightArm.elbow.rotation.set(-0.22, 0, -0.12);
+      raccoon.leftLeg.hip.position.set(-0.28, -0.26, -0.04);
+      raccoon.leftLeg.hip.rotation.z = -0.16;
+      raccoon.rightLeg.hip.position.set(0.28, -0.26, -0.04);
+      raccoon.rightLeg.hip.rotation.z = 0.16;
+
+      // Roman-numeral clock dial pops right onto the raccoon's round belly!
+      const dialPop = easeOutBack(clamp((t - 4.95) / 0.28, 0, 1));
+      bellyClockDial.visible = true;
+      bellyClockDial.scale.setScalar(dialPop * 1.04);
+
+      // Winding phase: t = 6.30 -> 7.78s!
+      const windU = clamp((t - 6.30) / 1.48, 0, 1);
+      const isWinding = t >= 6.30 && t < 7.78;
+      const windTurns = windU * 3.8 * Math.PI * 2;
+
+      // Clock hands tick gently at first, then SPIN WILDLY as bear winds the ear!
+      const baseTick = (t - 4.95) * 0.9;
+      const spinBonus = windU * windU * 26.0;
+      bellyClockDial.userData.minPivot.rotation.z = -(baseTick + spinBonus);
+      bellyClockDial.userData.hourPivot.rotation.z = -(baseTick * 0.12 + spinBonus * 0.18);
+
+      // PENDULUM TAIL: hangs straight down beneath belly dial and swings boldly side to side!
+      raccoon.tailBase.position.set(0, -0.26, 0.04);
+      const pendFreq = 5.4 + windU * 4.2;
+      const pendAmp = 0.56 + windU * 0.26;
+      const pendPhase = (t - 4.95) * pendFreq + 0.65;
+      const baseSwing = Math.sin(pendPhase) * pendAmp;
+      poseTail(0.04, 0, baseSwing, 0, 0, 0, 0.10 + windU * 0.06, pendFreq, t - 4.95 + 0.12, 0.40);
+
+      // Bear steps beside raccoon-clock and WINDS IT UP BY ITS LEFT EAR (direct paw-on-ear contact, glasses fully framed!)
+      bear.root.visible = true;
+      bear.root.scale.setScalar(1.08);
+      const bearStepU = easeInOutCubic(clamp((t - 5.55) / 0.72, 0, 1));
+      bear.root.position.set(lerp(-0.55, 0.45, bearStepU), -0.34, CLOCK_POS.z - 0.10);
+      bear.root.rotation.y = lerp(0.85, 0.48, bearStepU);
+      bear.headPivot.rotation.set(0.24, 0.22, -0.05 * bearStepU);
+
+      if (t >= 5.95) {
+        const reachU = easeInOutCubic(clamp((t - 5.95) / 0.35, 0, 1));
+        const crankX = isWinding ? Math.cos(windTurns) * 0.16 : 0;
+        const crankY = isWinding ? Math.sin(windTurns) * 0.16 : 0;
+
+        // Precision pose: bear's huge right paw lands directly ON raccoon's viewer-left ear tip (y ≈ 2.55)
+        // and cranks it in clear visible circles while raccoon's eyes, flowers & belly dial stay 100% unobstructed!
+        bear.rightArm.shoulder.rotation.set(
+          lerp(0.15, -1.62, reachU) + crankY * 0.42,
+          0.10 * reachU,
+          lerp(0.18, 0.28, reachU) + crankX * 0.36
+        );
+        bear.rightArm.elbow.rotation.set(
+          lerp(-0.35, -0.68, reachU) - crankY * 0.48,
+          0,
+          -0.28 * reachU + crankX * 0.26
+        );
+
+        // Raccoon's ear directly inside the bear's pinching paw visibly twists, pulls, and cranks in circles!
+        if (isWinding) {
+          raccoon.rightEarPivot.position.set(
+            0.29 + Math.cos(windTurns) * 0.08,
+            0.48 + Math.sin(windTurns) * 0.08,
+            0.03
+          );
+          raccoon.rightEarPivot.rotation.set(
+            Math.sin(windTurns) * 0.72,
+            Math.cos(windTurns) * 0.62,
+            -0.55 + Math.sin(windTurns) * 0.85
+          );
+          raccoon.rightEarPivot.scale.set(1.05, 1.42, 1.05);
+          raccoon.headPivot.rotation.z = -0.14 + Math.sin(windTurns) * 0.09;
+          raccoon.eyes[0].pupilGroup.position.set(0.034, 0.018, 0);
+          raccoon.eyes[1].pupilGroup.position.set(-0.034, -0.012, 0);
+          for (const e of raccoon.eyes) e.pupil.scale.set(0.60, 0.64, 0.35);
+        }
+      }
+
+      // Camera framing for Clock & Ear-Winding: frames full spectacled bear head + ear-winding paw + belly dial + pendulum tail!
+      const zoomWindU = easeInOutCubic(clamp((t - 5.90) / 0.55, 0, 1));
+      const focusClockU = easeInOutCubic(clamp((t - 4.95) / 0.45, 0, 1));
+      tmpCamPos.set(
+        lerp(lerp(1.25, 1.88, focusClockU), 1.30, zoomWindU),
+        lerp(lerp(2.15, 1.72, focusClockU), 1.98, zoomWindU),
+        lerp(lerp(4.45, 2.85, focusClockU), 3.68, zoomWindU)
+      );
+      tmpCamLook.set(
+        lerp(lerp(1.28, 1.88, focusClockU), 1.34, zoomWindU),
+        lerp(lerp(1.85, 1.62, focusClockU), 1.92, zoomWindU),
+        CLOCK_POS.z + 0.12
+      );
+      tmpCamLook.y += launchU * 2.2;
+    }
+  }
+
+  // ==========================================================================
+  // ACT 3 & 4: TERRACOTTA ROOF, PALE MOON CRASH, ROUND RACCOON & OCTOPUS SUN!
+  // (t = 8.20s -> 18.00s)
+  // ==========================================================================
+  else {
+    scene.background.set('#287ce4');
+    hemiLight.color.set('#b8e0ff');
+    hemiLight.groundColor.set('#965632');
+    hemiLight.intensity = 0.62;
+    keyLight.color.set('#fff3d4');
+    keyLight.intensity = 3.15;
+    keyLight.position.set(10.0, 15.0, 9.0);
+    rimLight.color.set('#d8ecff');
+    rimLight.intensity = 1.35;
+    fillLight.intensity = 0.25;
+
+    // Gentle cloud drift across the blue sky
+    for (let i = 0; i < cloudsGroup.children.length; i++) {
+      cloudsGroup.children[i].position.x = cloudConfigs[i].p[0] + Math.sin(t * 0.15 + i) * 0.9;
+    }
+
+    // Loose clattering terracotta roof tiles triggered during scramble
+    roofTileDebris.update(t - 8.45);
+
+    // Moon crash timing: t = 10.65s!
+    const moonCrashT = t - 10.65;
+    paleMoonGroup.visible = moonCrashT < 0;
+    moonCrackGroup.visible = t >= 10.35 && t < 10.65;
+    if (paleMoonGroup.visible) {
+      const shudder = t >= 10.22 ? Math.sin(t * 85) * 0.08 * smoothstep(10.22, 10.65, t) : 0;
+      paleMoonGroup.position.set(MOON_POS.x + shudder, MOON_POS.y - shudder * 0.5, MOON_POS.z);
+    }
+    moonDebris.update(moonCrashT);
+    moonDust.update(moonCrashT, MOON_POS);
+
+    // Subtle glowing pale moon halo behind the curled round raccoon (shifted slightly lower for clean sky framing!)
+    const RMOON_Y = MOON_POS.y - 0.55;
+    const moonGlowU = smoothstep(11.10, 11.60, t);
+    raccoonMoonHalo.position.set(MOON_POS.x - 0.25, RMOON_Y, MOON_POS.z - 0.2);
+    raccoonMoonHalo.material.opacity = moonGlowU * 0.68;
+
+    // --- ANIMATE GOLDEN OCTOPUS SUN + BROKEN REAL SUN BEHIND ITS BACK ---
+    octopusSun.root.rotation.set(0.06, -0.36, Math.sin(t * 1.4) * 0.03);
+    for (let i = 0; i < octopusSun.radialTentacles.length; i++) {
+      const rt = octopusSun.radialTentacles[i];
+      const winkBoost = smoothstep(14.1, 14.7, t) * 0.06;
+      rt.pivot.rotation.z = Math.sin(t * 2.4 + rt.phase) * (0.045 + winkBoost);
+      rt.pivot.rotation.x = Math.cos(t * 1.8 + rt.phase) * 0.035;
+    }
+
+    // Dazzling sun glare flashes briefly on approach (t = 13.1 -> 13.95s) then parts cleanly
+    const glareFade = (1 - smoothstep(13.45, 14.08, t)) * smoothstep(12.8, 13.3, t);
+    octopusSun.sunGlareMat.opacity = glareFade * 0.92;
+    octopusSun.sunCoronaMat.opacity = lerp(0.82, 0.34, smoothstep(13.5, 14.4, t));
+
+    // CHEEKY CONSPIRATORIAL WINK AT THE RACCOON! (t = 14.25s -> 17.5s, stays winking through orbit!)
+    const winkAmt = smoothstep(14.25, 14.58, t) * (1 - smoothstep(16.85, 17.35, t) * 0.35);
+    const winkEye = octopusSun.octoEyes[1];
+    winkEye.upperLid.rotation.x = lerp(-1.05, 0.14, winkAmt);
+    winkEye.lowerLid.rotation.x = lerp(0.85, -0.10, winkAmt);
+    winkEye.winkArc.visible = winkAmt > 0.65;
+    octopusSun.octoBody.rotation.z = -winkAmt * 0.09;
+    octopusSun.octoBody.rotation.x = winkAmt * 0.05;
+
+    // Broken Real Sun chunks behind its back: Chunk #7 slips and gets caught by rear suction-cupped tentacle!
+    const slipCycle = smoothstep(15.55, 16.05, t) * (1 - easeOutBack(clamp((t - 16.05) / 0.45, 0, 1)));
+    for (let i = 0; i < octopusSun.brokenSunChunks.length; i++) {
+      const ch = octopusSun.brokenSunChunks[i];
+      const bob = Math.sin(t * 2.8 + i * 1.1) * 0.025;
+      ch.group.position.set(
+        ch.baseOff.x,
+        ch.baseOff.y + bob - (i === 7 ? slipCycle * 0.56 : 0),
+        ch.baseOff.z - (i === 7 ? slipCycle * 0.22 : 0)
+      );
+      ch.group.rotation.set(
+        ch.baseRot.x + (i === 7 ? slipCycle * 0.42 : 0),
+        ch.baseRot.y,
+        ch.baseRot.z - (i === 7 ? slipCycle * 0.35 : 0)
+      );
+    }
+    const catchJerk = Math.sin(clamp((t - 15.95) / 0.45, 0, 1) * Math.PI);
+    octopusSun.rearTentacleR.rotation.x = -slipCycle * 0.18 + catchJerk * 0.32;
+    octopusSun.rearTentacleR.rotation.z = catchJerk * 0.18;
+    octopusSun.rearTentacleL.rotation.z = Math.sin(t * 2.1) * 0.05;
+
+    for (const sp of octopusSun.sparks) {
+      const a = sp.ang + t * sp.spd;
+      const pulse = 0.65 + 0.35 * Math.sin(t * 5.2 + sp.ph);
+      sp.mesh.position.set(
+        Math.cos(a) * sp.rad,
+        sp.elev + Math.sin(t * 2.2 + sp.ph) * 0.28,
+        Math.sin(a) * sp.rad * 0.8
+      );
+      sp.mesh.scale.setScalar(pulse);
+    }
+
+    sunPointLight.position.copy(SUN_POS).add(tmpVecA.set(0, 0.2, -1.8));
+    sunPointLight.intensity = lerp(1.5, 4.2, smoothstep(13.0, 14.8, t));
+
+    // Flowers STILL proudly in the raccoon's mouth (clear of eyes!)
+    attachFlowersTo(raccoon.mouthFlowerAnchor, [0, -0.02, 0.04], [0.10, 0, 0], 0.82);
+    raccoon.jawPivot.rotation.x = 0.58;
+
+    // ========================================================================
+    // BEAT 3A (8.20 -> 9.75s): IT FLEES OVER THE TERRACOTTA ROOF!
+    // ========================================================================
+    if (t < 9.75) {
+      const runU = clamp((t - 8.20) / 1.55, 0, 1);
+      const rx = lerp(-2.15, 1.18, runU);
+      const ry = roofSurfaceY(rx) + 0.08 + Math.abs(Math.sin(t * 16.5)) * 0.22;
+      raccoon.root.position.set(rx, ry, -0.78);
+      raccoon.root.rotation.set(0, Math.PI * 0.42, ROOF_SLOPE - 0.18);
+
+      const stride = Math.sin(t * 16.5);
+      raccoon.leftLeg.hip.rotation.x = stride * 1.05;
+      raccoon.rightLeg.hip.rotation.x = -stride * 1.05;
+      raccoon.leftArm.shoulder.rotation.set(-0.9 - stride * 0.85, 0, -0.28);
+      raccoon.leftArm.elbow.rotation.set(-0.65, 0, 0);
+      raccoon.rightArm.shoulder.rotation.set(-0.9 + stride * 0.85, 0, 0.28);
+      raccoon.rightArm.elbow.rotation.set(-0.65, 0, 0);
+      raccoon.headPivot.rotation.set(-0.22, -0.25, 0);
+      poseTail(1.35, 0, 0, 0.05, 0, 0, 0.12, 16.5, t, 0.5);
+
+      // Bear leans out of attic dormer window below looking up through his glasses!
+      bear.root.visible = true;
+      bear.root.scale.setScalar(0.95);
+      bear.root.position.set(-1.35, 1.08, -0.20);
+      bear.root.rotation.y = 0.58;
+      bear.headPivot.rotation.set(-0.32 - runU * 0.25, -0.25 * runU, 0);
+
+      keyLight.target.position.set(rx, ry, -0.8);
+      keyLight.target.updateMatrixWorld();
+
+      // Wider dynamic portrait tracking shot showing dormer bear + scrambling raccoon + tumbling terracotta tiles!
+      tmpCamPos.set(lerp(-0.95, 0.65, runU), lerp(3.45, 4.75, runU), lerp(5.10, 5.55, runU));
+      tmpCamLook.set(lerp(-0.95, 0.65, runU), lerp(3.15, 4.25, runU), -1.0);
+    }
+
+    // ========================================================================
+    // BEAT 3B (9.75 -> 11.15s): SLIPS, GRABS THE PALE MOON, CRASH #3!
+    // ========================================================================
+    else if (t < 11.15) {
+      bear.root.visible = true;
+      bear.root.scale.setScalar(0.95);
+      bear.root.position.set(-1.35, 1.08, -0.20);
+      bear.root.rotation.y = 0.62;
+      bear.headPivot.rotation.set(-0.62, -0.28, 0);
+
+      if (t < 10.22) {
+        // SLIP off terracotta peak and soar up toward the pale moon's lower rim!
+        const flyU = easeOutCubic(clamp((t - 9.75) / 0.47, 0, 1));
+        const rx = lerp(1.18, MOON_POS.x - 0.12, flyU);
+        const ry = lerp(roofSurfaceY(1.18) + 0.15, MOON_POS.y - 1.98, flyU) + Math.sin(flyU * Math.PI) * 0.65;
+        const rz = lerp(-0.78, MOON_POS.z + 0.85, flyU);
+        raccoon.root.position.set(rx, ry, rz);
+        raccoon.root.rotation.set(0, lerp(1.3, 0.12, flyU), lerp(0.55, -0.14, flyU));
+        raccoon.leftArm.shoulder.rotation.set(-2.75, 0, -0.32);
+        raccoon.rightArm.shoulder.rotation.set(-2.75, 0, 0.32);
+        raccoon.leftLeg.hip.rotation.x = Math.sin(t * 24) * 0.85;
+        raccoon.rightLeg.hip.rotation.x = -Math.sin(t * 24) * 0.85;
+        poseTail(0.45, 0, 0, 0, 0, 0, 0.18, 22, t);
+      } else if (t < 10.65) {
+        // CLINGING cleanly OUTSIDE the front-bottom rim of the cracking pale cratered moon!
+        const hangSway = Math.sin((t - 10.22) * 26) * 0.10;
+        raccoon.root.position.set(MOON_POS.x - 0.08 + hangSway, MOON_POS.y - 2.02, MOON_POS.z + 0.88);
+        raccoon.root.rotation.set(0, 0.08, hangSway * 1.2);
+        // Arms stretched straight up grabbing the bottom edge of the pale moon!
+        raccoon.leftArm.shoulder.rotation.set(-2.95, 0, -0.38);
+        raccoon.leftArm.elbow.rotation.set(-0.25, 0, 0.2);
+        raccoon.rightArm.shoulder.rotation.set(-2.95, 0, 0.38);
+        raccoon.rightArm.elbow.rotation.set(-0.25, 0, -0.2);
+        raccoon.headPivot.rotation.x = -0.35; // looking up at cracking moon in terror!
+        raccoon.leftLeg.hip.rotation.x = 0.45 + Math.sin(t * 32) * 0.35;
+        raccoon.rightLeg.hip.rotation.x = 0.45 - Math.sin(t * 32) * 0.35;
+        poseTail(0.25, 0, hangSway * 1.6, 0, 0, 0, 0.14, 24, t);
+      } else {
+        // Moon just shattered — raccoon frantically curls into a round ball in place!
+        const curlU = easeOutBack(clamp((t - 10.65) / 0.48, 0, 1));
+        raccoon.root.position.set(
+          lerp(MOON_POS.x - 0.08, MOON_POS.x - 0.25, curlU),
+          lerp(MOON_POS.y - 1.90, RMOON_Y - 0.52, curlU),
+          lerp(MOON_POS.z + 0.78, MOON_POS.z, curlU)
+        );
+        raccoon.bodyPivot.scale.set(lerp(1, 1.38, curlU), lerp(1, 1.05, curlU), lerp(1, 1.28, curlU));
+        raccoon.leftArm.shoulder.rotation.set(-0.6, 0, -0.5);
+        raccoon.rightArm.shoulder.rotation.set(-0.6, 0, 0.5);
+        raccoon.leftLeg.hip.rotation.x = -1.6 * curlU;
+        raccoon.rightLeg.hip.rotation.x = -1.6 * curlU;
+        poseTail(0.85, 0.25, 0.95 * curlU, 0.22, 0.15, 0.38 * curlU);
+      }
+
+      keyLight.target.position.copy(MOON_POS);
+      keyLight.target.updateMatrixWorld();
+
+      const trackMoonU = easeInOutCubic(clamp((t - 9.75) / 0.65, 0, 1));
+      tmpCamPos.set(lerp(0.65, 1.95, trackMoonU), lerp(4.75, 5.95, trackMoonU), lerp(5.55, 5.15, trackMoonU));
+      tmpCamLook.set(lerp(0.65, MOON_POS.x - 0.05, trackMoonU), lerp(4.25, MOON_POS.y - 0.65, trackMoonU), MOON_POS.z);
+      addCrashShake(tmpCamPos, moonCrashT, 0.28);
+    }
+
+    // ========================================================================
+    // BEAT 4A (11.15 -> 13.15s): UP IN THE BLUE SKY SHINES A ROUND RACCOON,
+    // FLOWERS IN ITS MOUTH. THE BEAR NODS.
+    // + BEAT 4B (13.15 -> 18.00s): THE SUN (GOLDEN OCTOPUS!) WINKS & REVEALS
+    // THE REAL SUN IN PIECES BEHIND ITS BACK!
+    // ========================================================================
+    else {
+      // ROUND SHINING RACCOON-MOON floating calmly in the upper blue sky!
+      const floatY = Math.sin(t * 2.1) * 0.06;
+      raccoon.root.position.set(MOON_POS.x - 0.25, RMOON_Y - 0.52 + floatY, MOON_POS.z);
+      raccoon.root.scale.setScalar(1.16);
+      // Plump curled spherical lunar silhouette!
+      raccoon.bodyPivot.scale.set(1.42, 1.06, 1.32);
+      raccoon.torsoMesh.scale.set(1.18, 1.15, 1.12);
+      raccoon.headPivot.position.set(0, 0.44, 0.22);
+      raccoon.headPivot.scale.setScalar(1.06);
+      raccoon.headPivot.rotation.set(0.10, -0.10, 0);
+      // Arms & legs tucked seamlessly into the glowing round moon ball
+      raccoon.leftArm.shoulder.rotation.set(-0.45, 0.35, 0.28);
+      raccoon.leftArm.elbow.rotation.set(-1.35, 0, -0.65);
+      raccoon.rightArm.shoulder.rotation.set(-0.45, -0.35, -0.28);
+      raccoon.rightArm.elbow.rotation.set(-1.35, 0, 0.65);
+      raccoon.leftLeg.hip.position.set(-0.18, -0.18, 0.05);
+      raccoon.leftLeg.hip.rotation.set(-1.85, 0, 0.2);
+      raccoon.rightLeg.hip.position.set(0.18, -0.18, 0.05);
+      raccoon.rightLeg.hip.rotation.set(-1.85, 0, -0.2);
+      // Bushy ringed tail curled snugly around the curved outer rim of the round moon!
+      raccoon.tailBase.position.set(-0.22, -0.28, 0.02);
+      poseTail(0.25, 0.15, 1.08, 0.06, 0.08, 0.34);
+      raccoon.setMoonGlow(1.0);
+      for (const e of raccoon.eyes) {
+        e.pupil.scale.set(0.66, 0.70, 0.35);
+        e.pupilGroup.position.set(smoothstep(12.8, 13.4, t) * 0.032, 0, 0);
+      }
+
+      // HUGE BEAR IN GLASSES standing CLEANLY BEHIND the terracotta roof ridge (zero roof clipping!),
+      // peering upward through his gleaming round glasses & giving ONE SLOW APPROVING NOD!
+      bear.root.visible = true;
+      bear.root.scale.setScalar(1.16);
+      bear.root.position.set(0.75, 1.72, -2.55);
+      bear.root.rotation.y = 0.22;
+      const nodDown = smoothstep(12.00, 12.42, t) * (1 - smoothstep(12.50, 12.95, t));
+      const nodSecond = smoothstep(12.60, 12.80, t) * (1 - smoothstep(12.82, 13.08, t)) * 0.38;
+      bear.headPivot.rotation.set(-0.56 + nodDown * 0.48 + nodSecond * 0.36, -0.14, 0);
+      bear.leftArm.shoulder.rotation.set(-0.35, 0.25, -0.22);
+      bear.leftArm.elbow.rotation.set(-0.95, 0, 0.45);
+      bear.rightArm.shoulder.rotation.set(-0.35, -0.25, 0.22);
+      bear.rightArm.elbow.rotation.set(-0.95, 0, -0.45);
+
+      // --- CAMERA FOR ACT 4 ---
+      if (t < 13.10) {
+        // Tall vertical split composition with full headroom:
+        // Upper 45% = COMPLETE round glowing raccoon-moon with big eyes & flowers in its mouth!
+        // Lower 45% = Terracotta roof peak + huge spectacled bear looking up and NODDING!
+        const settleU = easeInOutCubic(clamp((t - 11.15) / 0.55, 0, 1));
+        tmpCamPos.set(lerp(1.95, 1.38, settleU), lerp(5.95, 5.10, settleU), lerp(5.15, 7.65, settleU));
+        tmpCamLook.set(lerp(MOON_POS.x - 0.05, 1.48, settleU), lerp(MOON_POS.y - 0.65, 5.15, settleU), -1.85);
+        keyLight.target.position.set(1.5, 5.0, -1.8);
+        keyLight.target.updateMatrixWorld();
+      } else if (t < 14.95) {
+        // Smooth sweeping pan across the crisp blue sky to the GOLDEN OCTOPUS SUN!
+        // Framed cleanly at radius ~7.35 so ALL 6 wavy suction-cupped sunbeam tentacles & winking eyes shine!
+        const panU = easeInOutCubic(clamp((t - 13.10) / 1.05, 0, 1));
+        const sunFrontPos = tmpVecA.set(SUN_POS.x - 2.38, SUN_POS.y + 0.15, SUN_POS.z + 6.95);
+        tmpCamPos.set(
+          lerp(1.38, sunFrontPos.x, panU),
+          lerp(5.10, sunFrontPos.y, panU),
+          lerp(7.65, sunFrontPos.z, panU)
+        );
+        tmpCamLook.set(
+          lerp(1.48, SUN_POS.x + 0.05, panU),
+          lerp(5.15, SUN_POS.y + 0.05, panU),
+          lerp(-1.85, SUN_POS.z, panU)
+        );
+        keyLight.target.position.copy(SUN_POS);
+        keyLight.target.updateMatrixWorld();
+      } else {
+        // GRAND FINALE ORBIT (t = 14.95 -> 18.00s):
+        // Swings smoothly to a crisp 3/4 side-back angle (theta = +0.96 rad, radius = 9.75) so BOTH:
+        // - the unmistakable Golden Octopus head + cheeky winking right eye + suction-cupped sunbeam tentacles (left)
+        // - AND BEHIND ITS BACK: all 8 cracked fiery chunks of THE REAL SUN IN PIECES held by 2 rear suction-cupped tentacles (right/center)
+        // fit 100% cleanly inside the tall phone screen with vibrant blue sky visible right through every fracture crack!
+        const orbitU = easeInOutCubic(clamp((t - 14.95) / 1.25, 0, 1));
+        const theta = lerp(-0.33, 0.96, orbitU);
+        const radius = lerp(7.35, 9.75, orbitU);
+        const elev = lerp(0.15, 0.85, orbitU);
+
+        tmpCamPos.set(
+          SUN_POS.x + Math.sin(theta) * radius,
+          SUN_POS.y + elev,
+          SUN_POS.z + Math.cos(theta) * radius
+        );
+        tmpCamLook.set(
+          SUN_POS.x + lerp(0.05, 0.02, orbitU),
+          SUN_POS.y + lerp(0.05, -0.10, orbitU),
+          SUN_POS.z + lerp(0.0, -1.12, orbitU)
+        );
+        keyLight.target.position.copy(SUN_POS);
+        keyLight.target.updateMatrixWorld();
+      }
+    }
+  }
+
+  // Smooth warm sunlit brightness bloom right across the 18.0s -> 0.0s loop seam
+  const seamOut = smoothstep(17.55, 18.0, t);
+  const seamIn = 1 - smoothstep(0.0, 0.22, t);
+  renderer.toneMappingExposure = 1.08 + (seamOut + seamIn * 0.7) * 0.45;
+
+  camera.position.copy(tmpCamPos);
+  camera.lookAt(tmpCamLook);
+}
+
+// ============================================================================
+// 17. AUTONOMOUS ANIMATION LOOP & DETERMINISTIC INSPECTION HOOK
+// ============================================================================
+let simTime = 0;
+let lastNow = performance.now();
+let manualPaused = false;
+let frameCount = 0;
+let fpsAccum = 0;
+let measuredFps = 60;
+
+// Render frame 0 immediately on load (no blank frame, no click, no loading screen!)
+updateScene(0);
+renderer.render(scene, camera);
+
+function tick(now) {
+  requestAnimationFrame(tick);
+  const dt = Math.min((now - lastNow) / 1000, 0.05);
+  lastNow = now;
+  if (!manualPaused) {
+    simTime = (simTime + dt) % LOOP_DURATION;
+    updateScene(simTime);
+    renderer.render(scene, camera);
+  }
+  frameCount++;
+  fpsAccum += dt;
+  if (fpsAccum >= 0.5) {
+    measuredFps = Math.round(frameCount / fpsAccum);
+    frameCount = 0;
+    fpsAccum = 0;
+  }
+}
+requestAnimationFrame(tick);
+
+// Non-intrusive inspection helpers for automated visual testing
+window.__setTime = (t) => {
+  manualPaused = true;
+  simTime = ((t % LOOP_DURATION) + LOOP_DURATION) % LOOP_DURATION;
+  updateScene(simTime);
+  renderer.render(scene, camera);
+};
+window.__resume = () => {
+  manualPaused = false;
+  lastNow = performance.now();
+};
+window.__getMetrics = () => ({ t: simTime, fps: measuredFps });
+
+</script>
+</body>
+</html>
