@@ -1,0 +1,3350 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:100%;height:100%;overflow:hidden;background:#4aa0f4;user-select:none;-webkit-user-select:none;touch-action:none}
+canvas{display:block;width:100%;height:100%}
+</style>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+
+// ============================================================================
+// 1. RENDERER, SCENE, CAMERA & SUNLIT ENVIRONMENT
+// ============================================================================
+const renderer = new THREE.WebGLRenderer({
+  antialias: true,
+  powerPreference: 'high-performance',
+  alpha: false
+});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.06;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x4ea3f5);
+scene.fog = new THREE.Fog(0x7cc0fa, 55, 165);
+
+const camera = new THREE.PerspectiveCamera(44, window.innerWidth / window.innerHeight, 0.1, 220);
+
+// Plain sunlit blue sky dome (pure radiant clear blue sky top to bottom, full sun glow)
+const SUN_DIR = new THREE.Vector3(0.56, 0.72, 0.41).normalize();
+const skyMat = new THREE.ShaderMaterial({
+  side: THREE.BackSide,
+  depthWrite: false,
+  uniforms: {
+    uSunDir: { value: SUN_DIR.clone() },
+    uZenith: { value: new THREE.Color(0x1668d8) },
+    uMidSky: { value: new THREE.Color(0x3f9df6) },
+    uLowSky: { value: new THREE.Color(0x88c9ff) }
+  },
+  vertexShader: `
+    varying vec3 vWorldDir;
+    void main() {
+      vec4 wp = modelMatrix * vec4(position, 1.0);
+      vWorldDir = normalize(wp.xyz);
+      gl_Position = projectionMatrix * viewMatrix * wp;
+    }
+  `,
+  fragmentShader: `
+    uniform vec3 uSunDir;
+    uniform vec3 uZenith;
+    uniform vec3 uMidSky;
+    uniform vec3 uLowSky;
+    varying vec3 vWorldDir;
+    void main() {
+      vec3 d = normalize(vWorldDir);
+      float h = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
+      vec3 col = mix(uLowSky, uMidSky, smoothstep(0.18, 0.55, h));
+      col = mix(col, uZenith, smoothstep(0.52, 0.92, h));
+      float sunCos = max(dot(d, uSunDir), 0.0);
+      col += vec3(1.0, 0.97, 0.86) * pow(sunCos, 9.0) * 0.16;
+      col += vec3(1.0, 0.99, 0.92) * pow(sunCos, 160.0) * 0.85;
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `
+});
+const skyMesh = new THREE.Mesh(new THREE.SphereGeometry(140, 28, 18), skyMat);
+scene.add(skyMesh);
+
+// Bake PMREM environment from sky dome for realistic glossy sky reflections
+{
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const envScene = new THREE.Scene();
+  envScene.add(new THREE.Mesh(new THREE.SphereGeometry(40, 20, 14), skyMat));
+  scene.environment = pmrem.fromScene(envScene, 0.03).texture;
+  pmrem.dispose();
+}
+
+// Full-sun outdoor daylight rig (tightly tracked 1024 shadow map = crisp shadows & silky 60fps)
+const sunLight = new THREE.DirectionalLight(0xfff5de, 3.15);
+sunLight.position.copy(SUN_DIR).multiplyScalar(28);
+sunLight.castShadow = true;
+sunLight.shadow.mapSize.set(1024, 1024);
+sunLight.shadow.camera.near = 4;
+sunLight.shadow.camera.far = 70;
+const SHADOW_BASE = 9.5;
+sunLight.shadow.camera.left = -SHADOW_BASE;
+sunLight.shadow.camera.right = SHADOW_BASE;
+sunLight.shadow.camera.top = SHADOW_BASE;
+sunLight.shadow.camera.bottom = -SHADOW_BASE;
+sunLight.shadow.bias = -0.0006;
+sunLight.shadow.normalBias = 0.03;
+scene.add(sunLight);
+scene.add(sunLight.target);
+
+const hemiLight = new THREE.HemisphereLight(0x8bc9ff, 0x4d7335, 0.88);
+scene.add(hemiLight);
+
+// Subtle warm sunlit rim/translucency fill
+const rimLight = new THREE.DirectionalLight(0xd9eeff, 0.62);
+rimLight.position.set(-14, 6, -12);
+scene.add(rimLight);
+
+// ============================================================================
+// 2. PROCEDURAL PBR TEXTURES (FAST STARTUP, HIGH VISUAL RICHNESS)
+// ============================================================================
+function makeCanvas(w, h) {
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  return c;
+}
+
+function finalizeTex(canvas, repeatX = 1, repeatY = 1, isColor = true) {
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(repeatX, repeatY);
+  if (isColor) tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+  return tex;
+}
+
+// Seeded pseudo-random so textures look identical every run
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function createBarkTextures() {
+  const rng = mulberry32(101);
+  const cCol = makeCanvas(512, 512);
+  const cBmp = makeCanvas(512, 512);
+  const ctx = cCol.getContext('2d');
+  const btx = cBmp.getContext('2d');
+
+  ctx.fillStyle = '#5c412c';
+  ctx.fillRect(0, 0, 512, 512);
+  btx.fillStyle = '#808080';
+  btx.fillRect(0, 0, 512, 512);
+
+  // Longitudinal bark ridges & fissures
+  for (let i = 0; i < 420; i++) {
+    const x = rng() * 512;
+    const y = rng() * 512;
+    const len = 60 + rng() * 200;
+    const w = 1.5 + rng() * 6.5;
+    const dark = rng() > 0.45;
+    ctx.strokeStyle = dark
+      ? `rgba(${34 + rng() * 25}, ${22 + rng() * 18}, ${14 + rng() * 12}, ${0.35 + rng() * 0.45})`
+      : `rgba(${115 + rng() * 35}, ${86 + rng() * 28}, ${60 + rng() * 22}, ${0.28 + rng() * 0.35})`;
+    ctx.lineWidth = w;
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.bezierCurveTo(x + (rng() - 0.5) * 14, y + len * 0.33, x + (rng() - 0.5) * 14, y + len * 0.66, x + (rng() - 0.5) * 8, y + len);
+    ctx.stroke();
+
+    const bv = dark ? Math.floor(30 + rng() * 55) : Math.floor(165 + rng() * 75);
+    btx.strokeStyle = `rgba(${bv},${bv},${bv},0.65)`;
+    btx.lineWidth = w;
+    btx.beginPath();
+    btx.moveTo(x, y);
+    btx.bezierCurveTo(x + (rng() - 0.5) * 14, y + len * 0.33, x + (rng() - 0.5) * 14, y + len * 0.66, x + (rng() - 0.5) * 8, y + len);
+    btx.stroke();
+  }
+  // Lichen / warm moss speckles
+  for (let i = 0; i < 95; i++) {
+    const x = rng() * 512, y = rng() * 512, r = 2 + rng() * 7;
+    ctx.fillStyle = `rgba(${86 + rng() * 35}, ${112 + rng() * 30}, ${52 + rng() * 22}, ${0.14 + rng() * 0.22})`;
+    ctx.beginPath();
+    ctx.ellipse(x, y, r * 1.4, r * 0.7, rng() * Math.PI, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  return {
+    map: finalizeTex(cCol, 2, 3, true),
+    bumpMap: finalizeTex(cBmp, 2, 3, false)
+  };
+}
+
+function createLeafTexture() {
+  const c = makeCanvas(256, 512);
+  const ctx = c.getContext('2d');
+  ctx.clearRect(0, 0, 256, 512);
+
+  // Organic pointed leaf silhouette
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(128, 498);
+  ctx.bezierCurveTo(45, 420, 14, 290, 34, 170);
+  ctx.bezierCurveTo(50, 82, 92, 30, 128, 8);
+  ctx.bezierCurveTo(164, 30, 206, 82, 222, 170);
+  ctx.bezierCurveTo(242, 290, 211, 420, 128, 498);
+  ctx.closePath();
+
+  const grad = ctx.createLinearGradient(0, 500, 0, 10);
+  grad.addColorStop(0, '#2d7a22');
+  grad.addColorStop(0.45, '#4aa82d');
+  grad.addColorStop(0.85, '#72c938');
+  grad.addColorStop(1, '#98dd4b');
+  ctx.fillStyle = grad;
+  ctx.fill();
+  ctx.clip();
+
+  // Sunlight half-leaf tonal shift
+  const sideGrad = ctx.createLinearGradient(20, 0, 236, 0);
+  sideGrad.addColorStop(0, 'rgba(20,55,10,0.22)');
+  sideGrad.addColorStop(0.49, 'rgba(20,55,10,0.03)');
+  sideGrad.addColorStop(0.51, 'rgba(225,255,130,0.16)');
+  sideGrad.addColorStop(1, 'rgba(180,235,80,0.04)');
+  ctx.fillStyle = sideGrad;
+  ctx.fillRect(0, 0, 256, 512);
+
+  // Midrib & lateral veins
+  ctx.strokeStyle = 'rgba(185,236,96,0.78)';
+  ctx.lineWidth = 6;
+  ctx.beginPath();
+  ctx.moveTo(128, 500);
+  ctx.lineTo(128, 22);
+  ctx.stroke();
+
+  ctx.lineWidth = 2.6;
+  for (let i = 0; i < 9; i++) {
+    const y = 445 - i * 44;
+    const span = Math.sin((i + 1.2) / 10.5 * Math.PI) * 98;
+    ctx.strokeStyle = 'rgba(170,228,88,0.55)';
+    ctx.beginPath();
+    ctx.moveTo(128, y);
+    ctx.quadraticCurveTo(128 - span * 0.55, y - 16, 128 - span, y - 48);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(128, y);
+    ctx.quadraticCurveTo(128 + span * 0.55, y - 16, 128 + span, y - 48);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+
+function createSilkTextures() {
+  const rng = mulberry32(202);
+  const cCol = makeCanvas(512, 512);
+  const cBmp = makeCanvas(512, 512);
+  const ctx = cCol.getContext('2d');
+  const btx = cBmp.getContext('2d');
+
+  const g = ctx.createLinearGradient(0, 0, 0, 512);
+  g.addColorStop(0, '#efe6ce');
+  g.addColorStop(0.5, '#fbf4e2');
+  g.addColorStop(1, '#e4d5b3');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 512, 512);
+  btx.fillStyle = '#808080';
+  btx.fillRect(0, 0, 512, 512);
+
+  // Criss-crossing pearlescent silk filaments
+  for (let i = 0; i < 1400; i++) {
+    const x = rng() * 512;
+    const y = rng() * 512;
+    const angle = (rng() - 0.5) * 0.85 + (rng() > 0.5 ? 0 : Math.PI * 0.14);
+    const len = 35 + rng() * 140;
+    const light = rng() > 0.35;
+    ctx.strokeStyle = light
+      ? `rgba(255,252,240,${0.18 + rng() * 0.28})`
+      : `rgba(196,174,132,${0.14 + rng() * 0.22})`;
+    ctx.lineWidth = 0.7 + rng() * 1.9;
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.quadraticCurveTo(x + Math.cos(angle) * len * 0.5, y + Math.sin(angle) * len * 0.5 + (rng() - 0.5) * 18, x + Math.cos(angle) * len, y + Math.sin(angle) * len);
+    ctx.stroke();
+
+    const bv = light ? 210 : 60;
+    btx.strokeStyle = `rgba(${bv},${bv},${bv},0.35)`;
+    btx.lineWidth = 1.1 + rng() * 1.6;
+    btx.beginPath();
+    btx.moveTo(x, y);
+    btx.lineTo(x + Math.cos(angle) * len, y + Math.sin(angle) * len);
+    btx.stroke();
+  }
+  // Organic horizontal cocoon segment bands
+  for (let y = 36; y < 512; y += 54) {
+    ctx.strokeStyle = 'rgba(175,152,110,0.20)';
+    ctx.lineWidth = 9;
+    ctx.beginPath();
+    ctx.moveTo(0, y);
+    ctx.bezierCurveTo(170, y + 8, 340, y - 8, 512, y);
+    ctx.stroke();
+
+    btx.strokeStyle = 'rgba(30,30,30,0.35)';
+    btx.lineWidth = 8;
+    btx.beginPath();
+    btx.moveTo(0, y);
+    btx.bezierCurveTo(170, y + 8, 340, y - 8, 512, y);
+    btx.stroke();
+  }
+  return {
+    map: finalizeTex(cCol, 2, 1.5, true),
+    bumpMap: finalizeTex(cBmp, 2, 1.5, false)
+  };
+}
+
+function createHippoTextures() {
+  const rng = mulberry32(303);
+  const cCol = makeCanvas(512, 512);
+  const cBmp = makeCanvas(512, 512);
+  const ctx = cCol.getContext('2d');
+  const btx = cBmp.getContext('2d');
+
+  // Rich leathery purple-slate hippo hide with subtle rosy undertone
+  const g = ctx.createLinearGradient(0, 0, 0, 512);
+  g.addColorStop(0, '#695f6e');
+  g.addColorStop(0.55, '#7e7080');
+  g.addColorStop(1, '#a98c93');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 512, 512);
+  btx.fillStyle = '#808080';
+  btx.fillRect(0, 0, 512, 512);
+
+  // Organic mottled hide blotches & pores
+  for (let i = 0; i < 650; i++) {
+    const x = rng() * 512, y = rng() * 512, r = 3 + rng() * 20;
+    const warm = rng() > 0.55;
+    ctx.fillStyle = warm
+      ? `rgba(176,138,144,${0.05 + rng() * 0.08})`
+      : `rgba(74,64,78,${0.06 + rng() * 0.1})`;
+    ctx.beginPath();
+    ctx.ellipse(x, y, r * 1.3, r * 0.9, rng() * Math.PI, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  for (let i = 0; i < 1800; i++) {
+    const x = rng() * 512, y = rng() * 512, r = 0.8 + rng() * 2.1;
+    const bv = rng() > 0.5 ? 155 : 95;
+    btx.fillStyle = `rgba(${bv},${bv},${bv},0.35)`;
+    btx.beginPath();
+    btx.arc(x, y, r, 0, Math.PI * 2);
+    btx.fill();
+  }
+  // Soft skin creases
+  for (let i = 0; i < 90; i++) {
+    const x = rng() * 512, y = rng() * 512, len = 25 + rng() * 65;
+    btx.strokeStyle = 'rgba(40,40,40,0.28)';
+    btx.lineWidth = 1.6;
+    btx.beginPath();
+    btx.moveTo(x, y);
+    btx.quadraticCurveTo(x + len * 0.5, y + (rng() - 0.5) * 14, x + len, y + (rng() - 0.5) * 10);
+    btx.stroke();
+  }
+  return {
+    map: finalizeTex(cCol, 2, 2, true),
+    bumpMap: finalizeTex(cBmp, 2, 2, false)
+  };
+}
+
+function createTRexTextures() {
+  const rng = mulberry32(404);
+  const cCol = makeCanvas(512, 512);
+  const cBmp = makeCanvas(512, 512);
+  const ctx = cCol.getContext('2d');
+  const btx = cBmp.getContext('2d');
+
+  const g = ctx.createLinearGradient(0, 0, 0, 512);
+  g.addColorStop(0, '#3e5e2c');
+  g.addColorStop(0.5, '#5b7d39');
+  g.addColorStop(0.82, '#8fa354');
+  g.addColorStop(1, '#c8c485');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 512, 512);
+  btx.fillStyle = '#606060';
+  btx.fillRect(0, 0, 512, 512);
+
+  // Subtle dark reptilian tiger dorsal stripes
+  for (let x = 20; x < 512; x += 56) {
+    ctx.fillStyle = 'rgba(34,54,22,0.34)';
+    ctx.beginPath();
+    ctx.moveTo(x, 0);
+    ctx.bezierCurveTo(x + 20, 120, x - 14, 210, x + 6, 305);
+    ctx.lineTo(x + 28, 305);
+    ctx.bezierCurveTo(x + 10, 210, x + 42, 120, x + 24, 0);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  // Pebbled dinosaur scales
+  for (let row = 0; row < 48; row++) {
+    for (let col = 0; col < 48; col++) {
+      const cx = (col + (row % 2) * 0.5) * 11 + (rng() - 0.5) * 2.2;
+      const cy = row * 11 + (rng() - 0.5) * 2.2;
+      const r = 3.4 + rng() * 1.8;
+      ctx.fillStyle = rng() > 0.5 ? 'rgba(255,255,210,0.08)' : 'rgba(20,35,12,0.14)';
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.fill();
+
+      const bg = btx.createRadialGradient(cx - 1, cy - 1, 0.5, cx, cy, r);
+      bg.addColorStop(0, '#e8e8e8');
+      bg.addColorStop(0.75, '#999999');
+      bg.addColorStop(1, '#303030');
+      btx.fillStyle = bg;
+      btx.beginPath();
+      btx.arc(cx, cy, r, 0, Math.PI * 2);
+      btx.fill();
+    }
+  }
+  return {
+    map: finalizeTex(cCol, 2, 2, true),
+    bumpMap: finalizeTex(cBmp, 2, 2, false)
+  };
+}
+
+// High-craft butterfly wing generator (draws RIGHT wing rooted at x = 0; left wing mirrors cleanly)
+function createButterflyWingTexture(theme) {
+  const c = makeCanvas(512, 512);
+  const ctx = c.getContext('2d');
+  ctx.clearRect(0, 0, 512, 512);
+
+  // Rich deep palettes: 'monarch' (Hippo), 'pink' (T. rex), 'morpho' (Steam Locomotive sky-filler)
+  const palettes = {
+    monarch: {
+      inner: '#ffae1a', mid: '#f25c05', outer: '#b82500', border: '#120b09',
+      vein: '#140c0a', spots: '#fffaf0', accent: '#ffd34d', swallow: false
+    },
+    pink: {
+      inner: '#ffb0de', mid: '#f53b9f', outer: '#b50e6e', border: '#2e061e',
+      vein: '#470a2e', spots: '#fff5fb', accent: '#ff8ad2', swallow: true
+    },
+    morpho: {
+      inner: '#5cf5ff', mid: '#058ef5', outer: '#0735b8', border: '#070c21',
+      vein: '#06102b', spots: '#ffd84d', accent: '#2effc8', swallow: true
+    }
+  };
+  const p = palettes[theme];
+
+  function drawWingPart(pathFn, gradPts, isHind) {
+    ctx.save();
+    pathFn();
+    const g = ctx.createRadialGradient(gradPts[0], gradPts[1], 16, gradPts[2], gradPts[3], gradPts[4]);
+    g.addColorStop(0, p.inner);
+    g.addColorStop(0.45, p.mid);
+    g.addColorStop(0.82, p.outer);
+    g.addColorStop(1, p.border);
+    ctx.fillStyle = g;
+    ctx.fill();
+
+    // Clip to wing silhouette for crisp interior veins, shimmer & border spots
+    ctx.clip();
+
+    // Iridescent sheen bands
+    const sheen = ctx.createLinearGradient(0, 60, 480, 440);
+    sheen.addColorStop(0, 'rgba(255,255,255,0.28)');
+    sheen.addColorStop(0.35, 'rgba(255,255,255,0.0)');
+    sheen.addColorStop(0.65, 'rgba(255,255,255,0.22)');
+    sheen.addColorStop(1, 'rgba(0,0,0,0.25)');
+    ctx.fillStyle = sheen;
+    ctx.fillRect(0, 0, 512, 512);
+
+    // Rich dark wing border
+    pathFn();
+    ctx.lineWidth = isHind ? 34 : 42;
+    ctx.strokeStyle = p.border;
+    ctx.stroke();
+
+    // Organic structural butterfly veins radiating from root (12, 235)
+    ctx.strokeStyle = p.vein;
+    ctx.lineCap = 'round';
+    if (!isHind) {
+      const tips = [
+        [345, 42], [448, 86], [486, 152], [468, 218], [412, 268], [326, 294]
+      ];
+      tips.forEach(([tx, ty], idx) => {
+        ctx.lineWidth = idx < 2 ? 7 : 5.2;
+        ctx.beginPath();
+        ctx.moveTo(8, 224);
+        ctx.quadraticCurveTo(tx * 0.52, (224 + ty) * 0.48 - 18, tx, ty);
+        ctx.stroke();
+      });
+      // Discal cell loop
+      ctx.lineWidth = 6.5;
+      ctx.beginPath();
+      ctx.moveTo(16, 216);
+      ctx.quadraticCurveTo(155, 130, 275, 135);
+      ctx.quadraticCurveTo(255, 198, 175, 220);
+      ctx.stroke();
+
+      // Accent eyespot / window highlight
+      if (theme === 'morpho' || theme === 'pink') {
+        ctx.fillStyle = p.accent;
+        ctx.globalAlpha = 0.55;
+        ctx.beginPath();
+        ctx.ellipse(230, 148, 56, 26, -0.35, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+      // Pearlescent edge spots along forewing margin
+      const spotPts = [
+        [358, 58, 10], [404, 82, 11], [442, 114, 10], [466, 152, 9],
+        [462, 192, 8.5], [438, 228, 8], [404, 256, 7.5],
+        [374, 86, 7], [412, 114, 7.5], [434, 148, 7], [432, 184, 6.5]
+      ];
+      ctx.fillStyle = p.spots;
+      spotPts.forEach(([sx, sy, sr]) => {
+        ctx.beginPath();
+        ctx.ellipse(sx, sy, sr, sr * 0.72, 0.4, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    } else {
+      const tips = [
+        [340, 315], [336, 384], [278, 444], [192, 466], [104, 434]
+      ];
+      tips.forEach(([tx, ty]) => {
+        ctx.lineWidth = 5;
+        ctx.beginPath();
+        ctx.moveTo(10, 266);
+        ctx.quadraticCurveTo(tx * 0.55, (266 + ty) * 0.52, tx, ty);
+        ctx.stroke();
+      });
+      // Hindwing eyespot jewel
+      ctx.fillStyle = p.border;
+      ctx.beginPath();
+      ctx.arc(212, 376, 30, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = p.accent;
+      ctx.beginPath();
+      ctx.arc(212, 376, 19, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(206, 370, 6.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Margin pearls
+      const hSpots = [
+        [324, 344, 7.5], [312, 384, 8], [282, 420, 8], [236, 444, 7.5], [176, 446, 7], [122, 424, 6.5]
+      ];
+      ctx.fillStyle = p.spots;
+      hSpots.forEach(([sx, sy, sr]) => {
+        ctx.beginPath();
+        ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    }
+    ctx.restore();
+  }
+
+  // Draw hindwing first so forewing naturally overlaps its upper edge
+  drawWingPart(() => {
+    ctx.beginPath();
+    ctx.moveTo(6, 250);
+    ctx.bezierCurveTo(130, 240, 325, 258, 355, 326);
+    ctx.bezierCurveTo(372, 372, 340, 426, 286, 456);
+    if (p.swallow) {
+      // Elegant swallowtail extension
+      ctx.bezierCurveTo(266, 468, 256, 496, 232, 504);
+      ctx.bezierCurveTo(218, 506, 224, 476, 210, 468);
+    }
+    ctx.bezierCurveTo(150, 482, 74, 454, 34, 392);
+    ctx.bezierCurveTo(8, 350, 2, 294, 6, 250);
+    ctx.closePath();
+  }, [55, 315, 185, 375, 240], true);
+
+  // Draw bold sweeping forewing
+  drawWingPart(() => {
+    ctx.beginPath();
+    ctx.moveTo(4, 222);
+    ctx.bezierCurveTo(56, 130, 186, 36, 336, 24);
+    ctx.bezierCurveTo(436, 16, 498, 66, 498, 138);
+    ctx.bezierCurveTo(498, 206, 444, 266, 356, 288);
+    ctx.bezierCurveTo(255, 312, 118, 294, 4, 258);
+    ctx.closePath();
+  }, [70, 200, 265, 160, 300], false);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+
+// Soft fluffy multi-lobed cloud/steam puff texture (replaces solid spheres!)
+function createSoftPuffTexture() {
+  const c = makeCanvas(128, 128);
+  const ctx = c.getContext('2d');
+  ctx.clearRect(0, 0, 128, 128);
+  const blobs = [
+    [64, 62, 46, 0.72],
+    [46, 56, 32, 0.58],
+    [82, 58, 34, 0.58],
+    [64, 44, 30, 0.55],
+    [54, 76, 30, 0.45],
+    [76, 74, 28, 0.45]
+  ];
+  blobs.forEach(([x, y, r, a]) => {
+    const g = ctx.createRadialGradient(x - r * 0.15, y - r * 0.18, r * 0.08, x, y, r);
+    g.addColorStop(0, `rgba(255,255,255,${a})`);
+    g.addColorStop(0.55, `rgba(246,249,255,${a * 0.65})`);
+    g.addColorStop(1, 'rgba(235,243,255,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+  });
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+const barkTex = createBarkTextures();
+const leafTex = createLeafTexture();
+const silkTex = createSilkTextures();
+const hippoTex = createHippoTextures();
+const trexTex = createTRexTextures();
+const wingMonarchTex = createButterflyWingTexture('monarch');
+const wingPinkTex = createButterflyWingTexture('pink');
+const wingMorphoTex = createButterflyWingTexture('morpho');
+const softPuffTex = createSoftPuffTexture();
+
+// Placeholder hooks filled in subsequent steps
+// ============================================================================
+// 3. SHARED MATERIALS, TREE TRUNK & ARTICULATED SPRING-PHYSICS THIN BRANCH
+// ============================================================================
+const barkMat = new THREE.MeshStandardMaterial({
+  map: barkTex.map,
+  bumpMap: barkTex.bumpMap,
+  bumpScale: 0.09,
+  roughness: 0.88,
+  metalness: 0.02
+});
+
+const splinterWoodMat = new THREE.MeshStandardMaterial({
+  color: 0xe6cb99,
+  roughness: 0.78,
+  metalness: 0.0
+});
+
+const leafMat = new THREE.MeshStandardMaterial({
+  map: leafTex,
+  alphaTest: 0.38,
+  side: THREE.DoubleSide,
+  roughness: 0.44,
+  metalness: 0.02,
+  emissive: new THREE.Color(0x1f4a0c),
+  emissiveIntensity: 0.22
+});
+
+const silkMat = new THREE.MeshStandardMaterial({
+  map: silkTex.map,
+  bumpMap: silkTex.bumpMap,
+  bumpScale: 0.045,
+  roughness: 0.52,
+  metalness: 0.04,
+  emissive: new THREE.Color(0x4b3b1c),
+  emissiveIntensity: 0.14
+});
+
+// Curved realistic 3D leaf geometry (gently arched along length & cupped across width; NaN-safe)
+function createCurvedLeafGeo(w = 0.42, len = 0.84) {
+  const geo = new THREE.PlaneGeometry(w, len, 4, 8);
+  geo.translate(0, len * 0.5, 0);
+  const pos = geo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const t = Math.max(0, Math.min(1, y / len));
+    const arch = -Math.pow(t, 1.75) * len * 0.26;
+    const cup = Math.abs(x / (w * 0.5)) * 0.055 * Math.sin(t * Math.PI);
+    pos.setZ(i, arch + cup);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+const sharedLeafGeo = createCurvedLeafGeo(0.46, 0.92);
+
+// Sturdy gnarled sunlit tree trunk anchoring the left edge of the portrait frame
+const trunkGroup = new THREE.Group();
+scene.add(trunkGroup);
+{
+  const trunkGeo = new THREE.CylinderGeometry(0.68, 0.88, 38, 20, 28);
+  const tp = trunkGeo.attributes.position;
+  for (let i = 0; i < tp.count; i++) {
+    const x = tp.getX(i), y = tp.getY(i), z = tp.getZ(i);
+    const ang = Math.atan2(z, x);
+    const gnarl = 1 + 0.07 * Math.sin(ang * 4 + y * 0.45) + 0.04 * Math.cos(y * 1.15);
+    tp.setX(i, x * gnarl + Math.sin(y * 0.18) * 0.14);
+    tp.setZ(i, z * gnarl);
+  }
+  trunkGeo.computeVertexNormals();
+  const trunkMesh = new THREE.Mesh(trunkGeo, barkMat);
+  trunkMesh.position.set(-2.95, 4.5, -0.18);
+  trunkMesh.castShadow = true;
+  trunkMesh.receiveShadow = true;
+  trunkGroup.add(trunkMesh);
+
+  // Subtle upper canopy twig behind trunk for natural sunlit depth
+  const stubGeo = new THREE.CylinderGeometry(0.08, 0.16, 1.7, 10);
+  const stub = new THREE.Mesh(stubGeo, barkMat);
+  stub.position.set(-2.35, 3.6, -0.75);
+  stub.rotation.z = -1.15;
+  stub.castShadow = true;
+  trunkGroup.add(stub);
+}
+
+// Helper to build a tapered, gnarled branch half-mesh along local +X
+function createBranchSegmentMesh(length, rStart, rEnd, seedOffset = 0) {
+  const segsX = 18;
+  const segsR = 12;
+  const geo = new THREE.CylinderGeometry(rEnd, rStart, length, segsR, segsX, false);
+  // Rotate so cylinder grows from x = 0 to x = +length
+  geo.rotateZ(-Math.PI * 0.5);
+  geo.translate(length * 0.5, 0, 0);
+  const pos = geo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const z = pos.getZ(i);
+    const u = x / length;
+    const archY = Math.sin(u * Math.PI) * 0.075 + Math.sin(u * 6.5 + seedOffset) * 0.015;
+    const waveZ = Math.sin(u * 4.2 + seedOffset) * 0.025;
+    const gnarl = 1 + 0.08 * Math.sin(Math.atan2(z, y) * 3 + x * 4.5 + seedOffset);
+    pos.setY(i, y * gnarl + archY);
+    pos.setZ(i, z * gnarl + waveZ);
+  }
+  geo.computeVertexNormals();
+  const mesh = new THREE.Mesh(geo, barkMat);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  return mesh;
+}
+
+// Jagged pale heartwood splinters tucked inside fracture seam, revealed on CRACK!
+function createFractureSplinters(dirSign) {
+  const g = new THREE.Group();
+  const rng = mulberry32(dirSign > 0 ? 771 : 882);
+  // Pale wood core disc
+  const core = new THREE.Mesh(new THREE.CylinderGeometry(0.068, 0.068, 0.04, 10), splinterWoodMat);
+  core.rotation.z = Math.PI * 0.5;
+  g.add(core);
+  // 10 jagged splinter spikes
+  for (let i = 0; i < 10; i++) {
+    const ang = (i / 10) * Math.PI * 2 + rng() * 0.3;
+    const len = 0.14 + rng() * 0.24;
+    const r = 0.014 + rng() * 0.018;
+    const cone = new THREE.Mesh(new THREE.ConeGeometry(r, len, 5), splinterWoodMat);
+    cone.rotation.z = dirSign > 0 ? -Math.PI * 0.5 : Math.PI * 0.5;
+    cone.rotation.y = (rng() - 0.5) * 0.38;
+    cone.rotation.x = (rng() - 0.5) * 0.38;
+    const rad = 0.02 + rng() * 0.042;
+    cone.position.set(dirSign * len * 0.42, Math.sin(ang) * rad, Math.cos(ang) * rad);
+    cone.castShadow = true;
+    g.add(cone);
+  }
+  g.visible = false;
+  return g;
+}
+
+// Build a complete hero thin branch rig (used for main branch AND seamless loop upper branch)
+function createThinBranchRig(includeBreakLogic = true) {
+  const root = new THREE.Group();
+  root.position.set(-2.45, 0.05, 0.0);
+
+  const INNER_LEN = 1.65; // trunk base to crack seam (x ≈ -0.80)
+  const OUTER_LEN = 2.95; // crack seam to leafy tip (x ≈ +2.15)
+  const TOTAL_LEN = INNER_LEN + OUTER_LEN;
+
+  // Inner stump pivot (bends at trunk attachment)
+  const innerPivot = new THREE.Group();
+  root.add(innerPivot);
+
+  const innerMesh = createBranchSegmentMesh(INNER_LEN, 0.145, 0.088, 1.1);
+  innerPivot.add(innerMesh);
+
+  // Small knot/collar where branch meets tree trunk
+  const collar = new THREE.Mesh(new THREE.SphereGeometry(0.18, 10, 8), barkMat);
+  collar.scale.set(1.25, 1.0, 1.0);
+  collar.position.set(-0.04, 0, 0);
+  innerPivot.add(collar);
+
+  const innerSplinters = createFractureSplinters(1);
+  innerSplinters.position.set(INNER_LEN - 0.02, 0.02, 0);
+  innerPivot.add(innerSplinters);
+
+  // Crack stress notch (becomes visible right before CRACK!)
+  const crackNotch = new THREE.Mesh(
+    new THREE.RingGeometry(0.06, 0.095, 10),
+    new THREE.MeshBasicMaterial({ color: 0x241409, side: THREE.DoubleSide })
+  );
+  crackNotch.rotation.y = Math.PI * 0.5;
+  crackNotch.position.set(INNER_LEN, 0.02, 0);
+  crackNotch.visible = false;
+  innerPivot.add(crackNotch);
+
+  // Outer branch pivot (attached at crack seam when intact; detaches & falls when broken!)
+  const outerPivot = new THREE.Group();
+  outerPivot.position.set(INNER_LEN, 0.0, 0.0);
+  innerPivot.add(outerPivot);
+
+  const outerMesh = createBranchSegmentMesh(OUTER_LEN, 0.086, 0.032, 3.7);
+  outerPivot.add(outerMesh);
+
+  const outerSplinters = createFractureSplinters(-1);
+  outerSplinters.position.set(0.02, 0.02, 0);
+  outerPivot.add(outerSplinters);
+
+  // Secondary twiglet sprouting upward at far tip for lush silhouette
+  const tipTwig = createBranchSegmentMesh(0.75, 0.034, 0.015, 7.2);
+  tipTwig.position.set(OUTER_LEN - 0.45, 0.02, -0.02);
+  tipTwig.rotation.z = 0.52;
+  tipTwig.rotation.y = -0.25;
+  outerPivot.add(tipTwig);
+
+  // Secondary inner twig near trunk (out of the way of caterpillar/cocoon)
+  const baseTwig = createBranchSegmentMesh(0.72, 0.044, 0.018, 5.1);
+  baseTwig.position.set(0.55, 0.05, -0.06);
+  baseTwig.rotation.z = 0.72;
+  baseTwig.rotation.y = 0.45;
+  innerPivot.add(baseTwig);
+
+  // Sunlit 3D leaves arranged organically (clear central stage for cocoon & characters!)
+  const leaves = [];
+  function attachLeaf(parent, x, y, z, rx, ry, rz, sc) {
+    const pivot = new THREE.Group();
+    pivot.position.set(x, y, z);
+    pivot.rotation.set(rx, ry, rz);
+    const m = new THREE.Mesh(sharedLeafGeo, leafMat);
+    m.scale.setScalar(sc);
+    m.castShadow = true;
+    m.receiveShadow = true;
+    pivot.add(m);
+    parent.add(pivot);
+    leaves.push({ pivot, baseRx: rx, baseRy: ry, baseRz: rz, phase: leaves.length * 1.37 });
+  }
+
+  // Leaves near trunk base & inner twig
+  attachLeaf(innerPivot, 0.35, 0.10, -0.10, -0.35, 0.55, 0.45, 1.05);
+  attachLeaf(innerPivot, 0.65, 0.14, 0.08, 0.42, -0.45, -0.55, 0.92);
+  attachLeaf(baseTwig, 0.38, 0.04, 0.03, -0.25, 0.35, 0.25, 0.88);
+  attachLeaf(baseTwig, 0.68, 0.02, -0.02, -0.45, -0.42, -0.20, 0.98);
+  attachLeaf(baseTwig, 0.74, 0.02, 0.04, 0.28, 0.85, -0.65, 0.82);
+
+  // Small accent leaf behind branch mid-section (leaves front open)
+  attachLeaf(outerPivot, 0.45, 0.04, -0.14, -0.82, 0.35, -0.32, 0.78);
+  attachLeaf(outerPivot, 1.88, 0.06, -0.12, -0.65, -0.25, -0.78, 0.84);
+
+  // Graceful leafy spray at the far right branch tip
+  attachLeaf(outerPivot, OUTER_LEN - 0.55, 0.06, 0.06, 0.48, -0.55, -0.88, 0.94);
+  attachLeaf(outerPivot, OUTER_LEN - 0.22, 0.05, -0.05, -0.42, 0.32, -1.18, 0.96);
+  attachLeaf(outerPivot, OUTER_LEN, 0.02, 0.02, 0.15, 0.12, -1.35, 1.08);
+  attachLeaf(outerPivot, OUTER_LEN - 0.08, -0.02, 0.06, 0.58, -0.35, -1.85, 0.86);
+  attachLeaf(tipTwig, 0.38, 0.03, 0.02, -0.22, 0.38, -0.25, 0.82);
+  attachLeaf(tipTwig, 0.72, 0.02, 0.0, -0.35, -0.15, -0.62, 0.92);
+  attachLeaf(tipTwig, 0.65, 0.02, -0.04, -0.55, 0.78, 0.15, 0.78);
+
+  // Spring physics state for realistic weight & whipping rebounds
+  const state = {
+    bend: 0,         // main downward angle in radians (negative = bending down)
+    bendVel: 0,
+    shudder: 0,      // high-frequency tension tremor
+    broken: false,
+    fallPos: new THREE.Vector3(),
+    fallVel: new THREE.Vector3(),
+    fallRotZ: 0,
+    fallAngVel: 0,
+    innerRecoil: 0,
+    innerRecoilVel: 0
+  };
+
+  function applyPose(timeSec) {
+    const breeze = Math.sin(timeSec * 1.9) * 0.014 + Math.sin(timeSec * 3.4) * 0.006;
+    const tremble = state.shudder * (Math.sin(timeSec * 52) * 0.016 + Math.cos(timeSec * 71) * 0.011);
+
+    if (!state.broken) {
+      if (outerPivot.parent !== innerPivot) {
+        innerPivot.add(outerPivot);
+      }
+      innerSplinters.visible = false;
+      outerSplinters.visible = false;
+      innerPivot.rotation.z = (state.bend * 0.42) + breeze * 0.5 + tremble * 0.5;
+      outerPivot.position.set(INNER_LEN, 0.0, 0.0);
+      outerPivot.rotation.set(0, 0, (state.bend * 0.58) + breeze * 0.7 + tremble);
+    } else {
+      innerSplinters.visible = true;
+      outerSplinters.visible = true;
+      crackNotch.visible = false;
+      innerPivot.rotation.z = state.innerRecoil + breeze * 0.6;
+      if (outerPivot.parent !== scene) {
+        scene.add(outerPivot);
+      }
+      outerPivot.position.copy(state.fallPos);
+      outerPivot.rotation.set(0, 0, state.fallRotZ);
+    }
+
+    // Gentle sunlit flutter on every leaf (boosted during heavy bounce/wind)
+    const windBoost = Math.min(2.6, 1 + Math.abs(state.bendVel) * 1.6 + state.shudder * 2.2);
+    for (let i = 0; i < leaves.length; i++) {
+      const lf = leaves[i];
+      lf.pivot.rotation.x = lf.baseRx + Math.sin(timeSec * 2.7 + lf.phase) * 0.075 * windBoost;
+      lf.pivot.rotation.z = lf.baseRz + Math.cos(timeSec * 2.1 + lf.phase * 1.3) * 0.055 * windBoost;
+    }
+  }
+
+  // Exact world position & tangent along the bent branch at normalized u in [0..1]
+  const _tmpVec = new THREE.Vector3();
+  function getPointWorld(u, yOffset = 0, outPos = new THREE.Vector3()) {
+    root.updateMatrixWorld(true);
+    const dist = u * TOTAL_LEN;
+    if (dist <= INNER_LEN) {
+      const localU = dist / INNER_LEN;
+      const archY = Math.sin(localU * Math.PI) * 0.075;
+      const rad = THREE.MathUtils.lerp(0.145, 0.088, localU);
+      outPos.set(dist, archY + rad + yOffset, 0);
+      innerPivot.localToWorld(outPos);
+      return { pos: outPos, angleZ: innerPivot.rotation.z };
+    } else {
+      const localDist = dist - INNER_LEN;
+      const localU = localDist / OUTER_LEN;
+      const archY = Math.sin(localU * Math.PI) * 0.075;
+      const rad = THREE.MathUtils.lerp(0.086, 0.032, localU);
+      outPos.set(localDist, archY + rad + yOffset, 0);
+      outerPivot.localToWorld(outPos);
+      const ang = state.broken ? state.fallRotZ : (innerPivot.rotation.z + outerPivot.rotation.z);
+      return { pos: outPos, angleZ: ang };
+    }
+  }
+
+  function triggerCrack() {
+    if (state.broken || !includeBreakLogic) return;
+    root.updateMatrixWorld(true);
+    const worldSeam = new THREE.Vector3(INNER_LEN, 0, 0);
+    innerPivot.localToWorld(worldSeam);
+    const combinedRot = innerPivot.rotation.z + outerPivot.rotation.z;
+
+    state.broken = true;
+    state.fallPos.copy(worldSeam);
+    state.fallVel.set(0.38, -0.65, 0.12);
+    state.fallRotZ = combinedRot;
+    state.fallAngVel = -2.45;
+    state.innerRecoil = innerPivot.rotation.z;
+    state.innerRecoilVel = 3.6; // stump whips sharply back up when weight releases!
+
+    // Burst splinters & leaves right at the fracture point!
+    spawnWoodSplinters(worldSeam, 44);
+    spawnDustBurst(worldSeam, 12, 0xe8d3a8, 0.24, 2.2);
+    const tipWorld = new THREE.Vector3(OUTER_LEN * 0.85, 0, 0);
+    outerPivot.localToWorld(tipWorld);
+    spawnFallingLeaves(tipWorld, 12, 2.4);
+  }
+
+  function resetPhysics() {
+    state.bend = 0;
+    state.bendVel = 0;
+    state.shudder = 0;
+    state.broken = false;
+    state.innerRecoil = 0;
+    state.innerRecoilVel = 0;
+    crackNotch.visible = false;
+    if (outerPivot.parent !== innerPivot) {
+      innerPivot.add(outerPivot);
+    }
+    outerPivot.position.set(INNER_LEN, 0, 0);
+    outerPivot.rotation.set(0, 0, 0);
+  }
+
+  function stepPhysics(dt, targetBend, stiffness = 42, damping = 5.4) {
+    if (!state.broken) {
+      const accel = (targetBend - state.bend) * stiffness - state.bendVel * damping;
+      state.bendVel += accel * dt;
+      state.bend += state.bendVel * dt;
+      state.bend = THREE.MathUtils.clamp(state.bend, -1.08, 0.35);
+    } else {
+      // Stump snaps upward and oscillates naturally
+      const stumpAcc = (0.04 - state.innerRecoil) * 65 - state.innerRecoilVel * 5.2;
+      state.innerRecoilVel += stumpAcc * dt;
+      state.innerRecoil += state.innerRecoilVel * dt;
+
+      // Detached branch half falls under gravity
+      state.fallVel.y -= 17.5 * dt;
+      state.fallPos.addScaledVector(state.fallVel, dt);
+      state.fallRotZ += state.fallAngVel * dt;
+      state.fallAngVel -= 1.8 * dt;
+    }
+  }
+
+  return {
+    root, innerPivot, outerPivot, crackNotch, state,
+    applyPose, getPointWorld, triggerCrack, resetPhysics, stepPhysics,
+    INNER_LEN, OUTER_LEN, TOTAL_LEN
+  };
+}
+
+const mainBranch = createThinBranchRig(true);
+scene.add(mainBranch.root);
+
+// Identical upper branch revealed only during seamless upward camera pan loop!
+const LOOP_PAN_Y = 9.2;
+const nextBranch = createThinBranchRig(false);
+nextBranch.root.position.y += LOOP_PAN_Y;
+nextBranch.root.visible = false;
+scene.add(nextBranch.root);
+
+// ============================================================================
+// 4. ORGANIC DEFORMABLE SILKEN COCOON
+// ============================================================================
+function createCocoonRig() {
+  const root = new THREE.Group();
+
+  // Woven silk anchor wrap hugging the thin branch cleanly
+  const collar = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.11, 0.13, 0.24, 12),
+    silkMat
+  );
+  collar.rotation.z = Math.PI * 0.5;
+  collar.position.set(0, 0.0, 0);
+  root.add(collar);
+
+  const strandGeo = new THREE.ConeGeometry(0.19, 0.26, 12);
+  const strand = new THREE.Mesh(strandGeo, silkMat);
+  strand.position.set(0, -0.14, 0);
+  root.add(strand);
+
+  // Sculpted organic ovoid cocoon body (pivoted right beneath the branch tether!)
+  const bodyPivot = new THREE.Group();
+  bodyPivot.position.set(0, -0.11, 0);
+  root.add(bodyPivot);
+
+  const shellGeo = new THREE.SphereGeometry(0.68, 20, 16);
+  // Save base organic cocoon positions for real-time lumps/swelling/pulsing
+  const basePos = new Float32Array(shellGeo.attributes.position.array.length);
+  const posAttr = shellGeo.attributes.position;
+  for (let i = 0; i < posAttr.count; i++) {
+    let x = posAttr.getX(i);
+    let y = posAttr.getY(i);
+    let z = posAttr.getZ(i);
+    // Shift top to y = 0 so cocoon hangs gracefully down from the branch
+    const ny = y / 0.68; // -1..+1
+    const pinchTop = 1 - Math.max(0, ny) * 0.24;
+    const pinchBot = 1 - Math.max(0, -ny) * 0.18;
+    const rib = 1 + 0.032 * Math.sin(ny * Math.PI * 5.0);
+    x *= 0.84 * pinchTop * pinchBot * rib;
+    z *= 0.84 * pinchTop * pinchBot * rib;
+    y = (y - 0.68) * 1.18; // hangs from y=0 down to y=-1.60
+    posAttr.setXYZ(i, x, y, z);
+    basePos[i * 3] = x;
+    basePos[i * 3 + 1] = y;
+    basePos[i * 3 + 2] = z;
+  }
+  shellGeo.computeVertexNormals();
+
+  const shellMesh = new THREE.Mesh(shellGeo, silkMat.clone());
+  shellMesh.castShadow = true;
+  shellMesh.receiveShadow = true;
+  bodyPivot.add(shellMesh);
+
+  // Cozy dark entry slit on left side (opens when T. rex squeezes in or caterpillar crawls in!)
+  const entryHole = new THREE.Mesh(
+    new THREE.SphereGeometry(0.24, 14, 12),
+    new THREE.MeshBasicMaterial({ color: 0x261d10 })
+  );
+  entryHole.scale.set(0.32, 1.0, 0.78);
+  entryHole.position.set(-0.52, -0.58, 0.06);
+  entryHole.visible = false;
+  bodyPivot.add(entryHole);
+
+  // 6 silk burst petals that snap open radially on every POP!
+  const burstGroup = new THREE.Group();
+  burstGroup.position.set(0, -0.80, 0);
+  bodyPivot.add(burstGroup);
+  const petals = [];
+  for (let i = 0; i < 6; i++) {
+    const pPivot = new THREE.Group();
+    const ang = (i / 6) * Math.PI * 2;
+    pPivot.rotation.z = ang;
+    const pGeo = new THREE.SphereGeometry(0.34, 8, 8, 0, Math.PI * 0.7, 0, Math.PI * 0.65);
+    const pMesh = new THREE.Mesh(pGeo, silkMat);
+    pMesh.scale.set(0.95, 1.35, 0.35);
+    pMesh.position.set(0, 0.25, 0.22);
+    pPivot.add(pMesh);
+    burstGroup.add(pPivot);
+    petals.push({ pivot: pPivot, mesh: pMesh, ang });
+  }
+  burstGroup.visible = false;
+
+  // Dynamic organic surface update (lumps, swelling, stretch glow, burst petals)
+  let lastLumpAmp = -1;
+  function updateShape(params) {
+    const {
+      scaleX = 1, scaleY = 1, scaleZ = 1,
+      lumpAmp = 0, lumpPhase = 0,
+      burstOpen = 0,      // 0 = closed, 1 = popped wide open
+      glow = 0,           // 0..1 warm stretched-silk subsurface radiance
+      holeScale = 0,      // 0..1 entry slit visibility
+      swayZ = 0,
+      jitterX = 0, jitterY = 0
+    } = params;
+
+    bodyPivot.scale.set(scaleX, scaleY, scaleZ);
+    bodyPivot.rotation.z = swayZ;
+    bodyPivot.position.set(jitterX, -0.16 + jitterY, 0);
+
+    // Subtle glowing translucency when stretched huge like a house!
+    shellMesh.material.emissiveIntensity = 0.14 + glow * 0.42;
+
+    if (holeScale > 0.02) {
+      entryHole.visible = true;
+      entryHole.scale.set(0.34, 0.95 * holeScale, 0.85 * holeScale);
+    } else {
+      entryHole.visible = false;
+    }
+
+    // Burst petal animation when cocoon pops!
+    if (burstOpen > 0.01) {
+      burstGroup.visible = true;
+      shellMesh.visible = burstOpen < 0.88;
+      for (let i = 0; i < petals.length; i++) {
+        const pt = petals[i];
+        pt.mesh.rotation.x = burstOpen * 1.45;
+        pt.mesh.position.set(0, 0.22 + burstOpen * 0.45, 0.18 + burstOpen * 0.35);
+      }
+    } else {
+      burstGroup.visible = false;
+      shellMesh.visible = true;
+    }
+
+    // Organic moving dino/caterpillar lumps pushing against silk walls
+    if (lumpAmp > 0.004 || lastLumpAmp > 0.004) {
+      const p = shellGeo.attributes.position;
+      for (let i = 0; i < p.count; i++) {
+        const bx = basePos[i * 3];
+        const by = basePos[i * 3 + 1];
+        const bz = basePos[i * 3 + 2];
+        if (lumpAmp > 0.004) {
+          const bump = 1 + lumpAmp * (
+            Math.sin(by * 5.2 + lumpPhase) * Math.cos(bx * 4.5 - lumpPhase * 0.8) * 0.26 +
+            Math.sin(bz * 6.0 + lumpPhase * 1.3) * 0.16
+          );
+          p.setXYZ(i, bx * bump, by, bz * bump);
+        } else {
+          p.setXYZ(i, bx, by, bz);
+        }
+      }
+      p.needsUpdate = true;
+      shellGeo.computeVertexNormals();
+      lastLumpAmp = lumpAmp;
+    }
+  }
+
+  return { root, bodyPivot, shellMesh, updateShape };
+}
+
+const mainCocoon = createCocoonRig();
+scene.add(mainCocoon.root);
+
+// Static twin cocoon on the seamless loop upper branch
+const nextCocoon = createCocoonRig();
+nextBranch.root.add(nextCocoon.root);
+
+// ============================================================================
+// 5. POOLED DEBRIS, SILK SHREDS, FALLING LEAVES, WOOD SPLINTERS & STEAM PUFFS
+// ============================================================================
+const _dummy = new THREE.Object3D();
+const _color = new THREE.Color();
+
+// 5A. Curled Silk Ribbons & Flakes (InstancedMesh pool)
+const MAX_SILK = 150;
+const silkRibbonGeo = new THREE.PlaneGeometry(0.18, 0.44, 2, 4);
+{
+  const p = silkRibbonGeo.attributes.position;
+  for (let i = 0; i < p.count; i++) {
+    const y = p.getY(i);
+    p.setZ(i, Math.sin(y * 9.5) * 0.055);
+  }
+  silkRibbonGeo.computeVertexNormals();
+}
+const silkDebrisMat = new THREE.MeshStandardMaterial({
+  color: 0xfbf4df,
+  side: THREE.DoubleSide,
+  roughness: 0.48,
+  emissive: new THREE.Color(0x4a3d20),
+  emissiveIntensity: 0.16
+});
+const silkInst = new THREE.InstancedMesh(silkRibbonGeo, silkDebrisMat, MAX_SILK);
+silkInst.castShadow = false;
+silkInst.frustumCulled = false;
+scene.add(silkInst);
+const silkPool = Array.from({ length: MAX_SILK }, () => ({
+  alive: false, life: 0, maxLife: 1,
+  pos: new THREE.Vector3(), vel: new THREE.Vector3(),
+  rot: new THREE.Euler(), angVel: new THREE.Vector3(),
+  scale: 1, flutterPhase: 0
+}));
+let silkCursor = 0;
+
+function spawnSilkBurst(origin, count, speed = 5.5, scaleMult = 1.0) {
+  for (let i = 0; i < count; i++) {
+    const p = silkPool[silkCursor++ % MAX_SILK];
+    p.alive = true;
+    p.life = 0;
+    p.maxLife = 1.6 + Math.random() * 1.6;
+    const theta = Math.random() * Math.PI * 2;
+    const phi = Math.acos(2 * Math.random() - 1);
+    const spd = speed * (0.35 + Math.random() * 0.85);
+    p.pos.copy(origin).add(new THREE.Vector3(
+      (Math.random() - 0.5) * 0.4 * scaleMult,
+      (Math.random() - 0.5) * 0.4 * scaleMult,
+      (Math.random() - 0.5) * 0.4 * scaleMult
+    ));
+    p.vel.set(
+      Math.sin(phi) * Math.cos(theta) * spd,
+      Math.abs(Math.cos(phi)) * spd * 0.85 + 1.4,
+      Math.sin(phi) * Math.sin(theta) * spd * 0.7
+    );
+    p.rot.set(Math.random() * 6, Math.random() * 6, Math.random() * 6);
+    p.angVel.set((Math.random() - 0.5) * 9, (Math.random() - 0.5) * 9, (Math.random() - 0.5) * 9);
+    p.scale = (0.55 + Math.random() * 0.95) * scaleMult;
+    p.flutterPhase = Math.random() * 6.28;
+  }
+}
+
+// 5B. Soft Feathered Volumetric Dust / Pop / Locomotive Steam Puffs (InstancedMesh billboards!)
+const MAX_PUFFS = 110;
+const puffGeo = new THREE.PlaneGeometry(1.15, 1.15);
+const puffMat = new THREE.MeshBasicMaterial({
+  map: softPuffTex,
+  color: 0xffffff,
+  transparent: true,
+  opacity: 0.72,
+  depthWrite: false,
+  side: THREE.DoubleSide
+});
+const puffInst = new THREE.InstancedMesh(puffGeo, puffMat, MAX_PUFFS);
+puffInst.frustumCulled = false;
+puffInst.renderOrder = 3;
+scene.add(puffInst);
+const puffPool = Array.from({ length: MAX_PUFFS }, () => ({
+  alive: false, life: 0, maxLife: 1,
+  pos: new THREE.Vector3(), vel: new THREE.Vector3(),
+  baseScale: 0.5, growRate: 1.5, buoyancy: 1.2
+}));
+let puffCursor = 0;
+
+function spawnDustBurst(origin, count, hexColor, baseScale = 0.35, speed = 3.2, buoyancy = 0.8) {
+  _color.setHex(hexColor);
+  for (let i = 0; i < count; i++) {
+    const idx = puffCursor++ % MAX_PUFFS;
+    const p = puffPool[idx];
+    p.alive = true;
+    p.life = 0;
+    p.maxLife = 0.85 + Math.random() * 0.85;
+    p.pos.copy(origin).add(new THREE.Vector3(
+      (Math.random() - 0.5) * baseScale * 0.8,
+      (Math.random() - 0.5) * baseScale * 0.8,
+      (Math.random() - 0.5) * baseScale * 0.8
+    ));
+    const ang = Math.random() * Math.PI * 2;
+    const elev = (Math.random() - 0.35) * Math.PI;
+    const spd = speed * (0.3 + Math.random() * 0.8);
+    p.vel.set(Math.cos(ang) * Math.cos(elev) * spd, Math.sin(elev) * spd + 0.6, Math.sin(ang) * Math.cos(elev) * spd * 0.7);
+    p.baseScale = baseScale * (0.65 + Math.random() * 0.65);
+    p.growRate = 1.6 + Math.random() * 1.1;
+    p.buoyancy = buoyancy;
+    puffInst.setColorAt(idx, _color);
+  }
+  if (puffInst.instanceColor) puffInst.instanceColor.needsUpdate = true;
+}
+
+function spawnSteamPuff(origin, velocity, scale = 0.58) {
+  const idx = puffCursor++ % MAX_PUFFS;
+  const p = puffPool[idx];
+  p.alive = true;
+  p.life = 0;
+  p.maxLife = 1.45 + Math.random() * 0.55;
+  p.pos.copy(origin);
+  p.vel.copy(velocity);
+  p.baseScale = scale;
+  p.growRate = 2.6;
+  p.buoyancy = 2.4;
+  _color.setHex(0xffffff);
+  puffInst.setColorAt(idx, _color);
+  if (puffInst.instanceColor) puffInst.instanceColor.needsUpdate = true;
+}
+
+// 5C. Detached Fluttering 3D Leaves (InstancedMesh pool)
+const MAX_LEAVES = 55;
+const leafInst = new THREE.InstancedMesh(sharedLeafGeo, leafMat, MAX_LEAVES);
+leafInst.castShadow = true;
+leafInst.frustumCulled = false;
+scene.add(leafInst);
+const leafPool = Array.from({ length: MAX_LEAVES }, () => ({
+  alive: false, life: 0, maxLife: 3,
+  pos: new THREE.Vector3(), vel: new THREE.Vector3(),
+  rot: new THREE.Euler(), scale: 0.75, phase: 0
+}));
+let leafCursor = 0;
+
+function spawnFallingLeaves(origin, count, spread = 2.2) {
+  for (let i = 0; i < count; i++) {
+    const p = leafPool[leafCursor++ % MAX_LEAVES];
+    p.alive = true;
+    p.life = 0;
+    p.maxLife = 2.8 + Math.random() * 1.8;
+    p.pos.copy(origin).add(new THREE.Vector3(
+      (Math.random() - 0.5) * spread,
+      (Math.random() - 0.5) * 0.6,
+      (Math.random() - 0.5) * 0.8
+    ));
+    p.vel.set((Math.random() - 0.5) * 2.8, 0.8 + Math.random() * 2.4, (Math.random() - 0.5) * 1.8);
+    p.rot.set(Math.random() * 6, Math.random() * 6, Math.random() * 6);
+    p.scale = 0.55 + Math.random() * 0.5;
+    p.phase = Math.random() * 6.28;
+  }
+}
+
+// 5D. Wood Splinters & Bark Chips for CRACK! (InstancedMesh pool)
+const MAX_SPLINTERS = 60;
+const splinterGeo = new THREE.BoxGeometry(0.055, 0.34, 0.04);
+const splinterInstMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.82 });
+const splinterInst = new THREE.InstancedMesh(splinterGeo, splinterInstMat, MAX_SPLINTERS);
+splinterInst.castShadow = false;
+splinterInst.frustumCulled = false;
+scene.add(splinterInst);
+const splinterPool = Array.from({ length: MAX_SPLINTERS }, () => ({
+  alive: false, life: 0, maxLife: 2,
+  pos: new THREE.Vector3(), vel: new THREE.Vector3(),
+  rot: new THREE.Euler(), angVel: new THREE.Vector3(),
+  sx: 1, sy: 1, sz: 1
+}));
+let splinterCursor = 0;
+
+function spawnWoodSplinters(origin, count) {
+  for (let i = 0; i < count; i++) {
+    const idx = splinterCursor++ % MAX_SPLINTERS;
+    const p = splinterPool[idx];
+    p.alive = true;
+    p.life = 0;
+    p.maxLife = 1.6 + Math.random() * 1.0;
+    p.pos.copy(origin).add(new THREE.Vector3((Math.random() - 0.5) * 0.16, (Math.random() - 0.5) * 0.16, (Math.random() - 0.5) * 0.16));
+    const ang = Math.random() * Math.PI * 2;
+    const spd = 2.2 + Math.random() * 5.8;
+    p.vel.set(Math.cos(ang) * spd * 0.85, 1.5 + Math.random() * 4.2, Math.sin(ang) * spd * 0.7);
+    p.rot.set(Math.random() * 6, Math.random() * 6, Math.random() * 6);
+    p.angVel.set((Math.random() - 0.5) * 18, (Math.random() - 0.5) * 18, (Math.random() - 0.5) * 18);
+    const isBark = Math.random() < 0.38;
+    p.sx = isBark ? (0.9 + Math.random() * 1.1) : (0.5 + Math.random() * 0.8);
+    p.sy = isBark ? (0.45 + Math.random() * 0.55) : (0.7 + Math.random() * 1.5);
+    p.sz = 0.6 + Math.random() * 0.7;
+    _color.setHex(isBark ? 0x5c3f28 : 0xe9cf9e);
+    splinterInst.setColorAt(idx, _color);
+  }
+  if (splinterInst.instanceColor) splinterInst.instanceColor.needsUpdate = true;
+}
+
+function clearAllParticles() {
+  for (let i = 0; i < MAX_SILK; i++) silkPool[i].alive = false;
+  for (let i = 0; i < MAX_PUFFS; i++) puffPool[i].alive = false;
+  for (let i = 0; i < MAX_LEAVES; i++) leafPool[i].alive = false;
+  for (let i = 0; i < MAX_SPLINTERS; i++) splinterPool[i].alive = false;
+}
+
+function updateAllParticles(dt, timeSec) {
+  // Silk ribbons
+  for (let i = 0; i < MAX_SILK; i++) {
+    const p = silkPool[i];
+    if (!p.alive) {
+      _dummy.scale.setScalar(0);
+      _dummy.updateMatrix();
+      silkInst.setMatrixAt(i, _dummy.matrix);
+      continue;
+    }
+    p.life += dt;
+    if (p.life >= p.maxLife) { p.alive = false; _dummy.scale.setScalar(0); _dummy.updateMatrix(); silkInst.setMatrixAt(i, _dummy.matrix); continue; }
+    const u = p.life / p.maxLife;
+    p.vel.multiplyScalar(Math.pow(0.24, dt));
+    p.vel.y -= 2.4 * dt;
+    p.pos.addScaledVector(p.vel, dt);
+    p.pos.x += Math.sin(timeSec * 5.5 + p.flutterPhase) * 0.65 * dt;
+    p.rot.x += p.angVel.x * dt;
+    p.rot.y += p.angVel.y * dt;
+    p.rot.z += p.angVel.z * dt;
+    const sc = p.scale * (1 - Math.pow(u, 2.2));
+    _dummy.position.copy(p.pos);
+    _dummy.rotation.copy(p.rot);
+    _dummy.scale.setScalar(sc);
+    _dummy.updateMatrix();
+    silkInst.setMatrixAt(i, _dummy.matrix);
+  }
+  silkInst.instanceMatrix.needsUpdate = true;
+
+  // Volumetric dust / steam puffs
+  for (let i = 0; i < MAX_PUFFS; i++) {
+    const p = puffPool[i];
+    if (!p.alive) {
+      _dummy.scale.setScalar(0);
+      _dummy.updateMatrix();
+      puffInst.setMatrixAt(i, _dummy.matrix);
+      continue;
+    }
+    p.life += dt;
+    if (p.life >= p.maxLife) { p.alive = false; _dummy.scale.setScalar(0); _dummy.updateMatrix(); puffInst.setMatrixAt(i, _dummy.matrix); continue; }
+    const u = p.life / p.maxLife;
+    p.vel.multiplyScalar(Math.pow(0.32, dt));
+    p.vel.y += p.buoyancy * dt;
+    p.pos.addScaledVector(p.vel, dt);
+    // Expand swiftly then dissolve gently away; orient billboard squarely toward camera
+    const env = u < 0.18 ? (u / 0.18) : Math.pow(1 - (u - 0.18) / 0.82, 1.4);
+    const sc = p.baseScale * (0.95 + u * p.growRate) * env;
+    _dummy.position.copy(p.pos);
+    _dummy.quaternion.copy(camera.quaternion);
+    _dummy.rotateZ(u * 1.1 + i * 0.7);
+    _dummy.scale.setScalar(Math.max(0.0001, sc));
+    _dummy.updateMatrix();
+    puffInst.setMatrixAt(i, _dummy.matrix);
+  }
+  puffInst.instanceMatrix.needsUpdate = true;
+
+  // Detached leaves
+  for (let i = 0; i < MAX_LEAVES; i++) {
+    const p = leafPool[i];
+    if (!p.alive) {
+      _dummy.scale.setScalar(0);
+      _dummy.updateMatrix();
+      leafInst.setMatrixAt(i, _dummy.matrix);
+      continue;
+    }
+    p.life += dt;
+    if (p.life >= p.maxLife) { p.alive = false; _dummy.scale.setScalar(0); _dummy.updateMatrix(); leafInst.setMatrixAt(i, _dummy.matrix); continue; }
+    const u = p.life / p.maxLife;
+    p.vel.x *= Math.pow(0.35, dt);
+    p.vel.z *= Math.pow(0.35, dt);
+    p.vel.y = Math.max(-2.6, p.vel.y - 3.8 * dt);
+    p.pos.addScaledVector(p.vel, dt);
+    p.pos.x += Math.sin(timeSec * 3.8 + p.phase) * 1.15 * dt;
+    p.rot.x += Math.cos(timeSec * 4.2 + p.phase) * 2.5 * dt;
+    p.rot.y += 1.9 * dt;
+    p.rot.z = Math.sin(timeSec * 3.8 + p.phase) * 0.85;
+    const sc = p.scale * (u > 0.75 ? (1 - (u - 0.75) / 0.25) : 1);
+    _dummy.position.copy(p.pos);
+    _dummy.rotation.copy(p.rot);
+    _dummy.scale.setScalar(sc);
+    _dummy.updateMatrix();
+    leafInst.setMatrixAt(i, _dummy.matrix);
+  }
+  leafInst.instanceMatrix.needsUpdate = true;
+
+  // Wood splinters
+  for (let i = 0; i < MAX_SPLINTERS; i++) {
+    const p = splinterPool[i];
+    if (!p.alive) {
+      _dummy.scale.setScalar(0);
+      _dummy.updateMatrix();
+      splinterInst.setMatrixAt(i, _dummy.matrix);
+      continue;
+    }
+    p.life += dt;
+    if (p.life >= p.maxLife) { p.alive = false; _dummy.scale.setScalar(0); _dummy.updateMatrix(); splinterInst.setMatrixAt(i, _dummy.matrix); continue; }
+    p.vel.y -= 16.5 * dt;
+    p.pos.addScaledVector(p.vel, dt);
+    p.rot.x += p.angVel.x * dt;
+    p.rot.y += p.angVel.y * dt;
+    p.rot.z += p.angVel.z * dt;
+    const u = p.life / p.maxLife;
+    const sc = u > 0.8 ? (1 - (u - 0.8) / 0.2) : 1;
+    _dummy.position.copy(p.pos);
+    _dummy.rotation.copy(p.rot);
+    _dummy.scale.set(p.sx * sc, p.sy * sc, p.sz * sc);
+    _dummy.updateMatrix();
+    splinterInst.setMatrixAt(i, _dummy.matrix);
+  }
+  splinterInst.instanceMatrix.needsUpdate = true;
+}
+
+// ============================================================================
+// 6. ARTICULATED BUTTERFLY WING RIG
+// ============================================================================
+function createWingPair(wingTex, wingSpan, emissiveHex = 0x221100, emissiveStrength = 0.24) {
+  const group = new THREE.Group();
+
+  // Gently cambered curved wing membrane plane (rooted at x = 0 extending to +wingSpan)
+  function buildWingGeo(sign) {
+    const geo = new THREE.PlaneGeometry(wingSpan, wingSpan * 0.96, 8, 6);
+    geo.translate(wingSpan * 0.5, 0, 0);
+    const p = geo.attributes.position;
+    for (let i = 0; i < p.count; i++) {
+      const x = p.getX(i);
+      const y = p.getY(i);
+      const u = x / wingSpan; // 0..1
+      // Subtle aerodynamic arch & feather tip curve
+      const camber = Math.sin(u * Math.PI) * wingSpan * 0.065;
+      const twist = u * (y / wingSpan) * wingSpan * 0.05;
+      p.setZ(i, camber + twist);
+      if (sign < 0) p.setX(i, -x);
+    }
+    if (sign < 0) {
+      // Flip winding order when mirroring X so normals face cleanly
+      const idx = geo.index;
+      for (let i = 0; i < idx.count; i += 3) {
+        const b = idx.getX(i + 1);
+        idx.setX(i + 1, idx.getX(i + 2));
+        idx.setX(i + 2, b);
+      }
+    }
+    geo.computeVertexNormals();
+    return geo;
+  }
+
+  const mat = new THREE.MeshStandardMaterial({
+    map: wingTex,
+    alphaTest: 0.25,
+    side: THREE.DoubleSide,
+    roughness: 0.36,
+    metalness: 0.10,
+    emissive: new THREE.Color(emissiveHex),
+    emissiveIntensity: emissiveStrength * 0.55
+  });
+
+  const rightPivot = new THREE.Group();
+  const rightMesh = new THREE.Mesh(buildWingGeo(1), mat);
+  rightMesh.castShadow = true;
+  rightMesh.receiveShadow = true;
+  rightPivot.add(rightMesh);
+  group.add(rightPivot);
+
+  const leftPivot = new THREE.Group();
+  const leftMesh = new THREE.Mesh(buildWingGeo(-1), mat);
+  leftMesh.castShadow = true;
+  leftMesh.receiveShadow = true;
+  leftPivot.add(leftMesh);
+  group.add(leftPivot);
+
+  function setFlap(phase, amp = 0.85, baseLift = 0.22, fold = 0) {
+    // Organic butterfly downstroke (snappier power stroke down, buoyant lift up)
+    const raw = Math.sin(phase);
+    const shaped = raw + 0.18 * Math.sin(phase * 2 - 0.6);
+    const ang = THREE.MathUtils.lerp(baseLift + shaped * amp, 1.38, fold);
+    // Wing pitch feathering on downstroke vs upstroke
+    const pitch = Math.cos(phase) * 0.22 * (1 - fold);
+    rightPivot.rotation.set(pitch, -0.14 - fold * 0.2, ang);
+    leftPivot.rotation.set(pitch, 0.14 + fold * 0.2, -ang);
+  }
+
+  return { group, leftPivot, rightPivot, setFlap };
+}
+
+// ============================================================================
+// 7. SHARED HUGE CATERPILLAR EYES & FEELERS (USED ON CATERPILLAR + FINALE HIPPO!)
+// ============================================================================
+function createCaterpillarEyesAndFeelers(scale = 1.0) {
+  const root = new THREE.Group();
+
+  const scleraMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    roughness: 0.12,
+    metalness: 0.04
+  });
+  const pupilMat = new THREE.MeshStandardMaterial({
+    color: 0x0b0e14,
+    roughness: 0.08,
+    metalness: 0.15
+  });
+  const glintMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+  const lidMat = new THREE.MeshStandardMaterial({ color: 0x67cb2b, roughness: 0.45 });
+  const feelerMat = new THREE.MeshStandardMaterial({ color: 0x45a81c, roughness: 0.42 });
+  const bulbMat = new THREE.MeshStandardMaterial({
+    color: 0xf4e83a,
+    roughness: 0.3,
+    emissive: new THREE.Color(0x5a4c00),
+    emissiveIntensity: 0.18
+  });
+
+  const eyes = [];
+  [-1, 1].forEach((side) => {
+    const eyeSocket = new THREE.Group();
+    eyeSocket.position.set(side * 0.118 * scale, 0.075 * scale, 0.11 * scale);
+    root.add(eyeSocket);
+
+    const globe = new THREE.Mesh(new THREE.SphereGeometry(0.118 * scale, 18, 14), scleraMat);
+    globe.castShadow = true;
+    eyeSocket.add(globe);
+
+    const pupilPivot = new THREE.Group();
+    eyeSocket.add(pupilPivot);
+
+    // Rich glossy emerald-hazel iris & bold black pupil sitting PROUD on the front surface!
+    const iris = new THREE.Mesh(
+      new THREE.SphereGeometry(0.066 * scale, 14, 12),
+      new THREE.MeshStandardMaterial({ color: 0x264d1a, roughness: 0.14 })
+    );
+    iris.position.set(0, 0, 0.104 * scale);
+    iris.scale.set(1, 1, 0.32);
+    pupilPivot.add(iris);
+
+    const pupil = new THREE.Mesh(new THREE.SphereGeometry(0.048 * scale, 14, 12), pupilMat);
+    pupil.position.set(0, 0, 0.113 * scale);
+    pupil.scale.set(1, 1, 0.28);
+    pupilPivot.add(pupil);
+
+    // Double Pixar-style crisp specular eye catchlights!
+    const glint = new THREE.Mesh(new THREE.SphereGeometry(0.021 * scale, 8, 8), glintMat);
+    glint.position.set(0.024 * scale, 0.026 * scale, 0.128 * scale);
+    pupilPivot.add(glint);
+
+    const glint2 = new THREE.Mesh(new THREE.SphereGeometry(0.011 * scale, 8, 8), glintMat);
+    glint2.position.set(-0.020 * scale, -0.018 * scale, 0.126 * scale);
+    pupilPivot.add(glint2);
+
+    // Expressive upper eyelid shell — tucks cleanly BACK behind eye when open, snaps down on blink/anger!
+    const upperLid = new THREE.Mesh(
+      new THREE.SphereGeometry(0.126 * scale, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.48),
+      lidMat
+    );
+    upperLid.rotation.x = -1.65;
+    eyeSocket.add(upperLid);
+
+    eyes.push({ socket: eyeSocket, pupilPivot, upperLid, side });
+  });
+
+  // Two cute curling bright-green feelers / antennae with yellow bulbs
+  const feelers = [];
+  [-1, 1].forEach((side) => {
+    const fPivot = new THREE.Group();
+    fPivot.position.set(side * 0.085 * scale, 0.155 * scale, 0.02 * scale);
+    root.add(fPivot);
+
+    const curve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(0, 0, 0),
+      new THREE.Vector3(side * 0.05 * scale, 0.14 * scale, 0.03 * scale),
+      new THREE.Vector3(side * 0.13 * scale, 0.25 * scale, 0.08 * scale),
+      new THREE.Vector3(side * 0.18 * scale, 0.22 * scale, 0.12 * scale)
+    ]);
+    const stalk = new THREE.Mesh(new THREE.TubeGeometry(curve, 12, 0.018 * scale, 8, false), feelerMat);
+    stalk.castShadow = true;
+    fPivot.add(stalk);
+
+    const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.042 * scale, 12, 10), bulbMat);
+    bulb.position.set(side * 0.18 * scale, 0.22 * scale, 0.12 * scale);
+    bulb.castShadow = true;
+    fPivot.add(bulb);
+
+    feelers.push({ pivot: fPivot, side });
+  });
+
+  function setExpression({ lookX = 0, lookY = 0, blink = 0, shock = 0, anger = 0, feelerWiggle = 0, feelerDroop = 0 }) {
+    for (let i = 0; i < eyes.length; i++) {
+      const e = eyes[i];
+      e.pupilPivot.rotation.y = THREE.MathUtils.clamp(lookX, -0.78, 0.78);
+      e.pupilPivot.rotation.x = THREE.MathUtils.clamp(-lookY, -0.78, 0.78);
+      const eyeScale = 1 + shock * 0.24;
+      e.socket.scale.setScalar(eyeScale);
+      // Tucked cleanly onto the back (-1.58) when open; rotates forward (+1.48) to blink fully shut!
+      const openRot = -1.58 - shock * 0.14;
+      const closeRot = 1.48;
+      e.upperLid.rotation.x = THREE.MathUtils.lerp(openRot, closeRot, blink) + anger * 0.95;
+      e.upperLid.rotation.z = e.side * anger * 0.42;
+    }
+    for (let i = 0; i < feelers.length; i++) {
+      const f = feelers[i];
+      f.pivot.rotation.z = -f.side * feelerDroop * 0.55 + Math.sin(feelerWiggle + i * 1.4) * 0.14;
+      f.pivot.rotation.x = feelerDroop * 0.35 + Math.cos(feelerWiggle * 1.3 + i) * 0.12 - shock * 0.45;
+    }
+  }
+
+  return { root, eyes, feelers, setExpression, lidMat };
+}
+
+// ============================================================================
+// 8. TINY CATERPILLAR WITH HUGE EYES & FEELERS
+// ============================================================================
+function createCaterpillarRig() {
+  const root = new THREE.Group();
+
+  const greenBright = new THREE.MeshStandardMaterial({ color: 0x62c928, roughness: 0.42, metalness: 0.04 });
+  const greenDeep = new THREE.MeshStandardMaterial({ color: 0x3b9d1c, roughness: 0.48, metalness: 0.04 });
+  const bellyYellow = new THREE.MeshStandardMaterial({ color: 0xdcf04a, roughness: 0.46 });
+  const footMat = new THREE.MeshStandardMaterial({ color: 0x2c6e14, roughness: 0.55 });
+
+  // 6 overlapping plump body segments (trailing behind head along -X so caterpillar faces +X)
+  const segments = [];
+  const segRadii = [0.132, 0.142, 0.146, 0.138, 0.124, 0.102];
+  for (let i = 0; i < segRadii.length; i++) {
+    const sg = new THREE.Group();
+    const r = segRadii[i];
+    const body = new THREE.Mesh(
+      new THREE.SphereGeometry(r, 14, 12),
+      i % 2 === 0 ? greenBright : greenDeep
+    );
+    body.scale.set(1.12, 0.96, 1.0);
+    body.castShadow = true;
+    body.receiveShadow = true;
+    sg.add(body);
+
+    // Sunny yellow dorsal stripe spot
+    const stripe = new THREE.Mesh(new THREE.SphereGeometry(r * 0.55, 10, 8), bellyYellow);
+    stripe.position.set(0, r * 0.62, 0);
+    stripe.scale.set(0.85, 0.42, 1.15);
+    sg.add(stripe);
+
+    // Cute tiny proleg nubs underneath
+    if (i < 5) {
+      [-1, 1].forEach((s) => {
+        const leg = new THREE.Mesh(new THREE.SphereGeometry(0.036, 8, 6), footMat);
+        leg.position.set(0, -r * 0.85, s * r * 0.52);
+        sg.add(leg);
+      });
+    }
+
+    root.add(sg);
+    segments.push({ group: sg, r, idx: i });
+  }
+
+  // Head group at front (+X)
+  const headGroup = new THREE.Group();
+  root.add(headGroup);
+
+  const headMesh = new THREE.Mesh(new THREE.SphereGeometry(0.155, 16, 14), greenBright);
+  headMesh.scale.set(1.02, 1.05, 1.08);
+  headMesh.castShadow = true;
+  headMesh.receiveShadow = true;
+  headGroup.add(headMesh);
+
+  // Cute rosy cheeks & little expressive mouth
+  const cheekMat = new THREE.MeshStandardMaterial({ color: 0xff8b94, roughness: 0.5 });
+  [-1, 1].forEach((s) => {
+    const ch = new THREE.Mesh(new THREE.SphereGeometry(0.032, 8, 8), cheekMat);
+    ch.position.set(0.11, -0.02, s * 0.095);
+    headGroup.add(ch);
+  });
+
+  // Huge expressive eyes + curling feelers mounted facing +X / slightly toward camera
+  const faceRig = createCaterpillarEyesAndFeelers(0.95);
+  faceRig.root.rotation.y = Math.PI * 0.5;
+  faceRig.root.position.set(0.05, 0.05, 0);
+  headGroup.add(faceRig.root);
+
+  function setPose(opts) {
+    const {
+      crawlPhase = 0,
+      inchAmp = 0,
+      headPitch = 0,
+      headYaw = 0,
+      hopY = 0,
+      tiltZ = 0,
+      lookX = 0,
+      lookY = 0,
+      blink = 0,
+      shock = 0,
+      anger = 0,
+      feelerWiggle = 0,
+      feelerDroop = 0
+    } = opts;
+
+    // Genuine inchworm wave: arches middle up while scrunching length
+    const arch = Math.max(0, Math.sin(crawlPhase)) * inchAmp;
+    const spacing = 0.145 * (1 - arch * 0.34);
+
+    headGroup.position.set(0.12 + (1 - arch) * 0.06 * inchAmp, 0.155 + hopY + Math.sin(crawlPhase * 2) * 0.015 * inchAmp, 0);
+    headGroup.rotation.set(0, headYaw, headPitch + tiltZ);
+
+    for (let i = 0; i < segments.length; i++) {
+      const s = segments[i];
+      const u = (i + 1) / (segments.length + 1);
+      const hump = Math.sin(u * Math.PI) * arch * 0.22;
+      s.group.position.set(
+        headGroup.position.x - (i + 1) * spacing,
+        s.r + hopY + hump,
+        Math.sin(crawlPhase + i * 0.5) * 0.012 * inchAmp
+      );
+      s.group.rotation.z = Math.cos(u * Math.PI) * arch * 0.45 + tiltZ * 0.5;
+    }
+
+    faceRig.setExpression({ lookX, lookY, blink, shock, anger, feelerWiggle, feelerDroop });
+  }
+
+  return { root, headGroup, faceRig, setPose };
+}
+
+const mainCaterpillar = createCaterpillarRig();
+scene.add(mainCaterpillar.root);
+
+// Static twin caterpillar on seamless loop upper branch
+const nextCaterpillar = createCaterpillarRig();
+nextBranch.root.add(nextCaterpillar.root);
+
+// ============================================================================
+// 9. SCULPTED HIPPO BUILDER (WINGED MONARCH BEAT 1 + CATERPILLAR-EYED FINALE BEAT 4)
+// ============================================================================
+function createHippoRig(mode = 'winged') {
+  const root = new THREE.Group();
+
+  const hideMat = new THREE.MeshStandardMaterial({
+    map: hippoTex.map,
+    bumpMap: hippoTex.bumpMap,
+    bumpScale: 0.035,
+    roughness: 0.54,
+    metalness: 0.04
+  });
+  const pinkHideMat = new THREE.MeshStandardMaterial({
+    color: 0xb98d96,
+    bumpMap: hippoTex.bumpMap,
+    bumpScale: 0.02,
+    roughness: 0.52
+  });
+  const darkNostrilMat = new THREE.MeshStandardMaterial({ color: 0x2b1d24, roughness: 0.65 });
+  const ivoryMat = new THREE.MeshStandardMaterial({ color: 0xf7f1dc, roughness: 0.28 });
+
+  const bodyPivot = new THREE.Group();
+  root.add(bodyPivot);
+
+  // Chubby barrel torso + heavy hanging belly + wide rump haunches
+  const torso = new THREE.Mesh(new THREE.SphereGeometry(0.86, 26, 20), hideMat);
+  torso.scale.set(1.24, 0.96, 0.95);
+  torso.castShadow = true;
+  torso.receiveShadow = true;
+  bodyPivot.add(torso);
+
+  const belly = new THREE.Mesh(new THREE.SphereGeometry(0.76, 20, 16), pinkHideMat);
+  belly.scale.set(1.12, 0.72, 0.88);
+  belly.position.set(0.02, -0.32, 0);
+  belly.castShadow = true;
+  belly.receiveShadow = true;
+  bodyPivot.add(belly);
+
+  const rump = new THREE.Mesh(new THREE.SphereGeometry(0.68, 20, 16), hideMat);
+  rump.scale.set(1.0, 0.94, 0.92);
+  rump.position.set(-0.62, 0.04, 0);
+  rump.castShadow = true;
+  rump.receiveShadow = true;
+  bodyPivot.add(rump);
+
+  // Cute flicking hippo tail
+  const tailPivot = new THREE.Group();
+  tailPivot.position.set(-1.18, 0.08, 0);
+  bodyPivot.add(tailPivot);
+  const tailStem = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.055, 0.34, 8), hideMat);
+  tailStem.rotation.z = -0.6;
+  tailStem.position.set(-0.1, -0.1, 0);
+  tailPivot.add(tailStem);
+  const tailTuft = new THREE.Mesh(new THREE.SphereGeometry(0.08, 8, 8), darkNostrilMat);
+  tailTuft.scale.set(1.3, 0.7, 0.7);
+  tailTuft.position.set(-0.22, -0.22, 0);
+  tailPivot.add(tailTuft);
+
+  // 4 chunky stubby hippo legs with 3 rounded toenails each
+  const legs = [];
+  const legSpecs = [
+    [0.54, -0.46, 0.44],
+    [0.54, -0.46, -0.44],
+    [-0.56, -0.44, 0.44],
+    [-0.56, -0.44, -0.44]
+  ];
+  legSpecs.forEach(([lx, ly, lz], idx) => {
+    const lp = new THREE.Group();
+    lp.position.set(lx, ly, lz);
+    bodyPivot.add(lp);
+
+    const upper = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.18, 0.56, 12), hideMat);
+    upper.position.set(0, -0.22, 0);
+    upper.castShadow = true;
+    upper.receiveShadow = true;
+    lp.add(upper);
+
+    const foot = new THREE.Mesh(new THREE.SphereGeometry(0.20, 12, 10), hideMat);
+    foot.scale.set(1.12, 0.65, 1.05);
+    foot.position.set(0.04, -0.48, 0);
+    foot.castShadow = true;
+    lp.add(foot);
+
+    // 3 cute rounded ivory toenails per foot
+    for (let t = -1; t <= 1; t++) {
+      const nail = new THREE.Mesh(new THREE.SphereGeometry(0.052, 8, 6), ivoryMat);
+      nail.position.set(0.18, -0.52, t * 0.085);
+      nail.scale.set(0.95, 0.75, 0.85);
+      lp.add(nail);
+    }
+    legs.push({ pivot: lp, idx, side: lz > 0 ? 1 : -1 });
+  });
+
+  // Articulated Hippo Head (faces +X)
+  const headPivot = new THREE.Group();
+  headPivot.position.set(0.86, 0.16, 0);
+  bodyPivot.add(headPivot);
+
+  // Broad cranium
+  const cranium = new THREE.Mesh(new THREE.SphereGeometry(0.56, 20, 16), hideMat);
+  cranium.scale.set(1.05, 0.94, 0.98);
+  cranium.position.set(0.14, 0.10, 0);
+  cranium.castShadow = true;
+  cranium.receiveShadow = true;
+  headPivot.add(cranium);
+
+  // Iconic wide squared/boxy hippo snout (unmistakable anatomical signature!)
+  const snoutUpper = new THREE.Mesh(new THREE.SphereGeometry(0.52, 22, 16), hideMat);
+  snoutUpper.scale.set(1.15, 0.72, 1.08);
+  snoutUpper.position.set(0.68, -0.02, 0);
+  snoutUpper.castShadow = true;
+  snoutUpper.receiveShadow = true;
+  headPivot.add(snoutUpper);
+
+  // Twin chunky hippo cheek/muzzle pads that square off the front snout
+  [-1, 1].forEach((s) => {
+    const pad = new THREE.Mesh(new THREE.SphereGeometry(0.28, 14, 12), pinkHideMat);
+    pad.scale.set(1.18, 0.82, 0.92);
+    pad.position.set(0.94, -0.08, s * 0.25);
+    pad.castShadow = true;
+    headPivot.add(pad);
+
+    // Raised nostril dome & dark oval nostril cavity
+    const nDome = new THREE.Mesh(new THREE.SphereGeometry(0.125, 12, 10), hideMat);
+    nDome.position.set(1.02, 0.16, s * 0.22);
+    headPivot.add(nDome);
+
+    const nHole = new THREE.Mesh(new THREE.SphereGeometry(0.068, 10, 8), darkNostrilMat);
+    nHole.scale.set(0.65, 0.8, 1.0);
+    nHole.position.set(1.11, 0.18, s * 0.23);
+    headPivot.add(nHole);
+  });
+
+  // Thick smiling lower jaw & two cute ivory hippo stubby tusks peeking up
+  const lowerJaw = new THREE.Mesh(new THREE.SphereGeometry(0.46, 18, 12), pinkHideMat);
+  lowerJaw.scale.set(1.12, 0.44, 0.96);
+  lowerJaw.position.set(0.68, -0.32, 0);
+  lowerJaw.castShadow = true;
+  headPivot.add(lowerJaw);
+
+  [-1, 1].forEach((s) => {
+    const tusk = new THREE.Mesh(new THREE.ConeGeometry(0.055, 0.16, 8), ivoryMat);
+    tusk.position.set(0.98, -0.20, s * 0.26);
+    tusk.rotation.z = -0.18;
+    tusk.rotation.x = s * 0.15;
+    headPivot.add(tusk);
+  });
+
+  // Small iconic rounded hippo ears perched atop cranium
+  const ears = [];
+  [-1, 1].forEach((s) => {
+    const ep = new THREE.Group();
+    ep.position.set(-0.08, 0.54, s * 0.36);
+    headPivot.add(ep);
+    const earOut = new THREE.Mesh(new THREE.SphereGeometry(0.14, 12, 10), hideMat);
+    earOut.scale.set(0.55, 1.15, 0.88);
+    earOut.castShadow = true;
+    ep.add(earOut);
+    const earIn = new THREE.Mesh(new THREE.SphereGeometry(0.085, 10, 8), pinkHideMat);
+    earIn.scale.set(0.45, 0.95, 0.7);
+    earIn.position.set(0.035, 0, 0);
+    ep.add(earIn);
+    ears.push({ pivot: ep, side: s });
+  });
+
+  // Mode-specific eyes, feelers, and wings!
+  let wingRig = null;
+  let caterpillarFace = null;
+
+  if (mode === 'winged') {
+    // Realistic glossy hippo eyes with white catchlights
+    const eyeDark = new THREE.MeshStandardMaterial({ color: 0x161215, roughness: 0.1, metalness: 0.1 });
+    const eyeWhite = new THREE.MeshBasicMaterial({ color: 0xffffff });
+    [-1, 1].forEach((s) => {
+      const brow = new THREE.Mesh(new THREE.SphereGeometry(0.14, 12, 10), hideMat);
+      brow.position.set(0.38, 0.36, s * 0.34);
+      headPivot.add(brow);
+      const ey = new THREE.Mesh(new THREE.SphereGeometry(0.085, 12, 10), eyeDark);
+      ey.position.set(0.45, 0.34, s * 0.38);
+      headPivot.add(ey);
+      const gl = new THREE.Mesh(new THREE.SphereGeometry(0.025, 8, 8), eyeWhite);
+      gl.position.set(0.51, 0.37, s * 0.41);
+      headPivot.add(gl);
+    });
+
+    // HUGE Monarch Butterfly Wings ("as wide as the picture"!)
+    wingRig = createWingPair(wingMonarchTex, 3.65, 0x5c2400, 0.25);
+    wingRig.group.position.set(0.08, 0.62, 0);
+    wingRig.group.rotation.y = Math.PI * 0.5; // wings spread perpendicular to body (+Z/-Z)
+    bodyPivot.add(wingRig.group);
+  } else {
+    // FINALE MODE: NO WINGS AT ALL! Instead, mounts the Caterpillar's EXACT huge eyes & curling green feelers!
+    caterpillarFace = createCaterpillarEyesAndFeelers(2.35);
+    caterpillarFace.root.rotation.y = Math.PI * 0.5;
+    caterpillarFace.root.position.set(0.34, 0.34, 0);
+    headPivot.add(caterpillarFace.root);
+  }
+
+  function animateLegs(phase, amp = 0.25, flail = false) {
+    for (let i = 0; i < legs.length; i++) {
+      const l = legs[i];
+      if (flail) {
+        l.pivot.rotation.z = Math.sin(phase * 3.2 + i * 1.7) * 0.75;
+        l.pivot.rotation.x = l.side * (0.35 + Math.cos(phase * 2.8 + i) * 0.35);
+      } else {
+        l.pivot.rotation.z = Math.sin(phase + i * 1.55) * amp;
+        l.pivot.rotation.x = l.side * 0.08;
+      }
+    }
+    tailPivot.rotation.z = Math.sin(phase * 2.3) * 0.35;
+    for (let i = 0; i < ears.length; i++) {
+      ears[i].pivot.rotation.x = ears[i].side * Math.sin(phase * 1.8 + i) * 0.12;
+    }
+  }
+
+  return { root, bodyPivot, headPivot, wingRig, caterpillarFace, legs, animateLegs };
+}
+
+const wingedHippo = createHippoRig('winged');
+wingedHippo.root.visible = false;
+scene.add(wingedHippo.root);
+
+const finaleHippo = createHippoRig('caterpillarFinale');
+finaleHippo.root.visible = false;
+scene.add(finaleHippo.root);
+
+// ============================================================================
+// 10. SCULPTED T. REX WITH PINK BUTTERFLY WINGS & TWO TINY WAVING ARMS
+// ============================================================================
+function createTRexRig() {
+  const root = new THREE.Group();
+
+  const scaleMat = new THREE.MeshStandardMaterial({
+    map: trexTex.map,
+    bumpMap: trexTex.bumpMap,
+    bumpScale: 0.055,
+    roughness: 0.62,
+    metalness: 0.04
+  });
+  const bellyMat = new THREE.MeshStandardMaterial({
+    color: 0xc9c686,
+    bumpMap: trexTex.bumpMap,
+    bumpScale: 0.03,
+    roughness: 0.66
+  });
+  const toothMat = new THREE.MeshStandardMaterial({ color: 0xfaf7eb, roughness: 0.22 });
+  const clawMat = new THREE.MeshStandardMaterial({ color: 0x2c2920, roughness: 0.45 });
+  const mouthInMat = new THREE.MeshStandardMaterial({ color: 0x9c2e3e, roughness: 0.5 });
+
+  const bodyPivot = new THREE.Group();
+  root.add(bodyPivot);
+
+  // Powerful arched dinosaur torso
+  const torso = new THREE.Mesh(new THREE.SphereGeometry(0.76, 22, 18), scaleMat);
+  torso.scale.set(1.32, 0.92, 0.78);
+  torso.rotation.z = 0.24;
+  torso.castShadow = true;
+  torso.receiveShadow = true;
+  bodyPivot.add(torso);
+
+  const chest = new THREE.Mesh(new THREE.SphereGeometry(0.56, 16, 14), bellyMat);
+  chest.scale.set(1.15, 0.78, 0.68);
+  chest.position.set(0.24, -0.22, 0);
+  bodyPivot.add(chest);
+
+  // Articulated muscular tapering T. rex tail (-X)
+  const tailSegs = [];
+  let prevParent = bodyPivot;
+  const tailDims = [
+    { x: -0.78, y: 0.02, r1: 0.42, r2: 0.30, len: 0.75 },
+    { x: -0.68, y: 0.0, r1: 0.30, r2: 0.19, len: 0.75 },
+    { x: -0.68, y: 0.0, r1: 0.19, r2: 0.06, len: 0.85 }
+  ];
+  tailDims.forEach((td) => {
+    const tp = new THREE.Group();
+    tp.position.set(td.x, td.y, 0);
+    prevParent.add(tp);
+    const seg = new THREE.Mesh(new THREE.CylinderGeometry(td.r2, td.r1, td.len, 12), scaleMat);
+    seg.rotation.z = Math.PI * 0.5;
+    seg.position.set(-td.len * 0.5, 0, 0);
+    seg.castShadow = true;
+    seg.receiveShadow = true;
+    tp.add(seg);
+    tailSegs.push(tp);
+    prevParent = tp;
+  });
+
+  // Muscular neck & iconic large blocky T. rex skull (+X)
+  const neckPivot = new THREE.Group();
+  neckPivot.position.set(0.76, 0.36, 0);
+  bodyPivot.add(neckPivot);
+
+  const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.42, 0.66, 12), scaleMat);
+  neck.rotation.z = -0.45;
+  neck.position.set(0.18, 0.20, 0);
+  neck.castShadow = true;
+  neckPivot.add(neck);
+
+  const headPivot = new THREE.Group();
+  headPivot.position.set(0.36, 0.44, 0);
+  neckPivot.add(headPivot);
+
+  // Organic sculpted muscular T. rex cranium & rounded tapered snout (zero blocky boxes!)
+  const skullBack = new THREE.Mesh(new THREE.SphereGeometry(0.42, 18, 14), scaleMat);
+  skullBack.scale.set(1.08, 0.92, 0.84);
+  skullBack.position.set(0.16, 0.12, 0);
+  skullBack.castShadow = true;
+  headPivot.add(skullBack);
+
+  const cheekJaw = new THREE.Mesh(new THREE.SphereGeometry(0.32, 14, 12), scaleMat);
+  cheekJaw.scale.set(1.0, 0.85, 0.95);
+  cheekJaw.position.set(0.18, -0.08, 0);
+  headPivot.add(cheekJaw);
+
+  const snout = new THREE.Mesh(new THREE.SphereGeometry(0.36, 18, 14), scaleMat);
+  snout.scale.set(1.62, 0.68, 0.70);
+  snout.position.set(0.66, 0.08, 0);
+  snout.castShadow = true;
+  headPivot.add(snout);
+
+  const noseTip = new THREE.Mesh(new THREE.SphereGeometry(0.22, 14, 12), scaleMat);
+  noseTip.scale.set(1.05, 0.88, 0.82);
+  noseTip.position.set(1.08, 0.07, 0);
+  headPivot.add(noseTip);
+
+  // Prominent curved brow crests + gleaming golden reptilian eyes + nostrils
+  const eyeYellow = new THREE.MeshStandardMaterial({ color: 0xffc81f, roughness: 0.12 });
+  const pupilDark = new THREE.MeshBasicMaterial({ color: 0x0c0b09 });
+  const glintW = new THREE.MeshBasicMaterial({ color: 0xffffff });
+  [-1, 1].forEach((s) => {
+    const brow = new THREE.Mesh(new THREE.SphereGeometry(0.15, 12, 10), scaleMat);
+    brow.scale.set(1.6, 0.55, 0.72);
+    brow.position.set(0.32, 0.36, s * 0.22);
+    brow.rotation.z = -0.14;
+    headPivot.add(brow);
+
+    const ey = new THREE.Mesh(new THREE.SphereGeometry(0.095, 12, 10), eyeYellow);
+    ey.position.set(0.36, 0.24, s * 0.26);
+    headPivot.add(ey);
+
+    const sl = new THREE.Mesh(new THREE.SphereGeometry(0.050, 8, 8), pupilDark);
+    sl.scale.set(0.55, 1.35, 0.65);
+    sl.position.set(0.41, 0.24, s * 0.33);
+    headPivot.add(sl);
+
+    const gl = new THREE.Mesh(new THREE.SphereGeometry(0.022, 8, 8), glintW);
+    gl.position.set(0.43, 0.27, s * 0.35);
+    headPivot.add(gl);
+
+    // Sculpted nostrils near nose tip
+    const nos = new THREE.Mesh(new THREE.SphereGeometry(0.042, 8, 8), pupilDark);
+    nos.position.set(1.08, 0.15, s * 0.12);
+    headPivot.add(nos);
+
+    // Upper gleaming white triangular teeth
+    for (let t = 0; t < 5; t++) {
+      const tooth = new THREE.Mesh(new THREE.ConeGeometry(0.036, 0.12, 6), toothMat);
+      tooth.rotation.z = Math.PI;
+      tooth.position.set(0.48 + t * 0.135, -0.11, s * (0.17 - t * 0.012));
+      headPivot.add(tooth);
+    }
+  });
+
+  // Animated organic rounded hinged lower jaw + tongue + lower teeth!
+  const jawPivot = new THREE.Group();
+  jawPivot.position.set(0.24, -0.10, 0);
+  headPivot.add(jawPivot);
+
+  const jawMesh = new THREE.Mesh(new THREE.SphereGeometry(0.34, 16, 12), bellyMat);
+  jawMesh.scale.set(1.58, 0.36, 0.60);
+  jawMesh.position.set(0.42, -0.07, 0);
+  jawMesh.castShadow = true;
+  jawPivot.add(jawMesh);
+
+  const tongue = new THREE.Mesh(new THREE.SphereGeometry(0.22, 10, 8), mouthInMat);
+  tongue.scale.set(1.45, 0.32, 0.70);
+  tongue.position.set(0.42, 0.02, 0);
+  jawPivot.add(tongue);
+
+  [-1, 1].forEach((s) => {
+    for (let t = 0; t < 4; t++) {
+      const tooth = new THREE.Mesh(new THREE.ConeGeometry(0.03, 0.095, 6), toothMat);
+      tooth.position.set(0.32 + t * 0.14, 0.04, s * (0.13 - t * 0.01));
+      jawPivot.add(tooth);
+    }
+  });
+
+  // Powerful muscular hind legs with 3-toed clawed feet
+  const hindLegs = [];
+  [-1, 1].forEach((s) => {
+    const hp = new THREE.Group();
+    hp.position.set(-0.22, -0.22, s * 0.48);
+    bodyPivot.add(hp);
+
+    const thigh = new THREE.Mesh(new THREE.SphereGeometry(0.36, 14, 12), scaleMat);
+    thigh.scale.set(0.95, 1.38, 0.75);
+    thigh.position.set(0, -0.26, 0);
+    thigh.castShadow = true;
+    hp.add(thigh);
+
+    const calf = new THREE.Mesh(new THREE.CylinderGeometry(0.15, 0.11, 0.64, 10), scaleMat);
+    calf.position.set(-0.08, -0.76, 0);
+    calf.rotation.z = -0.22;
+    calf.castShadow = true;
+    hp.add(calf);
+
+    const foot = new THREE.Group();
+    foot.position.set(0.02, -1.06, 0);
+    hp.add(foot);
+    for (let t = -1; t <= 1; t++) {
+      const toe = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.04, 0.30, 8), scaleMat);
+      toe.rotation.z = Math.PI * 0.5;
+      toe.rotation.y = t * 0.35;
+      toe.position.set(0.14, 0, t * 0.09);
+      foot.add(toe);
+      const claw = new THREE.Mesh(new THREE.ConeGeometry(0.04, 0.13, 6), clawMat);
+      claw.rotation.z = -Math.PI * 0.55;
+      claw.position.set(0.30, -0.02, t * 0.13);
+      foot.add(claw);
+    }
+    hindLegs.push({ pivot: hp, side: s });
+  });
+
+  // SIGNATURE COMICALLY TINY TWO-FINGERED T. REX ARMS (contrasting & extended clearly out to wave goodbye!)
+  const tinyArms = [];
+  [-1, 1].forEach((s) => {
+    const armPivot = new THREE.Group();
+    armPivot.position.set(0.70, 0.02, s * 0.50);
+    bodyPivot.add(armPivot);
+
+    const upperArm = new THREE.Mesh(new THREE.CylinderGeometry(0.082, 0.068, 0.34, 8), scaleMat);
+    upperArm.rotation.z = Math.PI * 0.42;
+    upperArm.position.set(0.14, 0.0, s * 0.08);
+    upperArm.castShadow = true;
+    armPivot.add(upperArm);
+
+    const forearmPivot = new THREE.Group();
+    forearmPivot.position.set(0.28, 0.02, s * 0.14);
+    armPivot.add(forearmPivot);
+
+    const forearm = new THREE.Mesh(new THREE.CylinderGeometry(0.068, 0.055, 0.28, 8), bellyMat);
+    forearm.rotation.z = 0.22;
+    forearm.position.set(0.06, 0.12, s * 0.04);
+    forearm.castShadow = true;
+    forearmPivot.add(forearm);
+
+    const palm = new THREE.Mesh(new THREE.SphereGeometry(0.072, 10, 8), bellyMat);
+    palm.position.set(0.10, 0.24, s * 0.06);
+    forearmPivot.add(palm);
+
+    // Two unmistakable stubby T. rex fingers!
+    [-1, 1].forEach((f) => {
+      const finger = new THREE.Mesh(new THREE.ConeGeometry(0.036, 0.14, 6), clawMat);
+      finger.position.set(0.12, 0.34, s * 0.06 + f * 0.048);
+      finger.rotation.z = -0.22;
+      forearmPivot.add(finger);
+    });
+    tinyArms.push({ armPivot, forearmPivot, side: s });
+  });
+
+  // Glorious Iridescent PINK Swallowtail Butterfly Wings!
+  const wingRig = createWingPair(wingPinkTex, 3.35, 0x6b0b42, 0.28);
+  wingRig.group.position.set(0.08, 0.62, 0);
+  wingRig.group.rotation.y = Math.PI * 0.5;
+  bodyPivot.add(wingRig.group);
+
+  function setPose({ wingPhase = 0, wingsVisible = true, wavePhase = 0, waving = false, jawOpen = 0.2, legPhase = 0, tailWag = 0 }) {
+    wingRig.group.visible = wingsVisible;
+    if (wingsVisible) {
+      wingRig.setFlap(wingPhase, 0.88, 0.24, 0);
+    }
+    jawPivot.rotation.z = -jawOpen;
+
+    for (let i = 0; i < tailSegs.length; i++) {
+      tailSegs[i].rotation.y = Math.sin(tailWag - i * 0.7) * 0.22;
+      tailSegs[i].rotation.z = Math.cos(tailWag * 0.8 - i * 0.5) * 0.08;
+    }
+    for (let i = 0; i < hindLegs.length; i++) {
+      hindLegs[i].pivot.rotation.z = Math.sin(legPhase + i * Math.PI) * 0.35 - 0.18;
+    }
+    for (let i = 0; i < tinyArms.length; i++) {
+      const a = tinyArms[i];
+      if (waving) {
+        // Both tiny arms lift wide out to sides & wave goodbye enthusiastically toward camera!
+        a.armPivot.rotation.z = 0.72 + Math.sin(wavePhase + i * 0.4) * 0.25;
+        a.armPivot.rotation.x = a.side * (0.68 + Math.sin(wavePhase * 1.15 + i * 0.6) * 0.55);
+        a.armPivot.rotation.y = -a.side * 0.32;
+        a.forearmPivot.rotation.z = Math.sin(wavePhase * 2.1 + i * 0.5) * 0.65;
+        a.forearmPivot.rotation.x = a.side * (0.28 + Math.cos(wavePhase * 2.1) * 0.52);
+      } else {
+        a.armPivot.rotation.set(0, 0, -0.35);
+        a.forearmPivot.rotation.set(0, 0, -0.2);
+      }
+    }
+  }
+
+  return { root, bodyPivot, headPivot, wingRig, setPose };
+}
+
+const tRex = createTRexRig();
+tRex.root.visible = false;
+scene.add(tRex.root);
+
+// ============================================================================
+// 11. THE UNMISTAKABLE HOUSE-SIZED SURPRISE: CLASSIC STEAM LOCOMOTIVE
+//     (Zero text, zero numbers, zero people — pure iconic heavy metal + sky-filling wings!)
+// ============================================================================
+function createSteamLocomotiveRig() {
+  const root = new THREE.Group();
+
+  const ironMat = new THREE.MeshStandardMaterial({
+    color: 0x1b1f27,
+    roughness: 0.30,
+    metalness: 0.62
+  });
+  const ironMatte = new THREE.MeshStandardMaterial({
+    color: 0x2a303b,
+    roughness: 0.52,
+    metalness: 0.48
+  });
+  const redPaintMat = new THREE.MeshStandardMaterial({
+    color: 0xc91e1e,
+    roughness: 0.28,
+    metalness: 0.22
+  });
+  const brassMat = new THREE.MeshStandardMaterial({
+    color: 0xebb83d,
+    roughness: 0.18,
+    metalness: 0.90
+  });
+  const steelMat = new THREE.MeshStandardMaterial({
+    color: 0xd0d8e0,
+    roughness: 0.22,
+    metalness: 0.85
+  });
+  const lampGlassMat = new THREE.MeshStandardMaterial({
+    color: 0xfff8d6,
+    emissive: new THREE.Color(0xffdd75),
+    emissiveIntensity: 1.6,
+    roughness: 0.1
+  });
+
+  const body = new THREE.Group();
+  root.add(body);
+
+  // Heavy lower steel chassis frame (faces +X)
+  const chassis = new THREE.Mesh(new THREE.BoxGeometry(5.6, 0.46, 1.78), ironMatte);
+  chassis.position.set(0.1, -0.52, 0);
+  chassis.castShadow = true;
+  chassis.receiveShadow = true;
+  body.add(chassis);
+
+  // Bright crimson running boards along both sides
+  [-1, 1].forEach((s) => {
+    const board = new THREE.Mesh(new THREE.BoxGeometry(4.4, 0.12, 0.28), redPaintMat);
+    board.position.set(0.45, -0.18, s * 1.02);
+    board.castShadow = true;
+    body.add(board);
+
+    // Polished brass handrails running along boiler flanks
+    const rail = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.032, 3.6, 8), brassMat);
+    rail.rotation.z = Math.PI * 0.5;
+    rail.position.set(0.55, 0.62, s * 1.06);
+    body.add(rail);
+  });
+
+  // Main Cylindrical Glossy Black Cast-Iron Boiler
+  const boiler = new THREE.Mesh(new THREE.CylinderGeometry(0.94, 0.96, 3.85, 24), ironMat);
+  boiler.rotation.z = Math.PI * 0.5;
+  boiler.position.set(0.62, 0.52, 0);
+  boiler.castShadow = true;
+  boiler.receiveShadow = true;
+  body.add(boiler);
+
+  // 4 Gleaming Polished Brass Boiler Bands
+  [-0.95, -0.05, 0.85, 1.78].forEach((bx) => {
+    const band = new THREE.Mesh(new THREE.TorusGeometry(0.96, 0.048, 10, 26), brassMat);
+    band.rotation.y = Math.PI * 0.5;
+    band.position.set(bx, 0.52, 0);
+    body.add(band);
+  });
+
+  // Smokebox Front Door + Brass Center Latch Wheel (NO text or numbers!)
+  const frontCap = new THREE.Mesh(new THREE.CylinderGeometry(0.92, 0.95, 0.22, 22), ironMatte);
+  frontCap.rotation.z = Math.PI * 0.5;
+  frontCap.position.set(2.58, 0.52, 0);
+  frontCap.castShadow = true;
+  body.add(frontCap);
+
+  const frontMedallion = new THREE.Mesh(new THREE.TorusGeometry(0.46, 0.045, 10, 20), brassMat);
+  frontMedallion.rotation.y = Math.PI * 0.5;
+  frontMedallion.position.set(2.70, 0.52, 0);
+  body.add(frontMedallion);
+
+  const centerHub = new THREE.Mesh(new THREE.SphereGeometry(0.16, 12, 10), brassMat);
+  centerHub.position.set(2.72, 0.52, 0);
+  body.add(centerHub);
+
+  // Iconic Classic Brass Headlamp perched on top of nose
+  const lampHousing = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.30, 0.42, 16), brassMat);
+  lampHousing.rotation.z = Math.PI * 0.5;
+  lampHousing.position.set(2.46, 1.56, 0);
+  lampHousing.castShadow = true;
+  body.add(lampHousing);
+
+  const lampLens = new THREE.Mesh(new THREE.SphereGeometry(0.24, 14, 12), lampGlassMat);
+  lampLens.scale.set(0.35, 1, 1);
+  lampLens.position.set(2.68, 1.56, 0);
+  body.add(lampLens);
+
+  // TALL ICONIC FLARED SMOKESTACK (Diamond-stack / classic flared steam chimney!)
+  const stackBase = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.36, 1.15, 16), ironMat);
+  stackBase.position.set(1.88, 1.85, 0);
+  stackBase.castShadow = true;
+  body.add(stackBase);
+
+  const stackFlare = new THREE.Mesh(new THREE.CylinderGeometry(0.52, 0.28, 0.62, 18), ironMat);
+  stackFlare.position.set(1.88, 2.58, 0);
+  stackFlare.castShadow = true;
+  body.add(stackFlare);
+
+  const stackCrown = new THREE.Mesh(new THREE.TorusGeometry(0.52, 0.06, 10, 20), brassMat);
+  stackCrown.rotation.x = Math.PI * 0.5;
+  stackCrown.position.set(1.88, 2.88, 0);
+  body.add(stackCrown);
+
+  // Exact world emitter anchor at top of smokestack for chugging steam clouds
+  const smokeEmitter = new THREE.Object3D();
+  smokeEmitter.position.set(1.88, 2.98, 0);
+  body.add(smokeEmitter);
+
+  // Gleaming Brass Steam Dome & Sand Dome on boiler top
+  const steamDome = new THREE.Mesh(new THREE.CylinderGeometry(0.38, 0.44, 0.72, 16), brassMat);
+  steamDome.position.set(0.28, 1.66, 0);
+  steamDome.castShadow = true;
+  body.add(steamDome);
+  const steamDomeCap = new THREE.Mesh(new THREE.SphereGeometry(0.38, 16, 12), brassMat);
+  steamDomeCap.position.set(0.28, 2.02, 0);
+  body.add(steamDomeCap);
+
+  // Swinging Brass Bell mounted in yoke between chimney & dome
+  const bellPivot = new THREE.Group();
+  bellPivot.position.set(1.06, 1.84, 0);
+  body.add(bellPivot);
+  const bellCone = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.22, 0.30, 14), brassMat);
+  bellCone.position.set(0, -0.14, 0);
+  bellPivot.add(bellCone);
+  [-1, 1].forEach((s) => {
+    const post = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.032, 0.55, 8), brassMat);
+    post.position.set(1.06, 1.58, s * 0.22);
+    body.add(post);
+  });
+
+  // ICONIC BRIGHT RED SLOTTED COWCATCHER (PILOT) AT FRONT NOSE!
+  const bumper = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.34, 2.05), redPaintMat);
+  bumper.position.set(2.86, -0.52, 0);
+  bumper.castShadow = true;
+  body.add(bumper);
+
+  // Slanted V-shaped cowcatcher frame + 7 crisp red steel bars
+  const pilotGroup = new THREE.Group();
+  pilotGroup.position.set(2.96, -0.64, 0);
+  body.add(pilotGroup);
+  for (let i = -3; i <= 3; i++) {
+    const bar = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.96, 0.08), redPaintMat);
+    const frac = Math.abs(i) / 3;
+    bar.position.set(0.58 - frac * 0.34, -0.34, i * 0.28);
+    bar.rotation.z = 0.68;
+    bar.castShadow = true;
+    pilotGroup.add(bar);
+  }
+  const pilotBottomL = new THREE.Mesh(new THREE.BoxGeometry(1.18, 0.12, 0.12), redPaintMat);
+  pilotBottomL.position.set(0.45, -0.76, 0.48);
+  pilotBottomL.rotation.y = 0.72;
+  pilotGroup.add(pilotBottomL);
+  const pilotBottomR = new THREE.Mesh(new THREE.BoxGeometry(1.18, 0.12, 0.12), redPaintMat);
+  pilotBottomR.position.set(0.45, -0.76, -0.48);
+  pilotBottomR.rotation.y = -0.72;
+  pilotGroup.add(pilotBottomR);
+
+  // CLASSIC ENGINEER CAB AT REAR (clearly empty — NO people!)
+  const cabX = -2.02;
+  // Back wall + lower side walls + corner pillars leaving open empty window cutouts
+  const cabFloor = new THREE.Mesh(new THREE.BoxGeometry(1.86, 0.24, 2.22), ironMat);
+  cabFloor.position.set(cabX, -0.26, 0);
+  body.add(cabFloor);
+
+  const cabFrontWall = new THREE.Mesh(new THREE.BoxGeometry(0.16, 2.15, 2.16), ironMat);
+  cabFrontWall.position.set(cabX + 0.86, 0.85, 0);
+  cabFrontWall.castShadow = true;
+  body.add(cabFrontWall);
+
+  [-1, 1].forEach((s) => {
+    const sideLower = new THREE.Mesh(new THREE.BoxGeometry(1.82, 1.05, 0.14), ironMat);
+    sideLower.position.set(cabX, 0.32, s * 1.04);
+    sideLower.castShadow = true;
+    body.add(sideLower);
+
+    // Corner window pillars (clean empty window void — zero people inside)
+    [-0.84, 0.02, 0.84].forEach((px) => {
+      const pil = new THREE.Mesh(new THREE.BoxGeometry(0.16, 1.15, 0.14), ironMat);
+      pil.position.set(cabX + px, 1.38, s * 1.04);
+      body.add(pil);
+    });
+    // Crimson trim stripe on cab
+    const stripe = new THREE.Mesh(new THREE.BoxGeometry(1.86, 0.14, 0.17), brassMat);
+    stripe.position.set(cabX, 0.78, s * 1.04);
+    body.add(stripe);
+  });
+
+  // Iconic Crimson-Red Curved Overhanging Cab Roof
+  const cabRoof = new THREE.Mesh(new THREE.CylinderGeometry(1.36, 1.36, 2.38, 16, 1, false, -0.78, 1.56), redPaintMat);
+  cabRoof.rotation.z = Math.PI * 0.5;
+  cabRoof.position.set(cabX - 0.06, 0.86, 0);
+  cabRoof.castShadow = true;
+  body.add(cabRoof);
+
+  // 6 LARGE BRIGHT-RED SPOKED DRIVING WHEELS + 4 SMALL PILOT WHEELS + CONNECTING RODS!
+  const spinningWheels = [];
+  function createSpokedWheel(radius, isDriver = true) {
+    const wg = new THREE.Group();
+    const rim = new THREE.Mesh(new THREE.TorusGeometry(radius, isDriver ? 0.085 : 0.06, 10, 22), steelMat);
+    rim.castShadow = true;
+    wg.add(rim);
+    const innerRim = new THREE.Mesh(new THREE.TorusGeometry(radius * 0.86, isDriver ? 0.065 : 0.045, 8, 20), redPaintMat);
+    wg.add(innerRim);
+    const hub = new THREE.Mesh(new THREE.CylinderGeometry(radius * 0.24, radius * 0.24, 0.18, 12), redPaintMat);
+    hub.rotation.x = Math.PI * 0.5;
+    wg.add(hub);
+    const spokes = isDriver ? 8 : 6;
+    for (let k = 0; k < spokes; k++) {
+      const sp = new THREE.Mesh(new THREE.BoxGeometry(radius * 1.72, isDriver ? 0.065 : 0.048, 0.055), redPaintMat);
+      sp.rotation.z = (k / spokes) * Math.PI;
+      wg.add(sp);
+    }
+    return wg;
+  }
+
+  const driverXs = [-1.45, -0.05, 1.32];
+  const connectRods = [];
+  [-1, 1].forEach((s) => {
+    // Steam piston cylinder block at front
+    const cyl = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.32, 0.92, 14), ironMatte);
+    cyl.rotation.z = Math.PI * 0.5;
+    cyl.position.set(2.38, -0.78, s * 1.06);
+    cyl.castShadow = true;
+    body.add(cyl);
+
+    driverXs.forEach((wx) => {
+      const w = createSpokedWheel(0.64, true);
+      w.position.set(wx, -0.84, s * 0.98);
+      body.add(w);
+      spinningWheels.push({ mesh: w, speedMult: 1.0 });
+    });
+
+    // Front smaller pilot wheel
+    const pw = createSpokedWheel(0.36, false);
+    pw.position.set(2.54, -1.12, s * 0.94);
+    body.add(pw);
+    spinningWheels.push({ mesh: pw, speedMult: 1.75 });
+
+    // Animated gleaming steel connecting rod linking the 3 giant driving wheels!
+    const rod = new THREE.Mesh(new THREE.BoxGeometry(2.95, 0.11, 0.075), steelMat);
+    rod.position.set(-0.06, -0.84, s * 1.12);
+    body.add(rod);
+    connectRods.push({ mesh: rod, side: s });
+  });
+
+  // COLOSSAL IRIDESCENT BLUE-MORPHO & GOLD BUTTERFLY WINGS THAT FILL THE ENTIRE SKY!
+  const wingRig = createWingPair(wingMorphoTex, 7.6, 0x053a6e, 0.34);
+  wingRig.group.position.set(0.18, 1.18, 0);
+  wingRig.group.rotation.y = Math.PI * 0.5;
+  body.add(wingRig.group);
+
+  function setPose({ wingPhase = 0, wheelPhase = 0, bellPhase = 0 }) {
+    wingRig.setFlap(wingPhase, 0.78, 0.18, 0);
+    bellPivot.rotation.x = Math.sin(bellPhase) * 0.45;
+    for (let i = 0; i < spinningWheels.length; i++) {
+      spinningWheels[i].mesh.rotation.z = -wheelPhase * spinningWheels[i].speedMult;
+    }
+    const crankR = 0.28;
+    const cx = Math.cos(-wheelPhase) * crankR;
+    const cy = Math.sin(-wheelPhase) * crankR;
+    for (let i = 0; i < connectRods.length; i++) {
+      connectRods[i].mesh.position.x = -0.06 + cx;
+      connectRods[i].mesh.position.y = -0.84 + cy;
+    }
+  }
+
+  return { root, body, wingRig, smokeEmitter, setPose };
+}
+
+const steamLoco = createSteamLocomotiveRig();
+steamLoco.root.visible = false;
+scene.add(steamLoco.root);
+
+// ============================================================================
+// 12. MASTER 21.2-SECOND CHOREOGRAPHY, PHYSICS & SEAMLESS LOOP
+// ============================================================================
+const LOOP_DURATION = 21.2;
+const COCOON_U = 0.62; // hangs at x ≈ +0.40 on the thin branch
+
+// Pre-position the twin static cocoon & caterpillar on nextBranch for seamless loop pan
+{
+  nextBranch.applyPose(0);
+  const cp = nextBranch.getPointWorld(COCOON_U, -0.05);
+  nextCocoon.root.position.copy(cp.pos).sub(nextBranch.root.position);
+  nextCocoon.updateShape({ scaleX: 1, scaleY: 1, scaleZ: 1 });
+  const catPt = nextBranch.getPointWorld(0.32, 0.0);
+  nextCaterpillar.root.position.copy(catPt.pos).sub(nextBranch.root.position);
+  nextCaterpillar.root.rotation.set(0, -0.42, catPt.angleZ);
+  nextCaterpillar.setPose({ lookX: 0.15, lookY: -0.05 });
+}
+
+// Smooth easing helpers
+const clamp01 = (v) => Math.max(0, Math.min(1, v));
+const smoothstep = (a, b, x) => {
+  const t = clamp01((x - a) / (b - a));
+  return t * t * (3 - 2 * t);
+};
+const easeOutBack = (t) => {
+  const c1 = 1.70158, c3 = c1 + 1;
+  return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+};
+const easeInOutCubic = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+
+// Simulation state
+let sceneTime = 0;
+let steamTimer = 0;
+let camShake = 0;
+let finaleFallPos = new THREE.Vector3();
+let finaleFallVel = new THREE.Vector3();
+let finaleFallRotZ = 0;
+let lastShadowSpan = 0;
+
+const fired = {
+  pop1: false,
+  trexBump: false,
+  pop2: false,
+  houseCreak1: false,
+  houseCreak2: false,
+  pop3: false,
+  pop4: false,
+  preCrackChip: false,
+  crack: false
+};
+
+function resetCycleState() {
+  for (const k in fired) fired[k] = false;
+  steamTimer = 0;
+  camShake = 0;
+  mainBranch.resetPhysics();
+  clearAllParticles();
+  nextBranch.root.visible = false;
+  wingedHippo.root.visible = false;
+  tRex.root.visible = false;
+  steamLoco.root.visible = false;
+  finaleHippo.root.visible = false;
+  mainCocoon.root.visible = true;
+  mainCaterpillar.root.visible = true;
+}
+
+// Reusable scratch vectors (zero per-frame GC allocations)
+const _vCocoon = new THREE.Vector3();
+const _vCat = new THREE.Vector3();
+const _vSmoke = new THREE.Vector3();
+const _camPos = new THREE.Vector3();
+const _camTarget = new THREE.Vector3();
+
+function updateShadowFrustum(span, centerY) {
+  if (Math.abs(span - lastShadowSpan) > 0.15) {
+    sunLight.shadow.camera.left = -span;
+    sunLight.shadow.camera.right = span;
+    sunLight.shadow.camera.top = span;
+    sunLight.shadow.camera.bottom = -span;
+    sunLight.shadow.camera.updateProjectionMatrix();
+    lastShadowSpan = span;
+  }
+  sunLight.target.position.set(0.15, centerY, 0);
+  sunLight.position.copy(SUN_DIR).multiplyScalar(32).add(sunLight.target.position);
+}
+
+function stepSimulation(dt) {
+  sceneTime += dt;
+  if (sceneTime >= LOOP_DURATION) {
+    sceneTime -= LOOP_DURATION;
+    resetCycleState();
+  }
+  const t = sceneTime;
+
+  // Decay camera impact shake
+  camShake *= Math.pow(0.03, dt);
+
+  // ==========================================================================
+  // A. BRANCH TARGET WEIGHT, SHUDDER & ONE-SHOT EVENT TRIGGERS
+  // ==========================================================================
+  let targetBend = -0.05; // light resting sag from cocoon + tiny caterpillar
+  let branchStiff = 46;
+  let branchDamp = 5.4;
+  mainBranch.state.shudder = 0;
+
+  if (t < 1.85) {
+    // Beat 1 anticipation: cocoon swelling & bouncing eagerly
+    const build = smoothstep(0.6, 1.85, t);
+    targetBend = -0.06 - build * 0.14;
+    mainBranch.state.shudder = build * 0.55;
+  } else if (t < 3.9) {
+    // Pop 1 recoil -> empty cocoon bounces lightly back up
+    targetBend = -0.04;
+    branchStiff = 52;
+    branchDamp = 4.5;
+  } else if (t < 5.85) {
+    // T. rex squeezes along branch & stuffs into cocoon — heavy bending weight!
+    const enter = smoothstep(3.9, 4.7, t);
+    const stuff = smoothstep(4.7, 5.85, t);
+    targetBend = -0.06 - enter * 0.24 - stuff * 0.18;
+    mainBranch.state.shudder = smoothstep(4.8, 5.85, t) * 0.85;
+  } else if (t < 8.4) {
+    // Pop 2 rebound
+    targetBend = -0.04;
+    branchStiff = 54;
+    branchDamp = 4.2;
+  } else if (t < 11.5) {
+    // HOUSE-SIZED COCOON SWELLING! Thin branch bows dramatically like a fishing rod!
+    const swell = smoothstep(8.5, 11.45, t);
+    targetBend = -0.05 - Math.pow(swell, 1.35) * 0.72;
+    branchStiff = 32;
+    branchDamp = 4.8;
+    mainBranch.state.shudder = smoothstep(9.0, 11.5, t) * 1.45;
+  } else if (t < 14.3) {
+    // Colossal whip-back rebound after Steam Locomotive blasts out!
+    targetBend = -0.04;
+    branchStiff = 58;
+    branchDamp = 3.6;
+  } else if (t < 16.8) {
+    // Caterpillar crawls in & cocoon trembles gently
+    targetBend = -0.05;
+    if (t > 15.6) mainBranch.state.shudder = 0.45 * smoothstep(15.6, 16.8, t);
+  } else if (t < 19.0) {
+    // FINALE: Wingless heavy hippo plops directly onto the thin branch!
+    const settle = smoothstep(16.8, 17.25, t);
+    const strain = smoothstep(18.0, 19.0, t);
+    targetBend = -0.05 - settle * 0.42 - strain * 0.26;
+    branchStiff = 34;
+    branchDamp = 4.2;
+    mainBranch.state.shudder = strain * 1.3;
+    mainBranch.crackNotch.visible = t > 18.15;
+  }
+
+  // Step branch spring physics & apply pose
+  mainBranch.stepPhysics(dt, targetBend, branchStiff, branchDamp);
+  mainBranch.applyPose(t);
+
+  // Get live world anchor of cocoon attachment on the bent branch
+  const cocoonAnchor = mainBranch.getPointWorld(COCOON_U, -0.06, _vCocoon);
+
+  // ==========================================================================
+  // B. ONE-SHOT EXPLOSIVE POP / IMPACT / CRACK EVENTS
+  // ==========================================================================
+  if (!fired.pop1 && t >= 1.85) {
+    fired.pop1 = true;
+    const popOrigin = cocoonAnchor.pos.clone().add(new THREE.Vector3(0, -0.7, 0));
+    spawnSilkBurst(popOrigin, 44, 6.2, 1.0);
+    spawnDustBurst(popOrigin, 18, 0xfff3cf, 0.44, 3.6, 0.9);
+    spawnFallingLeaves(cocoonAnchor.pos.clone().add(new THREE.Vector3(0.8, 0.1, 0)), 7, 2.0);
+    mainBranch.state.bendVel += 2.6; // branch whips upward when weight launches off!
+    camShake = 0.14;
+  }
+
+  if (!fired.trexBump && t >= 4.45) {
+    fired.trexBump = true;
+    spawnFallingLeaves(cocoonAnchor.pos.clone().add(new THREE.Vector3(-0.6, 0.2, 0)), 5, 1.5);
+    mainBranch.state.bendVel -= 1.4;
+  }
+
+  if (!fired.pop2 && t >= 5.85) {
+    fired.pop2 = true;
+    const popOrigin = cocoonAnchor.pos.clone().add(new THREE.Vector3(0, -0.75, 0));
+    spawnSilkBurst(popOrigin, 58, 7.6, 1.18);
+    spawnDustBurst(popOrigin, 22, 0xffd9ec, 0.56, 4.4, 1.1);
+    spawnFallingLeaves(cocoonAnchor.pos.clone().add(new THREE.Vector3(0.6, 0.1, 0)), 11, 2.5);
+    mainBranch.state.bendVel += 3.8;
+    camShake = 0.22;
+  }
+
+  if (!fired.houseCreak1 && t >= 9.6) {
+    fired.houseCreak1 = true;
+    spawnFallingLeaves(cocoonAnchor.pos.clone().add(new THREE.Vector3(0.9, 0.0, 0)), 6, 2.2);
+  }
+  if (!fired.houseCreak2 && t >= 10.65) {
+    fired.houseCreak2 = true;
+    spawnFallingLeaves(cocoonAnchor.pos.clone().add(new THREE.Vector3(0.5, 0.0, 0)), 9, 2.8);
+    spawnDustBurst(cocoonAnchor.pos.clone().add(new THREE.Vector3(-1.1, 0.2, 0)), 5, 0xd8c39b, 0.22, 1.6, -0.3);
+  }
+
+  if (!fired.pop3 && t >= 11.5) {
+    fired.pop3 = true;
+    const popOrigin = cocoonAnchor.pos.clone().add(new THREE.Vector3(0, -1.8, 0));
+    spawnSilkBurst(popOrigin, 110, 12.5, 1.85);
+    spawnDustBurst(popOrigin, 36, 0xfff5d6, 1.15, 7.5, 1.6);
+    spawnFallingLeaves(cocoonAnchor.pos.clone().add(new THREE.Vector3(0.6, 0.2, 0)), 18, 3.8);
+    mainBranch.state.bendVel += 6.2; // huge violent whip rebound!
+    camShake = 0.45;
+  }
+
+  if (!fired.pop4 && t >= 16.8) {
+    fired.pop4 = true;
+    const popOrigin = cocoonAnchor.pos.clone().add(new THREE.Vector3(0, -0.45, 0));
+    // Pathetic small puff — no wings left!
+    spawnSilkBurst(popOrigin, 16, 3.4, 0.72);
+    spawnDustBurst(popOrigin, 10, 0xf3e7c8, 0.34, 2.2, 0.6);
+    mainBranch.state.bendVel -= 2.9; // heavy wingless hippo plops straight down onto branch!
+    camShake = 0.14;
+  }
+
+  if (!fired.preCrackChip && t >= 18.35) {
+    fired.preCrackChip = true;
+    const crackPt = mainBranch.getPointWorld(mainBranch.INNER_LEN / mainBranch.TOTAL_LEN, 0);
+    spawnWoodSplinters(crackPt.pos, 7);
+    mainBranch.state.bendVel -= 0.75; // ominous tiny slip-creak right as hippo looks down!
+  }
+
+  if (!fired.crack && t >= 19.0) {
+    fired.crack = true;
+    const hipPt = mainBranch.getPointWorld(COCOON_U, 0.56);
+    finaleFallPos.copy(hipPt.pos);
+    finaleFallVel.set(0.32, -0.4, 0.15);
+    finaleFallRotZ = hipPt.angleZ;
+    mainBranch.triggerCrack();
+    camShake = 0.26;
+  }
+
+  // ==========================================================================
+  // C. COCOON ANIMATION & DEFORMATION
+  // ==========================================================================
+  mainCocoon.root.position.copy(cocoonAnchor.pos);
+  mainCocoon.root.visible = t < 16.88; // after finale pop, the cocoon is spent/gone!
+
+  if (mainCocoon.root.visible) {
+    let sx = 1, sy = 1, sz = 1, lumpAmp = 0, lumpPhase = t * 9, burstOpen = 0, glow = 0, holeScale = 0;
+    let jx = 0, jy = 0;
+    const sway = -cocoonAnchor.angleZ * 0.6 + Math.sin(t * 2.5) * 0.04;
+
+    if (t < 1.85) {
+      // Swelling & pulsing before Beat 1 POP!
+      const p = smoothstep(0.3, 1.85, t);
+      const pulse = Math.sin(t * 15) * 0.07 * p;
+      sx = 1 + p * 0.42 + pulse;
+      sy = 1 + p * 0.28 - pulse * 0.7;
+      sz = 1 + p * 0.42 + pulse;
+      lumpAmp = p * 0.35;
+      glow = p * 0.25;
+      jx = Math.sin(t * 36) * 0.03 * p;
+    } else if (t < 2.55) {
+      // Elastic burst open -> snaps shut ready for next turn
+      const u = (t - 1.85) / 0.7;
+      burstOpen = u < 0.38 ? (u / 0.38) : (1 - (u - 0.38) / 0.62);
+      const rebound = 1 - Math.sin(u * Math.PI) * 0.22;
+      sx = rebound; sy = rebound; sz = rebound;
+    } else if (t < 4.55) {
+      // Resting intact cocoon (opens cozy slit slightly as caterpillar approaches)
+      const breath = Math.sin(t * 3.5) * 0.025;
+      sx = 1 + breath; sy = 1 - breath; sz = 1 + breath;
+      holeScale = smoothstep(3.8, 4.4, t) * 0.9;
+    } else if (t < 5.85) {
+      // T. rex squeezes inside! Lumpy dinosaur-shaped straining cocoon!
+      const stuff = smoothstep(4.55, 5.2, t);
+      const bulge = smoothstep(5.0, 5.85, t);
+      holeScale = (1 - smoothstep(4.95, 5.3, t));
+      const wobble = Math.sin(t * 19) * 0.1 * bulge;
+      sx = 1 + stuff * 0.45 + bulge * 0.48 + wobble;
+      sy = 1 + stuff * 0.30 + bulge * 0.25 - wobble * 0.6;
+      sz = 1 + stuff * 0.48 + bulge * 0.48 + wobble;
+      lumpAmp = 0.25 + stuff * 0.85;
+      lumpPhase = t * 14;
+      glow = bulge * 0.35;
+      jx = Math.sin(t * 42) * 0.05 * bulge;
+      jy = Math.cos(t * 38) * 0.04 * bulge;
+    } else if (t < 6.6) {
+      // Pop 2 burst petals -> elastic re-seal
+      const u = (t - 5.85) / 0.75;
+      burstOpen = u < 0.35 ? (u / 0.35) : (1 - (u - 0.35) / 0.65);
+      const rebound = 1 - Math.sin(u * Math.PI) * 0.25;
+      sx = rebound; sy = rebound; sz = rebound;
+    } else if (t < 8.45) {
+      // Calm brief beat before colossal house-swell!
+      sx = 1; sy = 1; sz = 1;
+    } else if (t < 11.5) {
+      // SWELLS AS BIG AS A HOUSE!! Dramatic multi-stage inflation!
+      const u = smoothstep(8.45, 11.45, t);
+      // Staged comedic inflation surges ("bigger... BIGGER... HOUSE-SIZED!!")
+      const stage = Math.pow(u, 1.45) * 6.8 + Math.sin(u * Math.PI * 5) * 0.18 * u;
+      const throb = Math.sin(t * (10 + u * 24)) * 0.08 * (1 + stage * 0.25);
+      sx = 1 + stage + throb;
+      sy = 1 + stage * 0.86 - throb * 0.5;
+      sz = 1 + stage + throb;
+      lumpAmp = 0.15 + u * 0.45;
+      lumpPhase = t * 8;
+      glow = u * 0.95;
+      jx = Math.sin(t * 50) * 0.12 * u;
+      jy = Math.cos(t * 45) * 0.09 * u;
+    } else if (t < 12.4) {
+      // Colossal burst open -> snaps way back down to modest tattered shell
+      const u = (t - 11.5) / 0.9;
+      burstOpen = u < 0.35 ? (u / 0.35) : (1 - (u - 0.35) / 0.65);
+      const shrink = THREE.MathUtils.lerp(4.2, 0.92, smoothstep(0, 0.75, u));
+      sx = shrink; sy = shrink; sz = shrink;
+    } else if (t < 15.65) {
+      // Modest cocoon ready — opens cozy entrance for our caterpillar! ("My turn, at last!")
+      holeScale = smoothstep(14.3, 14.8, t) * (1 - smoothstep(15.35, 15.65, t));
+      sx = 0.94; sy = 0.94; sz = 0.94;
+    } else {
+      // Caterpillar inside: cocoon TREMBLES intensely right before finale POP!
+      const tr = smoothstep(15.65, 16.78, t);
+      const hop = Math.abs(Math.sin(t * 16)) * 0.09 * tr;
+      sx = 0.94 + tr * 0.28 + Math.sin(t * 32) * 0.05;
+      sy = 0.94 + tr * 0.18 - Math.sin(t * 32) * 0.05;
+      sz = 0.94 + tr * 0.28;
+      lumpAmp = 0.28 * tr;
+      lumpPhase = t * 18;
+      jx = Math.sin(t * 68) * 0.065 * tr;
+      jy = hop;
+      if (t >= 16.72) burstOpen = clamp01((t - 16.72) / 0.12);
+    }
+
+    mainCocoon.updateShape({
+      scaleX: sx, scaleY: sy, scaleZ: sz,
+      lumpAmp, lumpPhase, burstOpen, glow, holeScale,
+      swayZ: sway, jitterX: jx, jitterY: jy
+    });
+  }
+
+  // ==========================================================================
+  // D. TINY CATERPILLAR WITH HUGE EYES ACTING & INCHWORM CRAWLING
+  // ==========================================================================
+  if (t < 15.45) {
+    mainCaterpillar.root.visible = true;
+    let catU = 0.32;
+    let crawlPhase = 0, inchAmp = 0, hopY = 0, tiltZ = 0, headPitch = 0, headYaw = 0;
+    let lookX = 0.15, lookY = -0.05, blink = 0, shock = 0, anger = 0, feelerDroop = 0;
+    let catScale = 1.0;
+
+    // Periodic natural blink
+    const blinkCycle = (t * 0.55) % 1;
+    if (blinkCycle > 0.93) blink = Math.sin(((blinkCycle - 0.93) / 0.07) * Math.PI);
+
+    if (t < 1.85) {
+      // Eagerly watching cocoon pulse
+      catU = 0.32;
+      lookX = 0.18;
+      lookY = -0.10 + Math.sin(t * 5) * 0.06;
+      hopY = Math.max(0, Math.sin(t * 7)) * 0.025 * smoothstep(0.8, 1.8, t);
+    } else if (t < 3.65) {
+      // Beat 1 reaction: HUGE eyes track winged hippo flying UP into sky -> indignant hops! ("That was my cocoon!")
+      catU = 0.32;
+      const track = smoothstep(1.85, 3.2, t);
+      lookY = THREE.MathUtils.lerp(0.1, 0.72, track);
+      headPitch = track * 0.42;
+      if (t > 2.45) {
+        // Indignant bounce & furrowed brows!
+        anger = smoothstep(2.45, 2.75, t);
+        hopY = Math.abs(Math.sin((t - 2.45) * 14)) * 0.16 * (1 - smoothstep(3.35, 3.65, t));
+      } else {
+        shock = smoothstep(1.85, 2.05, t) * (1 - smoothstep(2.25, 2.5, t));
+      }
+    } else if (t < 4.4) {
+      // "My turn!" Inchworms excitedly rightward toward cocoon!
+      const move = smoothstep(3.65, 4.4, t);
+      catU = THREE.MathUtils.lerp(0.32, 0.47, move);
+      crawlPhase = (t - 3.65) * 15;
+      inchAmp = 1.0;
+      lookX = 0.15; lookY = -0.1;
+    } else if (t < 5.85) {
+      // BUMPED ASIDE by squeezing T. rex! Tumbles back & clings wide-eyed!
+      const shoved = smoothstep(4.4, 4.72, t);
+      catU = THREE.MathUtils.lerp(0.47, 0.22, shoved);
+      hopY = Math.sin(shoved * Math.PI) * 0.38;
+      tiltZ = Math.sin(shoved * Math.PI) * 0.9;
+      shock = 0.95;
+      lookX = 0.35; lookY = 0.28;
+      headYaw = -0.15;
+    } else if (t < 7.75) {
+      // Watches pink-winged T. rex waving goodbye overhead in disbelief
+      catU = 0.22;
+      const track = smoothstep(5.85, 7.2, t);
+      lookY = THREE.MathUtils.lerp(0.25, 0.75, track);
+      headPitch = track * 0.48;
+      feelerDroop = smoothstep(6.5, 7.4, t) * 0.8;
+    } else if (t < 8.55) {
+      // Determined! Crawls forward again ("My turn!")
+      const move = smoothstep(7.75, 8.55, t);
+      catU = THREE.MathUtils.lerp(0.22, 0.42, move);
+      crawlPhase = (t - 7.75) * 15;
+      inchAmp = 1.0;
+      anger = 0.45;
+    } else if (t < 11.5) {
+      // FREEZES IN WIDE-EYED AWE as cocoon swells as big as a house! Pushed slightly back toward trunk!
+      const back = smoothstep(8.55, 10.6, t);
+      catU = THREE.MathUtils.lerp(0.42, 0.18, back);
+      shock = smoothstep(8.7, 9.6, t);
+      lookX = 0.25;
+      lookY = -0.15 + smoothstep(9.0, 11.2, t) * 0.45;
+      headPitch = smoothstep(9.2, 11.2, t) * 0.32;
+      tiltZ = -0.25 * back;
+    } else if (t < 14.1) {
+      // Flattened slightly by colossal wing-gust, staring WAY up as flying Steam Locomotive fills sky!
+      catU = 0.18;
+      shock = 1.0 - smoothstep(13.2, 14.0, t) * 0.6;
+      lookY = 0.78;
+      headPitch = 0.56;
+      tiltZ = Math.sin(t * 16) * 0.16 * (1 - smoothstep(11.5, 13.5, t));
+    } else {
+      // "My turn, at last!" Happy bounce & enthusiastic inchworm crawl RIGHT INTO COCOON!
+      const crawlIn = smoothstep(14.3, 15.35, t);
+      catU = THREE.MathUtils.lerp(0.18, 0.57, crawlIn);
+      crawlPhase = (t - 14.3) * 18;
+      inchAmp = crawlIn > 0.02 ? 1.0 : 0;
+      if (t < 14.35) {
+        hopY = Math.abs(Math.sin((t - 14.1) * 14)) * 0.14;
+      }
+      // Shrink cleanly as it tucks inside the dark cocoon opening
+      const dive = smoothstep(15.05, 15.42, t);
+      catScale = 1 - dive * 0.85;
+      hopY -= dive * 0.45;
+      headPitch = -dive * 0.75;
+    }
+
+    const catPt = mainBranch.getPointWorld(catU, 0.0, _vCat);
+    const bumpZ = (t >= 4.2 && t < 5.85) ? smoothstep(4.2, 4.55, t) * (1 - smoothstep(5.45, 5.85, t)) * 0.34 : 0;
+    mainCaterpillar.root.position.set(catPt.pos.x, catPt.pos.y, catPt.pos.z + bumpZ);
+    mainCaterpillar.root.rotation.set(0, -0.44, catPt.angleZ);
+    mainCaterpillar.root.scale.setScalar(catScale);
+    mainCaterpillar.setPose({
+      crawlPhase, inchAmp, headPitch, headYaw, hopY, tiltZ,
+      lookX, lookY, blink, shock, anger,
+      feelerWiggle: t * 6.5, feelerDroop
+    });
+  } else {
+    mainCaterpillar.root.visible = false;
+  }
+
+  // ==========================================================================
+  // E. MOMENT 1: HIPPO WITH GIANT MONARCH BUTTERFLY WINGS (POP AT 1.85s!)
+  // ==========================================================================
+  if (t >= 1.85 && t < 4.55) {
+    wingedHippo.root.visible = true;
+    const u = t - 1.85;
+    const popScale = easeOutBack(clamp01(u / 0.34));
+    const fly = smoothstep(0.18, 2.55, u);
+
+    // Bursts straight into center portrait hero framing, wings spanning ENTIRE screen width, then flutters up & right!
+    const flapPhase = u * 9.8;
+    const downstrokeBob = Math.sin(flapPhase - 0.7) * 0.18;
+    const hx = THREE.MathUtils.lerp(cocoonAnchor.pos.x, 4.9, Math.pow(fly, 1.35)) + Math.sin(u * 2.4) * 0.18;
+    const hy = cocoonAnchor.pos.y - 0.55 + easeOutBack(clamp01(u / 0.48)) * 1.15 + Math.pow(fly, 1.18) * 6.8 + downstrokeBob;
+    const hz = 0.55 + Math.sin(fly * Math.PI) * 1.15;
+
+    wingedHippo.root.position.set(hx, hy, hz);
+    // Angled 3/4 toward camera so boxy hippo snout AND full-width Monarch wings dominate the tall frame!
+    wingedHippo.root.rotation.set(
+      0.08 + Math.sin(flapPhase) * 0.06,
+      THREE.MathUtils.lerp(-1.26, -0.82, fly),
+      0.16 + Math.sin(u * 3.1) * 0.08
+    );
+    wingedHippo.root.scale.setScalar(0.84 * popScale);
+    wingedHippo.wingRig.setFlap(flapPhase, 0.88, 0.24, Math.max(0, 1 - u / 0.22));
+    wingedHippo.animateLegs(u * 6.5, 0.34, false);
+  } else {
+    wingedHippo.root.visible = false;
+  }
+
+  // ==========================================================================
+  // F. MOMENT 2: T. REX SQUEEZES PAST -> POP! PINK WINGS & TINY ARMS WAVE GOODBYE (5.85s!)
+  // ==========================================================================
+  if (t >= 3.85 && t < 8.45) {
+    tRex.root.visible = true;
+    if (t < 5.15) {
+      // SQUEEZING PAST CATERPILLAR ALONG THE BRANCH INTO THE COCOON!
+      const walk = smoothstep(3.85, 4.95, t);
+      const diveIn = smoothstep(4.65, 5.15, t);
+      const rexU = THREE.MathUtils.lerp(-0.12, COCOON_U - 0.04, walk);
+      const pt = mainBranch.getPointWorld(clamp01(rexU), 0.72);
+      tRex.root.position.set(
+        rexU < 0 ? (pt.pos.x + rexU * 4.5) : pt.pos.x,
+        pt.pos.y - diveIn * 1.15 + Math.abs(Math.sin(t * 13)) * 0.14 * (1 - diveIn),
+        0.25 * (1 - diveIn)
+      );
+      tRex.root.rotation.set(0, -0.34, pt.angleZ - diveIn * 0.72);
+      tRex.root.scale.setScalar(0.88 * (1 - diveIn * 0.78));
+      tRex.setPose({
+        wingsVisible: false,
+        jawOpen: 0.28 + Math.sin(t * 12) * 0.12,
+        legPhase: t * 13,
+        tailWag: t * 8,
+        waving: false
+      });
+    } else if (t < 5.85) {
+      // Inside cocoon making it bulge comically!
+      tRex.root.visible = false;
+    } else {
+      // POP! PINK WINGS BURST OUT, TWO TINY ARMS WAVE GOODBYE!
+      const u = t - 5.85;
+      const popScale = easeOutBack(clamp01(u / 0.34));
+      // Hold hero beat right in front of camera (0.2s..1.25s) so waving tiny arms + pink wings shine!
+      const fly = smoothstep(0.45, 2.55, u);
+      const flapPhase = u * 10.6;
+      const bob = Math.sin(flapPhase - 0.6) * 0.16;
+
+      const rx = THREE.MathUtils.lerp(cocoonAnchor.pos.x - 0.15, -4.6, Math.pow(fly, 1.32));
+      const ry = cocoonAnchor.pos.y - 0.45 + easeOutBack(clamp01(u / 0.42)) * 1.45 + Math.pow(fly, 1.25) * 7.2 + bob;
+      const rz = 0.95 + Math.sin(Math.min(1, u / 1.4) * Math.PI) * 0.95;
+
+      tRex.root.position.set(rx, ry, rz);
+      // Turn 3/4 toward camera so BOTH tiny waving arms and wide PINK swallowtail wings are 100% hero-readable!
+      tRex.root.rotation.set(
+        0.06,
+        THREE.MathUtils.lerp(-1.38, -1.78, fly),
+        -0.08 + Math.sin(u * 3.8) * 0.06
+      );
+      tRex.root.scale.setScalar(0.95 * popScale);
+      tRex.setPose({
+        wingsVisible: true,
+        wingPhase: flapPhase,
+        waving: true,
+        wavePhase: u * 16.5,
+        jawOpen: 0.36 + Math.sin(u * 9) * 0.10, // huge joyful dinosaur grin!
+        legPhase: u * 5.2,
+        tailWag: u * 6.5
+      });
+    }
+  } else {
+    tRex.root.visible = false;
+  }
+
+  // ==========================================================================
+  // G. MOMENT 3 (BIGGEST, BY SECOND 15): CLASSIC STEAM LOCOMOTIVE WITH SKY-FILLING WINGS!
+  // ==========================================================================
+  if (t >= 11.5 && t < 15.0) {
+    steamLoco.root.visible = true;
+    const u = t - 11.5;
+    const popScale = easeOutBack(clamp01(u / 0.42));
+    const climb = smoothstep(0.28, 3.25, u);
+    const wingPhase = u * 6.6; // mighty heavy majestic wingbeats!
+    const wingBob = Math.sin(wingPhase - 0.7) * 0.34;
+
+    // Bursts straight out filling the ENTIRE portrait sky, chugging steam & climbing diagonally up-right!
+    const lx = THREE.MathUtils.lerp(cocoonAnchor.pos.x - 0.55, 8.6, Math.pow(climb, 1.55));
+    const ly = cocoonAnchor.pos.y - 1.15 + easeOutBack(clamp01(u / 0.55)) * 2.55 + Math.pow(climb, 1.2) * 12.6 + wingBob;
+    const lz = -0.7 + Math.sin(Math.min(1, u / 2.2) * Math.PI) * 1.45;
+
+    steamLoco.root.position.set(lx, ly, lz);
+    // Hero 3/4 portrait showcase angle: red cab, 6 spinning red wheels, brass boiler, cowcatcher, flared smokestack & sky-filling wings!
+    steamLoco.root.rotation.set(
+      0.13 + Math.sin(wingPhase) * 0.04,
+      THREE.MathUtils.lerp(-0.84, -0.58, climb),
+      0.19 + Math.sin(wingPhase) * 0.045
+    );
+    steamLoco.root.scale.setScalar(1.36 * popScale);
+    steamLoco.setPose({
+      wingPhase,
+      wheelPhase: u * 11.5, // big red spoked wheels + connecting rods cranking in midair!
+      bellPhase: u * 13.0   // brass bell clanging joyfully!
+    });
+
+    // Chugging sunlit white steam clouds billowing out of the flared smokestack!
+    steamTimer += dt;
+    if (steamTimer >= 0.08 && u < 2.9) {
+      steamTimer = 0;
+      steamLoco.root.updateMatrixWorld(true);
+      steamLoco.smokeEmitter.getWorldPosition(_vSmoke);
+      spawnSteamPuff(
+        _vSmoke,
+        new THREE.Vector3(-1.3 + (Math.random() - 0.5) * 0.8, 3.3 + Math.random() * 1.2, (Math.random() - 0.5) * 0.7),
+        1.15 + Math.random() * 0.35
+      );
+    }
+  } else {
+    steamLoco.root.visible = false;
+  }
+
+  // ==========================================================================
+  // H. FINALE: WINGLESS HIPPO WITH CATERPILLAR'S HUGE EYES & FEELERS -> LOOKS AT US -> LOOKS AT BRANCH -> CRACK!
+  // ==========================================================================
+  if (t >= 16.8 && t < 20.55) {
+    finaleHippo.root.visible = true;
+    const u = t - 16.8;
+    const popScale = easeOutBack(clamp01(u / 0.28));
+
+    let headYaw = 0, headPitch = 0, lookX = 0, lookY = 0, blink = 0, shock = 0, feelerDroop = 0;
+    let bodyYaw = -1.28;
+
+    if (!mainBranch.state.broken) {
+      // Perched heavily & awkwardly right on top of the bending thin branch in unmistakable 3/4 hippo silhouette!
+      const hipPt = mainBranch.getPointWorld(COCOON_U, 0.52);
+      finaleHippo.root.position.copy(hipPt.pos);
+      finaleHippo.root.scale.setScalar(0.92 * popScale);
+
+      // Keep chunky barrel torso & bare wingless back clearly readable at 3/4 angle (-0.98) while HEAD turns toward camera!
+      bodyYaw = -0.98;
+
+      if (t < 18.12) {
+        // BEAT 4A: "It looks at us." Turns head & huge caterpillar eyes straight into camera and double-blinks!
+        const turnToUs = smoothstep(16.92, 17.30, t);
+        headYaw = -0.56 * turnToUs;
+        headPitch = 0.06;
+        lookX = -0.06 * turnToUs;
+        lookY = 0.04;
+        feelerDroop = 0.16 * turnToUs;
+        // Comedic double blink at 17.42s and 17.78s!
+        if (t > 17.38 && t < 17.54) blink = Math.sin(((t - 17.38) / 0.16) * Math.PI);
+        if (t > 17.74 && t < 17.90) blink = Math.sin(((t - 17.74) / 0.16) * Math.PI);
+        finaleHippo.animateLegs(t * 2.2, 0.08, false);
+      } else {
+        // BEAT 4B: "It looks at the thin branch." Huge pupils clearly dart down into lower rim, snout tilts down at cracking wood!
+        const eyeDown = smoothstep(18.12, 18.38, t);
+        const headDown = smoothstep(18.28, 18.68, t);
+        headYaw = THREE.MathUtils.lerp(-0.56, -0.44, headDown);
+        headPitch = -0.26 * headDown;
+        lookX = -0.04 * eyeDown;
+        lookY = -0.40 * eyeDown;
+        shock = smoothstep(18.35, 18.88, t) * 0.52;
+        feelerDroop = 0.16 * (1 - shock);
+        // Nervous twitching legs as branch starts creaking!
+        finaleHippo.animateLegs(t * 14, 0.16 * shock, false);
+      }
+      finaleHippo.root.rotation.set(0.04, bodyYaw, hipPt.angleZ * 0.55);
+    } else {
+      // BEAT 4C: CRACK!! Branch snaps — hippo plummets straight down, face & shocked huge eyes clearly visible to us as legs flail!
+      finaleFallVel.y -= 18.8 * dt;
+      finaleFallPos.addScaledVector(finaleFallVel, dt);
+      finaleFallRotZ += 0.42 * dt;
+      finaleHippo.root.position.copy(finaleFallPos);
+      finaleHippo.root.rotation.set(0.06, -1.08, Math.min(0.45, finaleFallRotZ));
+      finaleHippo.root.scale.setScalar(0.92);
+      headYaw = -0.50;
+      headPitch = 0.22;
+      lookY = 0.42; // huge panicked pupils staring helplessly upward as it drops!
+      shock = 1.0;
+      feelerDroop = -0.65; // feelers streaming straight up in the rushing wind!
+      finaleHippo.animateLegs(t * 18, 0.7, true);
+    }
+
+    finaleHippo.headPivot.rotation.set(0, headYaw, headPitch);
+    finaleHippo.caterpillarFace.setExpression({
+      lookX, lookY, blink, shock, anger: 0,
+      feelerWiggle: t * (mainBranch.state.broken ? 22 : 5.5),
+      feelerDroop
+    });
+  } else {
+    finaleHippo.root.visible = false;
+  }
+
+  // ==========================================================================
+  // I. DYNAMIC PORTRAIT-OPTIMIZED CAMERA RIG + SEAMLESS LOOP UPWARD PAN
+  // ==========================================================================
+  // Keep main subject filling most of a tall phone screen (9:16), while adapting gracefully to any screen ratio
+  const aspect = window.innerWidth / window.innerHeight;
+  const aspectScale = aspect < 0.68
+    ? (0.5625 / Math.max(aspect, 0.42))
+    : THREE.MathUtils.lerp(1.0, 0.82, clamp01((aspect - 0.68) / 0.8));
+
+  let baseX = 0.08;
+  let baseY = 0.12;
+  let baseZ = 9.3;
+  let lookX = 0.05;
+  let lookY = -0.18;
+  let shadowSpan = 7.8;
+
+  if (t >= 1.85 && t < 3.9) {
+    // Follow Beat 1 giant winged hippo lifting into sunny sky, then settle smoothly back on branch
+    const up = Math.sin(smoothstep(1.85, 3.85, t) * Math.PI);
+    baseY += up * 0.9;
+    lookY += up * 1.15;
+    baseZ += up * 2.1;
+    shadowSpan = 7.8 + up * 3.0;
+  } else if (t >= 5.65 && t < 8.1) {
+    // Frame Beat 2 pink-winged T. rex waving goodbye nicely filling the vertical frame
+    const up = Math.sin(smoothstep(5.65, 8.05, t) * Math.PI);
+    baseY += up * 1.05;
+    lookY += up * 1.25;
+    baseZ += up * 2.4;
+    shadowSpan = 7.8 + up * 3.6;
+  } else if (t >= 8.45 && t < 14.8) {
+    // Pull back dramatically as cocoon swells AS BIG AS A HOUSE and winged Steam Locomotive FILLS THE SKY!
+    const pullOut = smoothstep(8.45, 11.4, t) * (1 - smoothstep(13.6, 14.8, t));
+    const skyTilt = smoothstep(11.4, 12.6, t) * (1 - smoothstep(13.7, 14.8, t));
+    baseZ += pullOut * 11.2 + skyTilt * 2.2;
+    baseY += pullOut * 0.4 + skyTilt * 2.6;
+    lookY += pullOut * -0.4 + skyTilt * 3.8;
+    baseX += skyTilt * 0.9;
+    lookX += skyTilt * 1.1;
+    shadowSpan = 7.8 + pullOut * 11.5 + skyTilt * 3.0;
+  } else if (t >= 16.7 && t < 19.65) {
+    // Intimate close-up on the wingless caterpillar-eyed hippo's hilarious double-take & CRACK!
+    const close = smoothstep(16.7, 17.25, t) * (1 - smoothstep(19.25, 19.65, t));
+    baseZ -= close * 1.05;
+    baseX += close * 0.24;
+    lookX += close * 0.26;
+    baseY -= close * 0.15;
+    lookY -= close * 0.10;
+  } else if (t >= 19.65) {
+    // SEAMLESS LOOP PAN: smoothly glide straight UP along tree trunk to the identical pristine upper branch!
+    nextBranch.root.visible = true;
+    nextBranch.applyPose(t);
+    const pan = easeInOutCubic(smoothstep(19.65, LOOP_DURATION, t));
+    baseY += pan * LOOP_PAN_Y;
+    lookY += pan * LOOP_PAN_Y;
+  }
+
+  // Subtle handheld cinematic life + impact camera shake
+  const sx = Math.sin(t * 53) * camShake;
+  const sy = Math.cos(t * 47) * camShake;
+
+  _camPos.set(baseX + sx, baseY + sy, baseZ * aspectScale);
+  _camTarget.set(lookX, lookY, 0);
+  camera.position.copy(_camPos);
+  camera.lookAt(_camTarget);
+
+  // Keep sky centered on camera & shadow frustum crisp on hero action
+  skyMesh.position.copy(camera.position);
+  updateShadowFrustum(shadowSpan, lookY);
+
+  // Step all pooled debris, silk ribbons, falling leaves, splinters & steam clouds
+  updateAllParticles(dt, t);
+}
+
+// Initialize at t = 0 cleanly so frame 1 is immediately alive!
+resetCycleState();
+stepSimulation(0.001);
+
+// Smooth automatic animation loop (starts immediately on load, never waits for a click!)
+let lastTime = performance.now();
+function animate(now) {
+  requestAnimationFrame(animate);
+  const rawDt = (now - lastTime) * 0.001;
+  lastTime = now;
+  // Clamp delta for stability on tab switch; sub-step for rock-solid spring physics
+  const clamped = Math.min(rawDt, 0.05);
+  const subSteps = clamped > 0.025 ? 2 : 1;
+  const subDt = clamped / subSteps;
+  for (let i = 0; i < subSteps; i++) {
+    stepSimulation(subDt);
+  }
+  renderer.render(scene, camera);
+}
+requestAnimationFrame(animate);
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+</script>
+</body>
+</html>
