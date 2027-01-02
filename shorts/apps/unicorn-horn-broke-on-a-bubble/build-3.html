@@ -1,0 +1,3305 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title></title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #63aef7;
+    touch-action: none;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+  }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+
+// ---------- Deterministic PRNG for lush repeatable meadow & debris ----------
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function() {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rand = mulberry32(42917);
+
+// ---------- Math helpers ----------
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const smoothstep = (a, b, x) => {
+  const t = clamp((x - a) / (b - a), 0, 1);
+  return t * t * (3 - 2 * t);
+};
+const easeOutBack = (t) => {
+  const c1 = 1.70158, c3 = c1 + 1;
+  return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+};
+const easeInOutCubic = (t) => t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+
+// ---------- Renderer & Scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.08;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0x9bd1ff, 0.0042);
+
+const camera = new THREE.PerspectiveCamera(42, window.innerWidth / window.innerHeight, 0.1, 220);
+
+function updateCameraProjection() {
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  const aspect = w / Math.max(1, h);
+  // Keep vertical framing heroic on tall phones (aspect ~0.45-0.6) and gracefully wide on desktop
+  camera.fov = aspect < 0.7 ? lerp(46, 40, clamp((aspect - 0.42) / 0.28, 0, 1)) : 38;
+  camera.aspect = aspect;
+  camera.updateProjectionMatrix();
+  renderer.setSize(w, h);
+}
+window.addEventListener('resize', updateCameraProjection);
+updateCameraProjection();
+
+// ---------- Plain Blue Sky Dome (full sun, clean clear blue sky) ----------
+const sunDir = new THREE.Vector3(0.56, 0.72, 0.41).normalize();
+
+const skyMat = new THREE.ShaderMaterial({
+  side: THREE.BackSide,
+  depthWrite: false,
+  uniforms: {
+    uSunDir: { value: sunDir },
+    uZenith: { value: new THREE.Color(0x2e82e8) },
+    uMid: { value: new THREE.Color(0x5eaaf8) },
+    uHorizon: { value: new THREE.Color(0xa6d8ff) }
+  },
+  vertexShader: `
+    varying vec3 vWorldDir;
+    void main() {
+      vec4 wp = modelMatrix * vec4(position, 1.0);
+      vWorldDir = normalize(wp.xyz);
+      gl_Position = projectionMatrix * viewMatrix * wp;
+    }
+  `,
+  fragmentShader: `
+    uniform vec3 uSunDir;
+    uniform vec3 uZenith;
+    uniform vec3 uMid;
+    uniform vec3 uHorizon;
+    varying vec3 vWorldDir;
+    void main() {
+      vec3 d = normalize(vWorldDir);
+      float h = clamp(d.y, 0.0, 1.0);
+      vec3 col = mix(uHorizon, uMid, smoothstep(0.0, 0.32, h));
+      col = mix(col, uZenith, smoothstep(0.25, 0.92, h));
+      float s = max(dot(d, uSunDir), 0.0);
+      // Warm luminous full-sun atmospheric glow without distracting clutter
+      col += vec3(1.0, 0.96, 0.82) * pow(s, 10.0) * 0.28;
+      col += vec3(1.0, 0.98, 0.9) * smoothstep(0.9965, 0.9994, s) * 1.3;
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `
+});
+const skyDome = new THREE.Mesh(new THREE.SphereGeometry(140, 32, 20), skyMat);
+scene.add(skyDome);
+
+// ---------- Procedural Sunlit Sky+Meadow PMREM Environment for crisp reflections ----------
+function buildSunlitEnvMap() {
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  pmrem.compileEquirectangularShader();
+  const envScene = new THREE.Scene();
+  const envGeo = new THREE.SphereGeometry(20, 24, 16);
+  const envMat = new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    uniforms: { uSunDir: { value: sunDir } },
+    vertexShader: `
+      varying vec3 vDir;
+      void main() { vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }
+    `,
+    fragmentShader: `
+      uniform vec3 uSunDir;
+      varying vec3 vDir;
+      void main() {
+        vec3 d = normalize(vDir);
+        vec3 sky = mix(vec3(0.58, 0.82, 1.0), vec3(0.18, 0.48, 0.92), clamp(d.y * 1.3, 0.0, 1.0));
+        vec3 ground = mix(vec3(0.22, 0.46, 0.14), vec3(0.38, 0.62, 0.22), clamp(-d.y * 1.5, 0.0, 1.0));
+        vec3 col = mix(ground, sky, smoothstep(-0.08, 0.08, d.y));
+        float s = max(dot(d, uSunDir), 0.0);
+        col += vec3(5.5, 5.1, 4.2) * pow(s, 96.0);
+        col += vec3(1.1, 1.0, 0.85) * pow(s, 10.0) * 0.45;
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `
+  });
+  envScene.add(new THREE.Mesh(envGeo, envMat));
+  const rt = pmrem.fromScene(envScene, 0.02);
+  pmrem.dispose();
+  envGeo.dispose();
+  envMat.dispose();
+  return rt.texture;
+}
+scene.environment = buildSunlitEnvMap();
+
+// ---------- Full Sunlight, Grass Bounce & Rim Lighting ----------
+const sunLight = new THREE.DirectionalLight(0xfff1d2, 2.95);
+sunLight.castShadow = true;
+sunLight.shadow.mapSize.set(1024, 1024);
+sunLight.shadow.camera.near = 1;
+sunLight.shadow.camera.far = 65;
+sunLight.shadow.bias = -0.0005;
+sunLight.shadow.normalBias = 0.028;
+scene.add(sunLight);
+scene.add(sunLight.target);
+
+function updateShadowFocus(cx, cy, cz, halfExtent) {
+  sunLight.target.position.set(cx, cy, cz);
+  sunLight.position.set(cx + sunDir.x * 26, cy + sunDir.y * 26, cz + sunDir.z * 26);
+  const sc = sunLight.shadow.camera;
+  sc.left = -halfExtent;
+  sc.right = halfExtent;
+  sc.top = halfExtent;
+  sc.bottom = -halfExtent;
+  sc.updateProjectionMatrix();
+}
+updateShadowFocus(0, 2.8, 2.0, 6.5);
+
+const hemiLight = new THREE.HemisphereLight(0x88caff, 0x3b7824, 0.96);
+scene.add(hemiLight);
+
+const rimLight = new THREE.DirectionalLight(0xd6ecff, 0.48);
+rimLight.position.set(-12, 9, -16);
+scene.add(rimLight);
+
+// Soft radial ground contact AO shadow texture for rich grounded weight on grass
+const aoShadowTex = (() => {
+  const c = document.createElement('canvas');
+  c.width = c.height = 128;
+  const ctx = c.getContext('2d');
+  const g = ctx.createRadialGradient(64, 64, 8, 64, 64, 62);
+  g.addColorStop(0, 'rgba(18, 48, 12, 0.46)');
+  g.addColorStop(0.55, 'rgba(20, 52, 14, 0.22)');
+  g.addColorStop(1, 'rgba(20, 52, 14, 0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 128, 128);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+})();
+const aoShadowMat = new THREE.MeshBasicMaterial({
+  map: aoShadowTex,
+  transparent: true,
+  depthWrite: false,
+  polygonOffset: true,
+  polygonOffsetFactor: -1
+});
+
+// ---------- Shared Exact Hill Terrain Height Function ----------
+function getHillY(x, z) {
+  // Bold classic storybook green hill peaking at z = -3.8 so the far meadow (z = -16..-20)
+  // stays 100% naturally hidden behind the real green crest until our horse trots over!
+  const dz = z + 3.8;
+  const dome = 3.95 * Math.exp(-(x * x) / (25 * 25) - (dz * dz) / (9.8 * 9.8));
+  const farRoll = 0.55 * Math.exp(-Math.pow((x + 14) / 18, 2) - Math.pow((z + 34) / 15, 2));
+  const gentle = 0.08 * Math.sin(x * 0.26 + z * 0.22) + 0.04 * Math.cos(x * 0.16 - z * 0.30);
+  return dome + farRoll + gentle;
+}
+
+function getHillNormal(x, z, out = new THREE.Vector3()) {
+  const e = 0.15;
+  const hx = (getHillY(x + e, z) - getHillY(x - e, z)) / (2 * e);
+  const hz = (getHillY(x, z + e) - getHillY(x, z - e)) / (2 * e);
+  return out.set(-hx, 1, -hz).normalize();
+}
+
+// ---------- Procedural Grass Ground Textures ----------
+function createGrassTextures() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 512;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#4ea12d';
+  ctx.fillRect(0, 0, 512, 512);
+
+  // Soft sunlit dappled patches
+  for (let i = 0; i < 180; i++) {
+    const x = rand() * 512, y = rand() * 512, r = 18 + rand() * 55;
+    const g = ctx.createRadialGradient(x, y, 2, x, y, r);
+    const bright = rand() > 0.45;
+    g.addColorStop(0, bright ? 'rgba(130, 204, 58, 0.26)' : 'rgba(46, 118, 28, 0.24)');
+    g.addColorStop(1, 'rgba(78, 161, 45, 0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // Fine meadow blade micro-strokes
+  for (let i = 0; i < 4200; i++) {
+    const x = rand() * 512, y = rand() * 512;
+    const len = 5 + rand() * 11;
+    const ang = -Math.PI * 0.5 + (rand() - 0.5) * 0.9;
+    const h = 88 + Math.floor(rand() * 30);
+    const l = 34 + Math.floor(rand() * 24);
+    ctx.strokeStyle = `hsl(${h}, 60%, ${l}%)`;
+    ctx.lineWidth = 1 + rand() * 1.4;
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.lineTo(x + Math.cos(ang) * len, y + Math.sin(ang) * len);
+    ctx.stroke();
+  }
+
+  const albedo = new THREE.CanvasTexture(c);
+  albedo.wrapS = albedo.wrapT = THREE.RepeatWrapping;
+  albedo.repeat.set(16, 16);
+  albedo.colorSpace = THREE.SRGBColorSpace;
+
+  // Matching soft bump canvas
+  const bc = document.createElement('canvas');
+  bc.width = bc.height = 256;
+  const bctx = bc.getContext('2d');
+  bctx.fillStyle = '#808080';
+  bctx.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 2400; i++) {
+    const x = rand() * 256, y = rand() * 256;
+    const v = 90 + Math.floor(rand() * 110);
+    bctx.strokeStyle = `rgb(${v},${v},${v})`;
+    bctx.lineWidth = 1.2;
+    bctx.beginPath();
+    bctx.moveTo(x, y);
+    bctx.lineTo(x + (rand() - 0.5) * 4, y - 5 - rand() * 6);
+    bctx.stroke();
+  }
+  const bump = new THREE.CanvasTexture(bc);
+  bump.wrapS = bump.wrapT = THREE.RepeatWrapping;
+  bump.repeat.set(20, 20);
+  return { albedo, bump };
+}
+
+const grassTex = createGrassTextures();
+const hillGeo = new THREE.PlaneGeometry(130, 130, 88, 88);
+hillGeo.rotateX(-Math.PI / 2);
+const hillPos = hillGeo.attributes.position;
+const hillColors = new Float32Array(hillPos.count * 3);
+const tmpCol = new THREE.Color();
+for (let i = 0; i < hillPos.count; i++) {
+  const x = hillPos.getX(i);
+  const z = hillPos.getZ(i);
+  const y = getHillY(x, z);
+  hillPos.setY(i, y);
+  // Warmer sunlit chartreuse on the crown, deeper lush emerald on slopes
+  const crownMix = clamp(y / 4.0, 0, 1);
+  tmpCol.setRGB(
+    lerp(0.68, 1.02, crownMix),
+    lerp(0.86, 1.04, crownMix),
+    lerp(0.66, 0.84, crownMix)
+  );
+  hillColors[i * 3] = tmpCol.r;
+  hillColors[i * 3 + 1] = tmpCol.g;
+  hillColors[i * 3 + 2] = tmpCol.b;
+}
+hillGeo.setAttribute('color', new THREE.BufferAttribute(hillColors, 3));
+hillGeo.computeVertexNormals();
+
+const hillMat = new THREE.MeshStandardMaterial({
+  map: grassTex.albedo,
+  bumpMap: grassTex.bump,
+  bumpScale: 0.08,
+  vertexColors: true,
+  roughness: 0.92,
+  metalness: 0.0
+});
+const hillMesh = new THREE.Mesh(hillGeo, hillMat);
+hillMesh.receiveShadow = true;
+scene.add(hillMesh);
+
+// ---------- Instanced 3D Tapered Grass Tufts (lush skyline & foreground depth) ----------
+function createGrassField() {
+  // 3-blade curved clump geometry per instance for rich volume in 1 draw call
+  const positions = [];
+  const normals = [];
+  const colors = [];
+  const indices = [];
+  let vOff = 0;
+  for (let b = 0; b < 3; b++) {
+    const yaw = (b / 3) * Math.PI * 2 + (b * 0.37);
+    const lean = 0.06 + b * 0.025;
+    const h = 0.22 + (b % 2) * 0.08;
+    const w0 = 0.024;
+    const segs = 3;
+    for (let s = 0; s <= segs; s++) {
+      const f = s / segs;
+      const w = w0 * (1 - f * 0.88);
+      const y = h * f;
+      const bend = lean * f * f;
+      const cx = Math.cos(yaw), sz = Math.sin(yaw);
+      const px = -sz, pz = cx;
+      const bx = cx * bend, bz = sz * bend;
+      positions.push(bx - px * w, y, bz - pz * w);
+      positions.push(bx + px * w, y, bz + pz * w);
+      normals.push(0, 1, 0, 0, 1, 0);
+      // Darker green root -> sunlit yellow-green tip
+      const r = lerp(0.18, 0.56, f);
+      const g = lerp(0.46, 0.86, f);
+      const bl = lerp(0.10, 0.22, f);
+      colors.push(r, g, bl, r, g, bl);
+    }
+    for (let s = 0; s < segs; s++) {
+      const a = vOff + s * 2;
+      indices.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+    }
+    vOff += (segs + 1) * 2;
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+
+  const windUniform = { value: 0 };
+  const mat = new THREE.MeshStandardMaterial({
+    vertexColors: true,
+    roughness: 0.78,
+    metalness: 0.0,
+    side: THREE.DoubleSide
+  });
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uTime = windUniform;
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nuniform float uTime;')
+      .replace('#include <begin_vertex>', `
+        #include <begin_vertex>
+        vec4 instW = instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+        float sway = sin(uTime * 1.9 + instW.x * 0.65 + instW.z * 0.55) * 0.055 * (position.y * 4.0);
+        transformed.x += sway;
+        transformed.z += sway * 0.45;
+      `);
+  };
+
+  const count = 1750;
+  const mesh = new THREE.InstancedMesh(geo, mat, count);
+  mesh.receiveShadow = true;
+  const dummy = new THREE.Object3D();
+  const nrm = new THREE.Vector3();
+  const up = new THREE.Vector3(0, 1, 0);
+  const col = new THREE.Color();
+
+  let placed = 0;
+  while (placed < count) {
+    const zone = rand();
+    let x, z;
+    if (zone < 0.42) {
+      x = (rand() - 0.5) * 14;
+      z = -2.5 + rand() * 8.5;
+    } else if (zone < 0.70) {
+      x = (rand() - 0.5) * 16;
+      z = -9.5 + rand() * 7.5;
+    } else {
+      x = (rand() - 0.5) * 15;
+      z = -21.5 + rand() * 11.5;
+    }
+    // Keep clear of house-sharpener footprint around (-6.2, -1.6)
+    if (Math.hypot(x + 6.2, z + 1.6) < 3.2) continue;
+    const y = getHillY(x, z);
+    getHillNormal(x, z, nrm);
+    dummy.position.set(x, y - 0.02, z);
+    dummy.quaternion.setFromUnitVectors(up, nrm);
+    dummy.rotateY(rand() * Math.PI * 2);
+    const sc = 0.75 + rand() * 0.95;
+    dummy.scale.set(sc, sc * (0.85 + rand() * 0.5), sc);
+    dummy.updateMatrix();
+    mesh.setMatrixAt(placed, dummy.matrix);
+    col.setHSL(0.24 + (rand() - 0.5) * 0.04, 0.55 + rand() * 0.15, 0.85 + rand() * 0.15);
+    mesh.setColorAt(placed, col);
+    placed++;
+  }
+  mesh.instanceMatrix.needsUpdate = true;
+  mesh.instanceColor.needsUpdate = true;
+  scene.add(mesh);
+
+  // Subtle sunlit meadow daisies & buttercups for natural scale
+  const flowerCount = 75;
+  const fGeo = new THREE.CylinderGeometry(0.055, 0.015, 0.022, 6);
+  const fMat = new THREE.MeshStandardMaterial({ roughness: 0.55 });
+  const fMesh = new THREE.InstancedMesh(fGeo, fMat, flowerCount);
+  for (let i = 0; i < flowerCount; i++) {
+    const x = (rand() - 0.5) * 14;
+    const z = -20 + rand() * 25;
+    if (Math.hypot(x + 6.2, z + 1.6) < 3.4) {
+      dummy.scale.setScalar(0.001);
+    } else {
+      const y = getHillY(x, z);
+      dummy.position.set(x, y + 0.08 + rand() * 0.06, z);
+      dummy.rotation.set((rand() - 0.5) * 0.4, rand() * Math.PI, (rand() - 0.5) * 0.4);
+      dummy.scale.setScalar(0.65 + rand() * 0.6);
+    }
+    dummy.updateMatrix();
+    fMesh.setMatrixAt(i, dummy.matrix);
+    col.setHex(rand() > 0.38 ? 0xfffcf0 : 0xffdf42);
+    fMesh.setColorAt(i, col);
+  }
+  fMesh.instanceMatrix.needsUpdate = true;
+  fMesh.instanceColor.needsUpdate = true;
+  scene.add(fMesh);
+
+  return windUniform;
+}
+const grassWindUniform = createGrassField();
+
+// ---------- Procedural Tactile Material Textures ----------
+function createVelvetBumpTex() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 256;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#808080';
+  ctx.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 6000; i++) {
+    const x = rand() * 256, y = rand() * 256;
+    const v = 112 + Math.floor(rand() * 34);
+    ctx.strokeStyle = `rgb(${v},${v},${v})`;
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.lineTo(x + (rand() - 0.5) * 3, y + 3 + rand() * 3);
+    ctx.stroke();
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(4, 4);
+  return tex;
+}
+
+function createIrisTexture(hueHex = '#2a3e6e', rimHex = '#10182b', fleckHex = '#7ab8ff') {
+  // 512x256 (2:1) equirectangular canvas ensures circles wrap onto SphereGeometry with PERFECT 1:1 roundness!
+  const c = document.createElement('canvas');
+  c.width = 512; c.height = 256;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#fcfbf8';
+  ctx.fillRect(0, 0, 512, 256);
+  // Subtle warm top eyelid ambient shadow on sclera
+  const sg = ctx.createLinearGradient(0, 0, 0, 256);
+  sg.addColorStop(0, 'rgba(165,178,200,0.28)');
+  sg.addColorStop(0.32, 'rgba(255,255,255,0)');
+  ctx.fillStyle = sg;
+  ctx.fillRect(0, 0, 512, 256);
+
+  // Center at (256, 128) = front +Z pole after sphere rotation.y = -PI/2
+  const cx = 256, cy = 128, R = 64;
+  const ig = ctx.createRadialGradient(cx, cy + 7, 8, cx, cy, R);
+  ig.addColorStop(0, '#070a12');
+  ig.addColorStop(0.45, '#0b101d');
+  ig.addColorStop(0.50, fleckHex);
+  ig.addColorStop(0.78, hueHex);
+  ig.addColorStop(0.94, rimHex);
+  ig.addColorStop(1, 'rgba(16,24,43,0)');
+  ctx.fillStyle = ig;
+  ctx.beginPath();
+  ctx.arc(cx, cy, R, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Radial iris striations
+  ctx.save();
+  ctx.translate(cx, cy);
+  for (let i = 0; i < 84; i++) {
+    const a = (i / 84) * Math.PI * 2;
+    ctx.strokeStyle = i % 3 === 0 ? 'rgba(185,225,255,0.30)' : 'rgba(10,16,32,0.26)';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(Math.cos(a) * 28, Math.sin(a) * 28);
+    ctx.lineTo(Math.cos(a) * 58, Math.sin(a) * 58);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  // Deep glossy pupil
+  ctx.fillStyle = '#05060a';
+  ctx.beginPath();
+  ctx.arc(cx, cy, 33, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Crisp luminous dual sun catchlights for irresistible Pixar-like soul!
+  ctx.fillStyle = 'rgba(255,255,255,0.98)';
+  ctx.beginPath();
+  ctx.ellipse(cx - 20, cy - 20, 14, 11, -0.45, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = 'rgba(255,252,240,0.85)';
+  ctx.beginPath();
+  ctx.arc(cx + 19, cy + 17, 6.8, 0, Math.PI * 2);
+  ctx.fill();
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function createBrushedMetalTex() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 256;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#c8cdd4';
+  ctx.fillRect(0, 0, 256, 256);
+  for (let y = 0; y < 256; y++) {
+    const v = 185 + Math.floor(rand() * 45);
+    ctx.fillStyle = `rgb(${v},${v},${v + 4})`;
+    ctx.fillRect(0, y, 256, 1);
+  }
+  for (let i = 0; i < 400; i++) {
+    const y = rand() * 256;
+    ctx.fillStyle = rand() > 0.5 ? 'rgba(255,255,255,0.16)' : 'rgba(50,60,75,0.14)';
+    ctx.fillRect(rand() * 256, y, 30 + rand() * 90, 1);
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  return tex;
+}
+
+function createBarkTex() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 256;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#6c482c';
+  ctx.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 360; i++) {
+    const x = rand() * 256;
+    const w = 2 + rand() * 7;
+    ctx.fillStyle = rand() > 0.5 ? '#51341d' : '#855c3a';
+    ctx.fillRect(x, 0, w, 256);
+  }
+  for (let i = 0; i < 900; i++) {
+    ctx.fillStyle = rand() > 0.5 ? 'rgba(38,22,10,0.35)' : 'rgba(155,118,78,0.22)';
+    ctx.fillRect(rand() * 256, rand() * 256, 2 + rand() * 4, 14 + rand() * 34);
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function createWoodRingsTex() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 256;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#c89b65';
+  ctx.fillRect(0, 0, 256, 256);
+  for (let r = 8; r < 130; r += 6) {
+    ctx.strokeStyle = r % 12 === 0 ? 'rgba(116,74,36,0.48)' : 'rgba(162,115,64,0.35)';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.arc(128, 128, r + Math.sin(r) * 1.6, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function createAppleTex() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 256;
+  const ctx = c.getContext('2d');
+  const g = ctx.createLinearGradient(0, 0, 0, 256);
+  g.addColorStop(0, '#c81c18');
+  g.addColorStop(0.32, '#e2261e');
+  g.addColorStop(0.75, '#b81515');
+  g.addColorStop(1, '#982012');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 256, 256);
+  // Natural golden-red vertical striping & subtle lenticel speckles
+  for (let i = 0; i < 160; i++) {
+    ctx.fillStyle = rand() > 0.35 ? 'rgba(255,195,90,0.13)' : 'rgba(120,8,8,0.16)';
+    ctx.fillRect(rand() * 256, 0, 2 + rand() * 5, 256);
+  }
+  for (let i = 0; i < 240; i++) {
+    ctx.fillStyle = 'rgba(255,232,175,0.45)';
+    ctx.beginPath();
+    ctx.arc(rand() * 256, rand() * 256, 0.9 + rand() * 1.1, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function createShavingTex() {
+  const c = document.createElement('canvas');
+  c.width = 256; c.height = 128;
+  const ctx = c.getContext('2d');
+  const g = ctx.createLinearGradient(0, 0, 0, 128);
+  g.addColorStop(0, '#f4ebd4');
+  g.addColorStop(0.72, '#fbf5e4');
+  g.addColorStop(0.84, '#e5c88e');
+  g.addColorStop(1, '#cfa45c');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 256, 128);
+  // Fine radial ivory-wood curl striations
+  for (let x = 0; x < 256; x += 3) {
+    ctx.fillStyle = x % 6 === 0 ? 'rgba(180,145,86,0.16)' : 'rgba(255,255,255,0.22)';
+    ctx.fillRect(x, 0, 1.5, 128);
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function createCactusTex() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 256;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#338d42';
+  ctx.fillRect(0, 0, 256, 256);
+  // 8 vertical ribbed highlights
+  for (let r = 0; r < 8; r++) {
+    const cx = (r + 0.5) * 32;
+    const g = ctx.createLinearGradient(cx - 16, 0, cx + 16, 0);
+    g.addColorStop(0, '#1e5f2b');
+    g.addColorStop(0.5, '#52b55c');
+    g.addColorStop(1, '#1e5f2b');
+    ctx.fillStyle = g;
+    ctx.fillRect(cx - 16, 0, 32, 256);
+    // Tiny cream spine areoles down each ridge crest
+    for (let y = 14; y < 250; y += 22) {
+      ctx.fillStyle = '#e7e4c5';
+      ctx.beginPath();
+      ctx.arc(cx, y, 2.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+const velvetBumpTex = createVelvetBumpTex();
+const irisHeroTex = createIrisTexture('#233a6b', '#0d1528', '#7ac2ff');
+const irisAmberTex = createIrisTexture('#54361d', '#1c1008', '#d9a05b');
+const brushedMetalTex = createBrushedMetalTex();
+const barkTex = createBarkTex();
+const woodRingsTex = createWoodRingsTex();
+const appleTex = createAppleTex();
+const shavingTex = createShavingTex();
+const cactusTex = createCactusTex();
+
+// ---------- Shared Materials ----------
+const chromeBladeMat = new THREE.MeshStandardMaterial({
+  color: 0xeff3f8,
+  map: brushedMetalTex,
+  roughness: 0.16,
+  metalness: 0.96
+});
+const brassMat = new THREE.MeshStandardMaterial({
+  color: 0xe0b24a,
+  roughness: 0.24,
+  metalness: 0.92
+});
+const darkBoreMat = new THREE.MeshStandardMaterial({
+  color: 0x16181e,
+  roughness: 0.85,
+  metalness: 0.2
+});
+
+// ---------- Iconic Handheld Wedge Pencil Sharpener Builder ----------
+function buildMiniSharpener(bodyColorHex = 0xd92b2b) {
+  const g = new THREE.Group();
+  const bodyMat = new THREE.MeshStandardMaterial({
+    color: bodyColorHex,
+    map: brushedMetalTex,
+    roughness: 0.28,
+    metalness: 0.62
+  });
+
+  // Main classic wedge housing
+  const mainBody = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.15, 0.17), bodyMat);
+  mainBody.castShadow = true;
+  mainBody.receiveShadow = true;
+  g.add(mainBody);
+
+  // Subtle metallic bevel rails along top & bottom edges
+  const railGeo = new THREE.BoxGeometry(0.245, 0.022, 0.176);
+  const topRail = new THREE.Mesh(railGeo, bodyMat);
+  topRail.position.y = 0.068;
+  g.add(topRail);
+  const botRail = new THREE.Mesh(railGeo, bodyMat);
+  botRail.position.y = -0.068;
+  g.add(botRail);
+
+  // Grip flutes on left/right narrow walls
+  for (let i = -2; i <= 2; i++) {
+    const flute = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.11, 0.178), bodyMat);
+    flute.position.set(i * 0.036, 0, 0);
+    g.add(flute);
+  }
+
+  // Recessed dark pencil entry bore on front face (+Z)
+  const collar = new THREE.Mesh(new THREE.TorusGeometry(0.048, 0.012, 10, 20), chromeBladeMat);
+  collar.position.set(0, 0, 0.086);
+  g.add(collar);
+  const bore = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.012, 0.11, 16), darkBoreMat);
+  bore.rotation.x = Math.PI / 2;
+  bore.position.set(0, 0, 0.036);
+  g.add(bore);
+
+  // Recessed dark shaving slot on top sloped surface
+  const slot = new THREE.Mesh(new THREE.BoxGeometry(0.042, 0.03, 0.13), darkBoreMat);
+  slot.position.set(-0.022, 0.068, 0.0);
+  slot.rotation.y = 0.18;
+  g.add(slot);
+
+  // Gleaming beveled steel razor blade angled prominently on top!
+  const blade = new THREE.Mesh(new THREE.BoxGeometry(0.095, 0.014, 0.145), chromeBladeMat);
+  blade.position.set(0.032, 0.08, 0.0);
+  blade.rotation.set(0, 0.16, -0.14);
+  blade.castShadow = true;
+  g.add(blade);
+
+  // Brass slotted screw holding the razor blade
+  const screw = new THREE.Mesh(new THREE.CylinderGeometry(0.021, 0.021, 0.014, 14), brassMat);
+  screw.position.set(0.044, 0.088, 0.0);
+  screw.rotation.z = -0.14;
+  g.add(screw);
+  const screwSlot = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.006, 0.006), darkBoreMat);
+  screwSlot.position.set(0.045, 0.095, 0.0);
+  screwSlot.rotation.y = 0.5;
+  g.add(screwSlot);
+
+  // Top-center brass bail ring attaching cleanly to the V-lanyard!
+  const bail = new THREE.Mesh(new THREE.TorusGeometry(0.028, 0.008, 8, 16), brassMat);
+  bail.position.set(0, 0.095, 0);
+  g.add(bail);
+
+  return g;
+}
+
+// ---------- Spiral Helical Unicorn Horn Geometry ----------
+function createSpiralHornGeometry(length = 0.58, baseR = 0.072, tipR = 0.011) {
+  const segsY = 30, segsR = 20;
+  const geo = new THREE.CylinderGeometry(tipR, baseR, length, segsR, segsY, false);
+  geo.translate(0, length * 0.5, 0);
+  const pos = geo.attributes.position;
+  const colors = new Float32Array(pos.count * 3);
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+    const t = clamp(y / length, 0, 1);
+    const ang = Math.atan2(z, x);
+    const rad = Math.hypot(x, z);
+    // Crisp 3D helical spiral flutes tapering smoothly toward the point
+    const twist = ang + t * Math.PI * 6.5;
+    const flute = Math.sin(twist * 2.0) * 0.14 * (1 - t * 0.72);
+    const nr = rad * (1 + flute);
+    pos.setX(i, Math.cos(ang) * nr);
+    pos.setZ(i, Math.sin(ang) * nr);
+    // Pearlescent warm ivory with golden-cream ridges & subtly darker grooves
+    const groove = 0.5 + 0.5 * Math.sin(twist * 2.0);
+    colors[i * 3]     = lerp(0.84, 1.00, groove);
+    colors[i * 3 + 1] = lerp(0.76, 0.96, groove);
+    colors[i * 3 + 2] = lerp(0.62, 0.85, groove);
+  }
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  geo.computeVertexNormals();
+  return geo;
+}
+
+// ---------- Unmistakable Potted Saguaro Cactus Forehead Disguise ----------
+function buildPottedCactus() {
+  const g = new THREE.Group();
+
+  // Classic tapered terracotta flowerpot with thick rim
+  const potPts = [
+    new THREE.Vector2(0.0, 0.0),
+    new THREE.Vector2(0.088, 0.0),
+    new THREE.Vector2(0.115, 0.13),
+    new THREE.Vector2(0.132, 0.135),
+    new THREE.Vector2(0.136, 0.175),
+    new THREE.Vector2(0.112, 0.178),
+    new THREE.Vector2(0.105, 0.145),
+    new THREE.Vector2(0.0, 0.145)
+  ];
+  const potMat = new THREE.MeshStandardMaterial({
+    color: 0xcf5d32,
+    bumpMap: velvetBumpTex,
+    bumpScale: 0.015,
+    roughness: 0.76,
+    metalness: 0.02
+  });
+  const pot = new THREE.Mesh(new THREE.LatheGeometry(potPts, 24), potMat);
+  pot.castShadow = true;
+  pot.receiveShadow = true;
+  g.add(pot);
+
+  // Dark potting soil mound
+  const soil = new THREE.Mesh(
+    new THREE.SphereGeometry(0.106, 16, 10),
+    new THREE.MeshStandardMaterial({ color: 0x3b2718, roughness: 0.95 })
+  );
+  soil.scale.set(1, 0.25, 1);
+  soil.position.y = 0.155;
+  g.add(soil);
+
+  // Crisscross pale beige adhesive bandage/masking tape strips sticking pot onto forehead!
+  const tapeMat = new THREE.MeshStandardMaterial({
+    color: 0xe9d8b5,
+    roughness: 0.84,
+    metalness: 0.0
+  });
+  for (let s = 0; s < 2; s++) {
+    const strip = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.042, 0.036), tapeMat);
+    strip.position.y = 0.022;
+    strip.rotation.y = (s === 0 ? 0.68 : -0.68);
+    strip.castShadow = true;
+    g.add(strip);
+    // Downward flaps hugging the forehead curve
+    for (const dir of [-1, 1]) {
+      const flap = new THREE.Mesh(new THREE.BoxGeometry(0.085, 0.032, 0.038), tapeMat);
+      const a = s === 0 ? 0.68 : -0.68;
+      flap.position.set(Math.cos(a) * dir * 0.15, -0.012, -Math.sin(a) * dir * 0.15);
+      flap.rotation.y = a;
+      flap.rotation.z = -dir * 0.58;
+      g.add(flap);
+    }
+  }
+
+  // Ribbed emerald saguaro cactus material
+  const cactMat = new THREE.MeshStandardMaterial({
+    map: cactusTex,
+    roughness: 0.52,
+    metalness: 0.02
+  });
+
+  // Helper for fluted 8-rib cactus cylinder
+  function makeRibbedShaft(r, len) {
+    const cg = new THREE.CylinderGeometry(r * 0.94, r, len, 24, 6);
+    const p = cg.attributes.position;
+    for (let i = 0; i < p.count; i++) {
+      const x = p.getX(i), z = p.getZ(i);
+      const a = Math.atan2(z, x);
+      const rib = 1 + 0.13 * Math.cos(a * 8);
+      p.setX(i, x * rib);
+      p.setZ(i, z * rib);
+    }
+    cg.computeVertexNormals();
+    return cg;
+  }
+
+  // Main saguaro trunk
+  const trunk = new THREE.Mesh(makeRibbedShaft(0.068, 0.44), cactMat);
+  trunk.position.y = 0.36;
+  trunk.castShadow = true;
+  g.add(trunk);
+  const trunkCap = new THREE.Mesh(new THREE.SphereGeometry(0.065, 16, 12), cactMat);
+  trunkCap.position.y = 0.58;
+  trunkCap.castShadow = true;
+  g.add(trunkCap);
+
+  // Two unmistakable upward-curved saguaro side arms (classic desert silhouette!)
+  function addCactusArm(side, startY, armH, reach) {
+    const arm = new THREE.Group();
+    arm.position.set(side * 0.055, startY, 0);
+    const horiz = new THREE.Mesh(makeRibbedShaft(0.044, reach), cactMat);
+    horiz.rotation.z = -side * Math.PI * 0.48;
+    horiz.position.set(side * reach * 0.45, 0.01, 0);
+    horiz.castShadow = true;
+    arm.add(horiz);
+    const elbow = new THREE.Mesh(new THREE.SphereGeometry(0.046, 12, 10), cactMat);
+    elbow.position.set(side * reach * 0.92, 0.015, 0);
+    elbow.castShadow = true;
+    arm.add(elbow);
+    const vert = new THREE.Mesh(makeRibbedShaft(0.043, armH), cactMat);
+    vert.position.set(side * reach * 0.92, 0.015 + armH * 0.5, 0);
+    vert.castShadow = true;
+    arm.add(vert);
+    const tip = new THREE.Mesh(new THREE.SphereGeometry(0.042, 12, 10), cactMat);
+    tip.position.set(side * reach * 0.92, 0.015 + armH, 0);
+    tip.castShadow = true;
+    arm.add(tip);
+    g.add(arm);
+  }
+  addCactusArm(-1, 0.37, 0.19, 0.115); // Left arm higher
+  addCactusArm(1, 0.30, 0.17, 0.11);   // Right arm slightly lower
+
+  // Bright vivid magenta cactus flower + sunny yellow center crowning the top!
+  const flower = new THREE.Group();
+  flower.position.set(0.008, 0.64, 0.005);
+  const petalMat = new THREE.MeshStandardMaterial({
+    color: 0xff2b8a,
+    emissive: 0x3b041c,
+    roughness: 0.36
+  });
+  for (let i = 0; i < 7; i++) {
+    const a = (i / 7) * Math.PI * 2;
+    const petal = new THREE.Mesh(new THREE.SphereGeometry(0.042, 10, 8), petalMat);
+    petal.scale.set(0.75, 0.32, 1.35);
+    petal.position.set(Math.cos(a) * 0.042, 0.015, Math.sin(a) * 0.042);
+    petal.rotation.y = -a;
+    petal.rotation.x = 0.38;
+    petal.castShadow = true;
+    flower.add(petal);
+  }
+  const stamen = new THREE.Mesh(
+    new THREE.SphereGeometry(0.028, 10, 8),
+    new THREE.MeshStandardMaterial({ color: 0xffdf2b, emissive: 0x554200, roughness: 0.3 })
+  );
+  stamen.position.y = 0.022;
+  flower.add(stamen);
+  g.add(flower);
+
+  return g;
+}
+
+// ---------- Sculpted Chubby White Unicorn / Horse Builder ----------
+const sharedHornGeo = createSpiralHornGeometry(0.58, 0.074, 0.032);
+
+function buildChubbyEquine(opts = {}) {
+  const {
+    hasHorn = true,
+    hasCactus = false,
+    coatColor = 0xfaf7f1,
+    maneColor = 0xfff8eb,
+    sharpenerColor = 0xd92b2b,
+    lanyardColor = 0xc92626,
+    irisTex = irisHeroTex
+  } = opts;
+
+  const root = new THREE.Group();
+  const bodyPivot = new THREE.Group(); // Allows squash/stretch, bounce, pitch, shudder
+  root.add(bodyPivot);
+
+  // Soft grounded ambient-occlusion contact shadow disc directly beneath hooves & belly
+  const aoDisc = new THREE.Mesh(new THREE.PlaneGeometry(1.55, 1.95), aoShadowMat);
+  aoDisc.rotation.x = -Math.PI / 2;
+  aoDisc.position.set(0, 0.03, -0.02);
+  root.add(aoDisc);
+
+  // Warm plush velvet coat (fast MeshStandardMaterial + velvet bump for butter-smooth laptop FPS!)
+  const coatMat = new THREE.MeshStandardMaterial({
+    color: coatColor,
+    bumpMap: velvetBumpTex,
+    bumpScale: 0.011,
+    roughness: 0.80,
+    metalness: 0.0,
+    envMapIntensity: 0.55
+  });
+  const maneMat = new THREE.MeshStandardMaterial({
+    color: maneColor,
+    bumpMap: velvetBumpTex,
+    bumpScale: 0.014,
+    roughness: 0.68,
+    metalness: 0.0,
+    envMapIntensity: 0.62
+  });
+  const blushMat = new THREE.MeshStandardMaterial({
+    color: 0xffc3c0,
+    roughness: 0.78
+  });
+  const innerEarMat = new THREE.MeshStandardMaterial({
+    color: 0xf7b2b4,
+    roughness: 0.74
+  });
+  const hoofMat = new THREE.MeshStandardMaterial({
+    color: 0xbfb2a4,
+    roughness: 0.34,
+    metalness: 0.08
+  });
+  const darkFeatureMat = new THREE.MeshStandardMaterial({
+    color: 0x261d22,
+    roughness: 0.5
+  });
+
+  // --- Plump, chubby organic barrel torso (LatheGeometry along Z) ---
+  const torsoPts = [
+    new THREE.Vector2(0.0, -0.78),
+    new THREE.Vector2(0.24, -0.74),
+    new THREE.Vector2(0.46, -0.56),
+    new THREE.Vector2(0.55, -0.22),
+    new THREE.Vector2(0.57, 0.10), // Round chubby belly!
+    new THREE.Vector2(0.52, 0.44),
+    new THREE.Vector2(0.38, 0.67),
+    new THREE.Vector2(0.18, 0.76),
+    new THREE.Vector2(0.0, 0.78)
+  ];
+  const torsoGeo = new THREE.LatheGeometry(torsoPts, 28);
+  torsoGeo.rotateX(Math.PI / 2);
+  const torso = new THREE.Mesh(torsoGeo, coatMat);
+  torso.scale.set(0.96, 0.94, 1.0);
+  torso.position.set(0, 0.88, 0);
+  torso.castShadow = true;
+  torso.receiveShadow = true;
+  bodyPivot.add(torso);
+
+  // Cute round belly sag fullness
+  const belly = new THREE.Mesh(new THREE.SphereGeometry(0.46, 22, 16), coatMat);
+  belly.scale.set(1.04, 0.86, 1.18);
+  belly.position.set(0, 0.76, -0.02);
+  belly.castShadow = true;
+  belly.receiveShadow = true;
+  bodyPivot.add(belly);
+
+  // --- Four Short Sturdy Chubby Articulated Legs ---
+  function makeLeg(x, z, isFront) {
+    const hip = new THREE.Group();
+    hip.position.set(x, 0.64, z);
+
+    const upper = new THREE.Mesh(new THREE.CapsuleGeometry(0.135, 0.20, 8, 14), coatMat);
+    upper.position.y = -0.14;
+    upper.castShadow = true;
+    upper.receiveShadow = true;
+    hip.add(upper);
+
+    const knee = new THREE.Group();
+    knee.position.set(0, -0.28, 0);
+    hip.add(knee);
+
+    const shin = new THREE.Mesh(new THREE.CylinderGeometry(0.108, 0.095, 0.25, 14), coatMat);
+    shin.position.y = -0.11;
+    shin.castShadow = true;
+    shin.receiveShadow = true;
+    knee.add(shin);
+
+    // Cute fetlock puff right above hoof
+    const puff = new THREE.Mesh(new THREE.SphereGeometry(0.108, 12, 10), maneMat);
+    puff.scale.set(1.05, 0.65, 1.12);
+    puff.position.set(0, -0.22, -0.01);
+    knee.add(puff);
+
+    // Satin rounded hoof
+    const hoof = new THREE.Mesh(new THREE.CylinderGeometry(0.094, 0.112, 0.13, 16), hoofMat);
+    hoof.position.set(0, -0.295, 0.012);
+    hoof.castShadow = true;
+    hoof.receiveShadow = true;
+    knee.add(hoof);
+
+    bodyPivot.add(hip);
+    return { hip, knee, isFront };
+  }
+  const legs = {
+    fl: makeLeg(-0.26, 0.40, true),
+    fr: makeLeg(0.26, 0.40, true),
+    bl: makeLeg(-0.27, -0.42, false),
+    br: makeLeg(0.27, -0.42, false)
+  };
+
+  // --- Fluffy Sculpted Swishing Tail ---
+  const tailPivot = new THREE.Group();
+  tailPivot.position.set(0, 1.04, -0.72);
+  bodyPivot.add(tailPivot);
+  const tailPuffs = [
+    { p: [0, -0.02, -0.08], r: 0.15, s: [0.9, 1.1, 1.2] },
+    { p: [0, -0.16, -0.22], r: 0.19, s: [0.95, 1.15, 1.25] },
+    { p: [0, -0.35, -0.28], r: 0.17, s: [0.9, 1.2, 1.1] },
+    { p: [0, -0.52, -0.22], r: 0.11, s: [0.8, 1.3, 0.9] }
+  ];
+  for (const tp of tailPuffs) {
+    const m = new THREE.Mesh(new THREE.SphereGeometry(tp.r, 14, 12), maneMat);
+    m.position.set(...tp.p);
+    m.scale.set(...tp.s);
+    m.castShadow = true;
+    tailPivot.add(m);
+  }
+
+  // --- Thick Soft Neck Pivot ---
+  const neckPivot = new THREE.Group();
+  neckPivot.position.set(0, 1.16, 0.44);
+  bodyPivot.add(neckPivot);
+
+  const neckMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.23, 0.34, 0.56, 18), coatMat);
+  neckMesh.position.set(0, 0.22, 0.09);
+  neckMesh.rotation.x = 0.24;
+  neckMesh.castShadow = true;
+  neckMesh.receiveShadow = true;
+  neckPivot.add(neckMesh);
+
+  // Fluffy mane curls cascading down the back of the neck
+  const maneGroup = new THREE.Group();
+  neckPivot.add(maneGroup);
+  const maneTufts = [
+    { p: [0, 0.46, -0.08], r: 0.15, s: [1.1, 1.1, 1.2] },
+    { p: [0.06, 0.32, -0.14], r: 0.16, s: [1.0, 1.15, 1.2] },
+    { p: [-0.04, 0.18, -0.18], r: 0.15, s: [1.0, 1.1, 1.2] },
+    { p: [0.04, 0.04, -0.21], r: 0.14, s: [1.0, 1.0, 1.1] }
+  ];
+  for (const mt of maneTufts) {
+    const curl = new THREE.Mesh(new THREE.SphereGeometry(mt.r, 14, 12), maneMat);
+    curl.position.set(...mt.p);
+    curl.scale.set(...mt.s);
+    curl.castShadow = true;
+    maneGroup.add(curl);
+  }
+
+  // --- Neck Lanyard + Hanging Pencil Sharpener (Round Every Neck!) ---
+  const lanyardMat = new THREE.MeshStandardMaterial({
+    color: lanyardColor,
+    roughness: 0.65
+  });
+  const collarCord = new THREE.Mesh(new THREE.TorusGeometry(0.285, 0.022, 10, 28), lanyardMat);
+  collarCord.position.set(0, 0.14, 0.10);
+  collarCord.rotation.x = Math.PI * 0.44;
+  collarCord.castShadow = true;
+  neckPivot.add(collarCord);
+
+  // Connected V-shaped lanyard pendant rig draped cleanly from collar down to top-center bail of sharpener!
+  const sharpenerAnchor = new THREE.Group();
+  sharpenerAnchor.position.set(0, 0.12, 0.36);
+  neckPivot.add(sharpenerAnchor);
+
+  // Two taut angled V-straps meeting right at the sharpener's top brass bail ring
+  for (const s of [-1, 1]) {
+    const vStrap = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.014, 0.25, 8), lanyardMat);
+    vStrap.position.set(s * 0.072, -0.10, -0.02);
+    vStrap.rotation.z = s * 0.55;
+    vStrap.rotation.x = -0.22;
+    sharpenerAnchor.add(vStrap);
+  }
+
+  const neckSharpener = buildMiniSharpener(sharpenerColor);
+  neckSharpener.position.set(0, -0.285, 0.035);
+  neckSharpener.rotation.set(0.14, 0.08, 0.04);
+  sharpenerAnchor.add(neckSharpener);
+
+  // --- Expressive Oversized Head Pivot ---
+  const headPivot = new THREE.Group();
+  headPivot.position.set(0, 0.46, 0.18);
+  neckPivot.add(headPivot);
+
+  // Rounded cranium
+  const cranium = new THREE.Mesh(new THREE.SphereGeometry(0.34, 24, 20), coatMat);
+  cranium.scale.set(0.95, 0.96, 1.04);
+  cranium.position.set(0, 0.12, 0.02);
+  cranium.castShadow = true;
+  cranium.receiveShadow = true;
+  headPivot.add(cranium);
+
+  // Plush wide velvety snout / muzzle (slightly lower & trimmer so HUGE round eyes shine prominently above!)
+  const muzzle = new THREE.Mesh(new THREE.SphereGeometry(0.255, 22, 18), coatMat);
+  muzzle.scale.set(0.96, 0.78, 1.08);
+  muzzle.position.set(0, -0.075, 0.295);
+  muzzle.castShadow = true;
+  muzzle.receiveShadow = true;
+  headPivot.add(muzzle);
+
+  // Rosy cheek blushes
+  for (const s of [-1, 1]) {
+    const blush = new THREE.Mesh(new THREE.SphereGeometry(0.088, 12, 10), blushMat);
+    blush.scale.set(1.0, 0.65, 0.5);
+    blush.position.set(s * 0.21, -0.055, 0.25);
+    headPivot.add(blush);
+  }
+
+  // Cute nostrils
+  for (const s of [-1, 1]) {
+    const nostril = new THREE.Mesh(new THREE.SphereGeometry(0.028, 10, 8), darkFeatureMat);
+    nostril.scale.set(0.75, 1.15, 0.6);
+    nostril.position.set(s * 0.088, -0.03, 0.548);
+    nostril.rotation.z = s * 0.3;
+    headPivot.add(nostril);
+  }
+
+  // Soft forelock swoop tucked cleanly beside the forehead center so horn/cactus is 100% clear
+  const forelock = new THREE.Mesh(new THREE.SphereGeometry(0.118, 14, 12), maneMat);
+  forelock.scale.set(1.18, 0.68, 1.08);
+  forelock.position.set(0.14, 0.39, 0.16);
+  forelock.rotation.set(0.3, 0.4, -0.45);
+  forelock.castShadow = true;
+  headPivot.add(forelock);
+
+  // --- Expressive Mouths (Smile / Grit / Shocked O / Whistling O) ---
+  const mouthSmile = new THREE.Mesh(
+    new THREE.TorusGeometry(0.078, 0.013, 8, 16, Math.PI * 0.85),
+    darkFeatureMat
+  );
+  mouthSmile.position.set(0, -0.135, 0.51);
+  mouthSmile.rotation.set(0.35, 0, Math.PI * 1.075);
+  headPivot.add(mouthSmile);
+
+  const mouthGrit = new THREE.Mesh(
+    new THREE.BoxGeometry(0.145, 0.04, 0.035),
+    new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.25 })
+  );
+  mouthGrit.position.set(0, -0.155, 0.52);
+  mouthGrit.visible = false;
+  headPivot.add(mouthGrit);
+
+  const mouthShock = new THREE.Mesh(
+    new THREE.SphereGeometry(0.062, 14, 12),
+    new THREE.MeshStandardMaterial({ color: 0x3b121c, roughness: 0.7 })
+  );
+  mouthShock.scale.set(0.88, 1.15, 0.55);
+  mouthShock.position.set(0, -0.16, 0.515);
+  mouthShock.visible = false;
+  headPivot.add(mouthShock);
+
+  // Puckered rosy whistling O-lips protruding cutely forward!
+  const mouthWhistle = new THREE.Group();
+  mouthWhistle.position.set(0, -0.145, 0.55);
+  const whistleLips = new THREE.Mesh(
+    new THREE.TorusGeometry(0.045, 0.025, 10, 18),
+    new THREE.MeshStandardMaterial({ color: 0xf29aa0, roughness: 0.52 })
+  );
+  mouthWhistle.add(whistleLips);
+  const whistleHole = new THREE.Mesh(
+    new THREE.CircleGeometry(0.033, 12),
+    new THREE.MeshBasicMaterial({ color: 0x260c12 })
+  );
+  whistleHole.position.z = 0.014;
+  mouthWhistle.add(whistleHole);
+  mouthWhistle.visible = false;
+  headPivot.add(mouthWhistle);
+
+  // --- HUGE EXPRESSIVE ROUND LIQUID EYES (The Heart of the Character!) ---
+  const eyeMat = new THREE.MeshPhysicalMaterial({
+    map: irisTex,
+    roughness: 0.04,
+    metalness: 0.0,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.03
+  });
+  const lidMat = coatMat;
+
+  function makeEye(side) {
+    const socket = new THREE.Group();
+    // Forward-set huge liquid eyes positioned cleanly above the plush muzzle
+    socket.position.set(side * 0.152, 0.142, 0.242);
+    socket.rotation.y = side * 0.19;
+    headPivot.add(socket);
+
+    const eyeball = new THREE.Mesh(new THREE.SphereGeometry(0.132, 22, 18), eyeMat);
+    eyeball.rotation.y = -Math.PI / 2;
+    const eyeAim = new THREE.Group();
+    eyeAim.add(eyeball);
+    socket.add(eyeAim);
+
+    // Sculpted upper & lower curved eyelids
+    const upperLid = new THREE.Mesh(
+      new THREE.SphereGeometry(0.141, 18, 12, 0, Math.PI * 2, 0, Math.PI * 0.52),
+      lidMat
+    );
+    upperLid.rotation.x = -0.92;
+    socket.add(upperLid);
+
+    const lowerLid = new THREE.Mesh(
+      new THREE.SphereGeometry(0.139, 18, 10, 0, Math.PI * 2, Math.PI * 0.52, Math.PI * 0.48),
+      lidMat
+    );
+    lowerLid.rotation.x = 0.80;
+    socket.add(lowerLid);
+
+    // Expressive cute curved brow ridge
+    const brow = new THREE.Mesh(new THREE.CapsuleGeometry(0.020, 0.10, 6, 10), coatMat);
+    brow.rotation.z = Math.PI / 2;
+    brow.position.set(0, 0.162, 0.035);
+    socket.add(brow);
+
+    return { socket, eyeAim, upperLid, lowerLid, brow };
+  }
+  const eyes = { l: makeEye(-1), r: makeEye(1) };
+
+  // --- Articulated Perky Sculpted Ears ---
+  function makeEar(side) {
+    const piv = new THREE.Group();
+    piv.position.set(side * 0.21, 0.36, -0.02);
+    piv.rotation.set(0.12, side * 0.28, -side * 0.26);
+    headPivot.add(piv);
+
+    const outer = new THREE.Mesh(new THREE.ConeGeometry(0.092, 0.24, 14), coatMat);
+    outer.scale.set(0.95, 1.0, 0.55);
+    outer.position.y = 0.10;
+    outer.castShadow = true;
+    piv.add(outer);
+
+    const inner = new THREE.Mesh(new THREE.ConeGeometry(0.056, 0.17, 12), innerEarMat);
+    inner.scale.set(0.9, 1.0, 0.32);
+    inner.position.set(0, 0.085, 0.032);
+    piv.add(inner);
+
+    return piv;
+  }
+  const ears = { l: makeEar(-1), r: makeEar(1) };
+
+  // --- Multi-State Spiral Unicorn Horn ---
+  const hornGroup = new THREE.Group();
+  hornGroup.position.set(0, 0.34, 0.23);
+  hornGroup.rotation.x = 0.62; // Classic heroic forward-up unicorn horn angle!
+  headPivot.add(hornGroup);
+
+  const hornMat = new THREE.MeshPhysicalMaterial({
+    vertexColors: true,
+    roughness: 0.28,
+    metalness: 0.12,
+    clearcoat: 0.55,
+    clearcoatRoughness: 0.22
+  });
+  const hornMesh = new THREE.Mesh(sharedHornGeo, hornMat);
+  hornMesh.castShadow = true;
+  hornGroup.add(hornMesh);
+
+  // Freshly shaved pale cone & gleaming needle spire shown after sharpening
+  const shavedConeMat = new THREE.MeshStandardMaterial({
+    color: 0xf9eed2,
+    roughness: 0.42,
+    metalness: 0.06
+  });
+  const sharpSpire = new THREE.Group();
+  const shavedCone = new THREE.Mesh(new THREE.ConeGeometry(0.044, 0.19, 16), shavedConeMat);
+  shavedCone.position.y = 0.095;
+  shavedCone.castShadow = true;
+  sharpSpire.add(shavedCone);
+  const needleTip = new THREE.Mesh(
+    new THREE.ConeGeometry(0.017, 0.12, 12),
+    new THREE.MeshStandardMaterial({ color: 0xfffef8, roughness: 0.14, metalness: 0.25 })
+  );
+  needleTip.position.y = 0.20;
+  needleTip.castShadow = true;
+  sharpSpire.add(needleTip);
+  sharpSpire.visible = false;
+  hornGroup.add(sharpSpire);
+
+  // Jagged tiny ivory break cap shown right after TICK!
+  const breakCap = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.026, 0.030, 0.025, 7),
+    new THREE.MeshStandardMaterial({ color: 0xf3e4c2, roughness: 0.72 })
+  );
+  breakCap.visible = false;
+  hornGroup.add(breakCap);
+
+  // Gleaming 4-point star sparkle at the sharp point!
+  const glintGroup = new THREE.Group();
+  const glintMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+  for (let i = 0; i < 3; i++) {
+    const spike = new THREE.Mesh(new THREE.OctahedronGeometry(0.08, 0), glintMat);
+    spike.scale.set(i === 0 ? 2.4 : 0.24, i === 1 ? 2.4 : 0.24, i === 2 ? 2.4 : 0.24);
+    glintGroup.add(spike);
+  }
+  glintGroup.visible = false;
+  hornGroup.add(glintGroup);
+
+  hornGroup.visible = hasHorn;
+
+  // --- Potted Saguaro Cactus Forehead Disguise (Hero only) ---
+  let cactusPivot = null;
+  if (hasCactus) {
+    cactusPivot = new THREE.Group();
+    cactusPivot.position.set(0, 0.36, 0.21);
+    cactusPivot.rotation.x = 0.36; // Proud slight forward jaunty tilt!
+    const cactus = buildPottedCactus();
+    cactusPivot.add(cactus);
+    cactusPivot.scale.setScalar(0.0001);
+    cactusPivot.visible = false;
+    headPivot.add(cactusPivot);
+  }
+
+  // Helper to configure facial expression cleanly
+  function setExpression({
+    eyeYaw = 0, eyePitch = 0,
+    squint = 0, wide = 0, happy = 0,
+    browAng = 0, browY = 0,
+    mouth = 'smile',
+    earDroop = 0, earPin = 0
+  } = {}) {
+    const uOpen = -0.88 - wide * 0.22 + squint * 0.82 + happy * 0.25;
+    const lOpen = 0.76 + wide * 0.20 - squint * 0.62 - happy * 0.68;
+    for (const side of ['l', 'r']) {
+      const s = side === 'l' ? -1 : 1;
+      const e = eyes[side];
+      e.eyeAim.rotation.y = clamp(eyeYaw, -0.58, 0.58);
+      e.eyeAim.rotation.x = clamp(eyePitch, -0.45, 0.45);
+      e.upperLid.rotation.x = uOpen;
+      e.lowerLid.rotation.x = lOpen;
+      e.brow.rotation.z = Math.PI / 2 + s * browAng;
+      e.brow.position.y = 0.175 + browY + wide * 0.025;
+    }
+    mouthSmile.visible = mouth === 'smile';
+    mouthGrit.visible = mouth === 'grit';
+    mouthShock.visible = mouth === 'shock';
+    mouthWhistle.visible = mouth === 'whistle';
+
+    ears.l.rotation.z = 0.26 + earDroop * 0.95;
+    ears.r.rotation.z = -0.26 - earDroop * 0.95;
+    ears.l.rotation.x = 0.12 - earPin * 0.75;
+    ears.r.rotation.x = 0.12 - earPin * 0.75;
+  }
+
+  // Helper to set exact horn state matching story beats
+  function setHornState(state, glintPulse = 0) {
+    if (state === 'none') {
+      hornGroup.visible = false;
+      return;
+    }
+    hornGroup.visible = true;
+    sharpSpire.visible = false;
+    breakCap.visible = false;
+    glintGroup.visible = false;
+
+    if (state === 'full') {
+      hornMesh.scale.set(1.0, 1.0, 1.0);
+    } else if (state === 'sharp1') {
+      hornMesh.scale.set(0.92, 0.68, 0.92);
+      sharpSpire.visible = true;
+      sharpSpire.position.y = 0.36;
+      sharpSpire.scale.set(0.95, 1.0, 0.95);
+      if (glintPulse > 0.01) {
+        glintGroup.visible = true;
+        glintGroup.position.y = 0.62;
+        glintGroup.scale.setScalar(glintPulse);
+        glintGroup.rotation.z += 0.08;
+      }
+    } else if (state === 'broken1') {
+      // Unmistakably snapped-off blunt broken horn stub!
+      hornMesh.scale.set(0.95, 0.52, 0.95);
+      breakCap.visible = true;
+      breakCap.position.y = 0.305;
+      breakCap.scale.set(1.38, 1.2, 1.38);
+    } else if (state === 'sharp2') {
+      // Shorter & hilariously razor-thin needle-point!
+      hornMesh.scale.set(0.76, 0.36, 0.76);
+      sharpSpire.visible = true;
+      sharpSpire.position.y = 0.19;
+      sharpSpire.scale.set(0.70, 1.18, 0.70);
+      if (glintPulse > 0.01) {
+        glintGroup.visible = true;
+        glintGroup.position.y = 0.495;
+        glintGroup.scale.setScalar(glintPulse * 1.15);
+        glintGroup.rotation.z += 0.1;
+      }
+    } else if (state === 'broken2') {
+      // Pathetic tiny stubby nub!
+      hornMesh.scale.set(0.80, 0.22, 0.80);
+      breakCap.visible = true;
+      breakCap.position.y = 0.132;
+      breakCap.scale.set(1.15, 1.0, 1.15);
+    }
+  }
+
+  return {
+    root, bodyPivot, neckPivot, headPivot,
+    legs, tailPivot, maneGroup,
+    sharpenerAnchor, neckSharpener,
+    hornGroup, sharpSpire, cactusPivot,
+    eyes, ears, mouthWhistle,
+    setExpression, setHornState
+  };
+}
+
+// Create our Star: Chubby White Unicorn!
+const hero = buildChubbyEquine({
+  hasHorn: true,
+  hasCactus: true,
+  coatColor: 0xfbf8f2,
+  maneColor: 0xfffaf0,
+  sharpenerColor: 0xdf2626,
+  lanyardColor: 0xc92020,
+  irisTex: irisHeroTex
+});
+scene.add(hero.root);
+
+// ---------- Beat 1 Prop: Glossy Red Apple on Sunlit Mossy Stump Slice ----------
+function buildAppleProp() {
+  const g = new THREE.Group();
+
+  // Low natural weathered wood slice / mossy perch so apple sits cleanly at horn-poke height
+  const baseMat = new THREE.MeshStandardMaterial({ map: barkTex, roughness: 0.9 });
+  const topMat = new THREE.MeshStandardMaterial({ map: woodRingsTex, roughness: 0.8 });
+  const perch = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.28, 0.34, 0.62, 16),
+    [baseMat, topMat, baseMat]
+  );
+  perch.position.y = 0.28;
+  perch.castShadow = true;
+  perch.receiveShadow = true;
+  g.add(perch);
+
+  // Cute moss cushion rim
+  const mossMat = new THREE.MeshStandardMaterial({ color: 0x4d992d, roughness: 0.92 });
+  for (let i = 0; i < 6; i++) {
+    const a = (i / 6) * Math.PI * 2 + 0.3;
+    const tuft = new THREE.Mesh(new THREE.SphereGeometry(0.11, 10, 8), mossMat);
+    tuft.scale.set(1.2, 0.55, 1.0);
+    tuft.position.set(Math.cos(a) * 0.26, 0.04, Math.sin(a) * 0.26);
+    g.add(tuft);
+  }
+
+  // Sculpted real dimpled glossy red apple
+  const applePivot = new THREE.Group();
+  applePivot.position.set(0, 0.59, 0);
+  g.add(applePivot);
+
+  const aPts = [
+    new THREE.Vector2(0.0, 0.04),
+    new THREE.Vector2(0.08, 0.01),
+    new THREE.Vector2(0.18, 0.06),
+    new THREE.Vector2(0.24, 0.19),
+    new THREE.Vector2(0.23, 0.33),
+    new THREE.Vector2(0.14, 0.41),
+    new THREE.Vector2(0.05, 0.39),
+    new THREE.Vector2(0.0, 0.35)
+  ];
+  const appleGeo = new THREE.LatheGeometry(aPts, 28);
+  const appleMat = new THREE.MeshPhysicalMaterial({
+    map: appleTex,
+    roughness: 0.18,
+    metalness: 0.02,
+    clearcoat: 0.92,
+    clearcoatRoughness: 0.12
+  });
+  const appleMesh = new THREE.Mesh(appleGeo, appleMat);
+  appleMesh.castShadow = true;
+  appleMesh.receiveShadow = true;
+  applePivot.add(appleMesh);
+
+  // Curved wooden stem
+  const stemCurve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(0, 0.36, 0),
+    new THREE.Vector3(0.015, 0.44, -0.01),
+    new THREE.Vector3(0.045, 0.50, -0.02)
+  ]);
+  const stem = new THREE.Mesh(
+    new THREE.TubeGeometry(stemCurve, 8, 0.016, 8, false),
+    new THREE.MeshStandardMaterial({ color: 0x5c3a1e, roughness: 0.85 })
+  );
+  stem.castShadow = true;
+  applePivot.add(stem);
+
+  // Crisp glossy emerald leaf
+  const leaf = new THREE.Mesh(
+    new THREE.SphereGeometry(0.075, 12, 8),
+    new THREE.MeshStandardMaterial({ color: 0x3ba82e, roughness: 0.35 })
+  );
+  leaf.scale.set(1.5, 0.18, 0.75);
+  leaf.position.set(0.095, 0.44, 0.01);
+  leaf.rotation.set(0.25, -0.3, 0.38);
+  leaf.castShadow = true;
+  applePivot.add(leaf);
+
+  // Broken sharp horn tip visibly impaled right into the front-upper-left shoulder of the red apple after TICK!
+  const stuckTip = new THREE.Mesh(
+    new THREE.ConeGeometry(0.044, 0.22, 14),
+    new THREE.MeshStandardMaterial({ color: 0xfff8e4, roughness: 0.22, metalness: 0.08 })
+  );
+  // Point jammed into apple skin, snapped ivory base sticking boldly up-left toward unicorn & camera!
+  stuckTip.position.set(-0.14, 0.35, 0.13);
+  stuckTip.rotation.set(0.35, 0.0, -2.35);
+  stuckTip.castShadow = true;
+  stuckTip.visible = false;
+  applePivot.add(stuckTip);
+
+  const ax = 0.68, az = 3.22;
+  g.position.set(ax, getHillY(ax, az) - 0.04, az);
+  scene.add(g);
+  return { group: g, applePivot, stuckTip, worldPos: new THREE.Vector3(ax, getHillY(ax, az) + 0.82, az) };
+}
+const appleProp = buildAppleProp();
+
+// ---------- Beat 2 Prop: Big Vintage Crank Pencil Sharpener on Oak Stump ----------
+function buildCrankSharpener() {
+  const g = new THREE.Group();
+  const sx = 2.85, sz = 1.62;
+  g.position.set(sx, getHillY(sx, sz) - 0.05, sz);
+  g.rotation.y = -0.52; // Face bore slightly toward hero at (1.75, 2.05) while showing crank clearly to camera!
+
+  // Chunky weathered oak tree stump base
+  const barkMat = new THREE.MeshStandardMaterial({ map: barkTex, roughness: 0.92 });
+  const ringMat = new THREE.MeshStandardMaterial({ map: woodRingsTex, roughness: 0.78 });
+  const stump = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.46, 0.58, 1.05, 20),
+    [barkMat, ringMat, barkMat]
+  );
+  stump.position.y = 0.50;
+  stump.castShadow = true;
+  stump.receiveShadow = true;
+  g.add(stump);
+
+  // Subtle flaring root knuckles anchoring stump into hill
+  for (let i = 0; i < 5; i++) {
+    const a = (i / 5) * Math.PI * 2 + 0.4;
+    const root = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.18, 0.42, 10), barkMat);
+    root.position.set(Math.cos(a) * 0.48, 0.14, Math.sin(a) * 0.48);
+    root.rotation.z = -Math.cos(a) * 0.55;
+    root.rotation.x = Math.sin(a) * 0.55;
+    root.castShadow = true;
+    g.add(root);
+  }
+
+  // Whole mechanical sharpener pivot (vibrates during KRRRT!)
+  const mech = new THREE.Group();
+  mech.position.set(0, 1.04, 0);
+  g.add(mech);
+
+  const tealMat = new THREE.MeshPhysicalMaterial({
+    color: 0x168a8d,
+    map: brushedMetalTex,
+    roughness: 0.28,
+    metalness: 0.55,
+    clearcoat: 0.65,
+    clearcoatRoughness: 0.22
+  });
+  const ironMat = new THREE.MeshStandardMaterial({ color: 0x383d46, roughness: 0.52, metalness: 0.75 });
+  const knobRedMat = new THREE.MeshPhysicalMaterial({
+    color: 0xe32424,
+    roughness: 0.18,
+    metalness: 0.08,
+    clearcoat: 0.85
+  });
+
+  // Heavy cast-iron pedestal mount bolted to oak stump
+  const basePlate = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.08, 0.46), ironMat);
+  basePlate.position.y = 0.04;
+  basePlate.castShadow = true;
+  mech.add(basePlate);
+  const neckCol = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.22, 0.28, 16), tealMat);
+  neckCol.position.y = 0.20;
+  neckCol.castShadow = true;
+  mech.add(neckCol);
+
+  // Classic cylindrical rotary drum housing (axis along X: -X is bore face, +X is crank!)
+  const drum = new THREE.Mesh(new THREE.CylinderGeometry(0.35, 0.37, 0.62, 24), tealMat);
+  drum.rotation.z = Math.PI / 2;
+  drum.position.set(0, 0.54, 0);
+  drum.castShadow = true;
+  drum.receiveShadow = true;
+  mech.add(drum);
+
+  // Translucent acrylic shavings bin belly underneath drum
+  const binMat = new THREE.MeshPhysicalMaterial({
+    color: 0xdff5f5,
+    roughness: 0.16,
+    metalness: 0.05,
+    transparent: true,
+    opacity: 0.46
+  });
+  const bin = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.30, 0.52), binMat);
+  bin.position.set(0.02, 0.30, 0.08);
+  mech.add(bin);
+
+  // Chrome top ornamental ribs & visible shaving ejection vent on top
+  for (let i = -2; i <= 2; i++) {
+    const fin = new THREE.Mesh(new THREE.BoxGeometry(0.44, 0.026, 0.032), chromeBladeMat);
+    fin.position.set(0, 0.895, i * 0.07);
+    mech.add(fin);
+  }
+  const chuteHole = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.05, 0.18), darkBoreMat);
+  chuteHole.position.set(-0.04, 0.88, 0.14);
+  mech.add(chuteHole);
+
+  // Iconic chrome multi-size dial faceplate on -X end (facing hero!)
+  const faceplate = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.34, 0.07, 24), chromeBladeMat);
+  faceplate.rotation.z = Math.PI / 2;
+  faceplate.position.set(-0.33, 0.54, 0);
+  faceplate.castShadow = true;
+  mech.add(faceplate);
+
+  // Dark conical horn bore entry hole
+  const bore = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.04, 0.14, 18), darkBoreMat);
+  bore.rotation.z = Math.PI / 2;
+  bore.position.set(-0.34, 0.54, 0);
+  mech.add(bore);
+
+  // Decorative smaller dial holes around faceplate
+  for (let i = 0; i < 6; i++) {
+    const a = (i / 6) * Math.PI * 2;
+    const dh = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.024, 0.08, 10), darkBoreMat);
+    dh.rotation.z = Math.PI / 2;
+    dh.position.set(-0.34, 0.54 + Math.cos(a) * 0.21, Math.sin(a) * 0.21);
+    mech.add(dh);
+  }
+
+  // BIG ICONIC SPINNING CHROME CRANK ARM + BRIGHT RED KNOB (on +X & angled prominently toward camera!)
+  // Put crank on +Z/+X side (actually +X rear of drum, and rotate whole prop slightly so crank arm silhouette is 100% unmistakable!)
+  const crankPivot = new THREE.Group();
+  crankPivot.position.set(0.33, 0.54, 0);
+  mech.add(crankPivot);
+
+  const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.095, 0.11, 0.12, 16), chromeBladeMat);
+  hub.rotation.z = Math.PI / 2;
+  crankPivot.add(hub);
+
+  const arm = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.52, 0.08), chromeBladeMat);
+  arm.position.set(0.08, 0.23, 0);
+  arm.castShadow = true;
+  crankPivot.add(arm);
+
+  const pin = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.032, 0.18, 12), chromeBladeMat);
+  pin.rotation.z = Math.PI / 2;
+  pin.position.set(0.16, 0.45, 0);
+  crankPivot.add(pin);
+
+  // Big glossy cherry-red turned crank handle knob
+  const knobPts = [
+    new THREE.Vector2(0, 0),
+    new THREE.Vector2(0.055, 0.02),
+    new THREE.Vector2(0.095, 0.09),
+    new THREE.Vector2(0.105, 0.18),
+    new THREE.Vector2(0.082, 0.24),
+    new THREE.Vector2(0, 0.26)
+  ];
+  const knobGeo = new THREE.LatheGeometry(knobPts, 18);
+  knobGeo.rotateZ(-Math.PI / 2);
+  const knob = new THREE.Mesh(knobGeo, knobRedMat);
+  knob.position.set(0.18, 0.45, 0);
+  knob.castShadow = true;
+  crankPivot.add(knob);
+
+  scene.add(g);
+  return { group: g, mech, crankPivot };
+}
+const crankSharpener = buildCrankSharpener();
+
+// ---------- Beat 2 Prop: Shimmering Iridescent Rainbow Soap Bubble ----------
+function buildSoapBubble() {
+  const mat = new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    uniforms: {
+      uTime: { value: 0 },
+      uWobble: { value: 0 },
+      uSunDir: { value: sunDir }
+    },
+    vertexShader: `
+      uniform float uTime;
+      uniform float uWobble;
+      varying vec3 vNormalW;
+      varying vec3 vViewDir;
+      varying vec3 vLocalPos;
+      void main() {
+        vLocalPos = position;
+        // Elastic jelly-wobble when poked by razor horn (and stays completely intact!)
+        float w = uWobble * 0.18 * sin(uTime * 26.0 + position.y * 8.0) * cos(position.x * 7.0);
+        float w2 = uWobble * 0.12 * cos(uTime * 19.0 + position.z * 9.0);
+        vec3 p = position * (1.0 + vec3(w - w2 * 0.5, -w * 0.7 + w2, w2 - w * 0.3));
+        vec4 wp = modelMatrix * vec4(p, 1.0);
+        vNormalW = normalize(mat3(modelMatrix) * normal);
+        vViewDir = normalize(cameraPosition - wp.xyz);
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: `
+      uniform float uTime;
+      uniform vec3 uSunDir;
+      varying vec3 vNormalW;
+      varying vec3 vViewDir;
+      varying vec3 vLocalPos;
+      void main() {
+        vec3 N = normalize(vNormalW);
+        vec3 V = normalize(vViewDir);
+        float ndv = abs(dot(N, V));
+        float fresnel = pow(1.0 - ndv, 2.3);
+        // Swirling thin-film soap interference rainbow bands
+        float film = ndv * 5.2 + sin(vLocalPos.y * 9.0 + uTime * 2.2) * 0.55 + cos(vLocalPos.x * 7.5 - uTime * 1.6) * 0.45;
+        vec3 irid = 0.55 + 0.45 * cos(film + vec3(0.0, 2.094, 4.188));
+        // Crisp sunlit dual specular window reflections
+        vec3 H1 = normalize(uSunDir + V);
+        float spec1 = pow(max(dot(N, H1), 0.0), 90.0) * 1.6;
+        vec3 H2 = normalize(normalize(vec3(-0.4, 0.7, 0.5)) + V);
+        float spec2 = pow(max(dot(N, H2), 0.0), 36.0) * 0.55;
+        vec3 col = mix(vec3(0.88, 0.96, 1.0), irid, 0.78) + vec3(1.0) * (spec1 + spec2);
+        float alpha = clamp(0.15 + fresnel * 0.72 + spec1 * 0.7 + spec2 * 0.35, 0.0, 0.95);
+        gl_FragColor = vec4(col, alpha);
+      }
+    `
+  });
+  const mesh = new THREE.Mesh(new THREE.SphereGeometry(0.30, 32, 24), mat);
+  mesh.visible = false;
+  scene.add(mesh);
+  return { mesh, mat };
+}
+const soapBubble = buildSoapBubble();
+
+// ---------- Beat 3 Monumental Prop: House-Sized Pencil Sharpener! ----------
+function buildHouseSharpener() {
+  const g = new THREE.Group();
+  const hx = -6.2, hz = -1.6;
+  g.position.set(hx, getHillY(hx, hz) - 0.16, hz);
+  // Heroic 3/4 angle: giant dark round tunnel bore (+X face) clearly visible to camera AND colossal sloped silver blade facing front!
+  g.rotation.y = 0.72;
+
+  // Ground contact AO disc anchoring the monumental sharpener solidly onto the hill
+  const ao = new THREE.Mesh(new THREE.PlaneGeometry(8.6, 6.8), aoShadowMat);
+  ao.rotation.x = -Math.PI / 2;
+  ao.position.set(0, 0.19, 0);
+  g.add(ao);
+
+  const shakePivot = new THREE.Group();
+  g.add(shakePivot);
+
+  const redBodyMat = new THREE.MeshStandardMaterial({
+    color: 0xd92424,
+    map: brushedMetalTex,
+    roughness: 0.32,
+    metalness: 0.52
+  });
+  const steelFrameMat = new THREE.MeshStandardMaterial({
+    color: 0xd4dbe3,
+    map: brushedMetalTex,
+    roughness: 0.22,
+    metalness: 0.88
+  });
+  const darkMetalMat = new THREE.MeshStandardMaterial({
+    color: 0x22262e,
+    roughness: 0.58,
+    metalness: 0.65
+  });
+
+  // Classic magnesium/red handheld wedge sharpener scaled 30x to HOUSE SIZE!
+  // Slightly wider at the +X bore face, tapering cleanly toward the -X rear!
+  const mainBlock = new THREE.Mesh(new THREE.BoxGeometry(5.6, 3.85, 3.8), redBodyMat);
+  mainBlock.position.set(0, 1.96, 0);
+  mainBlock.castShadow = true;
+  mainBlock.receiveShadow = true;
+  shakePivot.add(mainBlock);
+
+  // Sloped machined brushed-steel crown cap
+  const bevelTop = new THREE.Mesh(new THREE.BoxGeometry(5.7, 0.55, 3.86), steelFrameMat);
+  bevelTop.position.set(0, 4.02, 0);
+  bevelTop.rotation.z = 0.06;
+  bevelTop.castShadow = true;
+  bevelTop.receiveShadow = true;
+  shakePivot.add(bevelTop);
+
+  // Architectural side grip flutes along the sides
+  for (let i = -5; i <= 5; i++) {
+    const rib = new THREE.Mesh(new THREE.BoxGeometry(0.18, 2.3, 0.16), redBodyMat);
+    rib.position.set(i * 0.45, 1.25, 1.92);
+    rib.castShadow = true;
+    shakePivot.add(rib);
+  }
+
+  // Heavy foundation plinth
+  const plinth = new THREE.Mesh(new THREE.BoxGeometry(6.0, 0.38, 4.15), darkMetalMat);
+  plinth.position.set(0, 0.16, 0);
+  plinth.castShadow = true;
+  plinth.receiveShadow = true;
+  shakePivot.add(plinth);
+
+  // HUGE CIRCULAR PENCIL-BORE TUNNEL ENTRANCE on +X face (clearly visible from Beat 3 3/4 camera!)
+  const frontPlate = new THREE.Mesh(new THREE.BoxGeometry(0.26, 3.72, 3.64), steelFrameMat);
+  frontPlate.position.set(2.84, 1.98, 0);
+  frontPlate.castShadow = true;
+  shakePivot.add(frontPlate);
+
+  const boreCollar = new THREE.Mesh(new THREE.TorusGeometry(1.24, 0.22, 16, 36), chromeBladeMat);
+  boreCollar.rotation.y = Math.PI / 2;
+  boreCollar.position.set(2.98, 1.56, 0);
+  boreCollar.castShadow = true;
+  shakePivot.add(boreCollar);
+
+  const boreBack = new THREE.Mesh(new THREE.CircleGeometry(1.20, 28), darkBoreMat);
+  boreBack.rotation.y = Math.PI / 2;
+  boreBack.position.set(2.96, 1.56, 0);
+  shakePivot.add(boreBack);
+
+  // COLOSSAL SHAVING SLOT + GIGANTIC DIAGONAL MIRROR-SILVER STEEL RAZOR BLADE + TRACTOR-TIRE BRASS SCREW!
+  // Mounted prominently on the camera-facing front-upper sloped bevel (+Z face) so it reads INSTANTLY as a sharpener!
+  const bladeRamp = new THREE.Group();
+  bladeRamp.position.set(0.35, 3.22, 1.88);
+  bladeRamp.rotation.set(0.96, 0.0, -0.09);
+  shakePivot.add(bladeRamp);
+
+  // Deep recessed black shaving ejection trough running along the giant razor edge
+  const giantSlot = new THREE.Mesh(new THREE.BoxGeometry(4.1, 0.24, 0.85), darkBoreMat);
+  giantSlot.position.set(0, -0.04, 0.56);
+  bladeRamp.add(giantSlot);
+
+  // Mirror-gleaming giant beveled steel razor blade!
+  const giantBlade = new THREE.Mesh(new THREE.BoxGeometry(4.2, 0.16, 1.55), chromeBladeMat);
+  giantBlade.position.set(0, 0.10, -0.15);
+  giantBlade.castShadow = true;
+  giantBlade.receiveShadow = true;
+  bladeRamp.add(giantBlade);
+
+  // Crisp bright gleaming bevel cutting edge
+  const razorEdge = new THREE.Mesh(new THREE.BoxGeometry(4.2, 0.07, 0.24), chromeBladeMat);
+  razorEdge.position.set(0, 0.11, 0.65);
+  razorEdge.rotation.x = 0.25;
+  bladeRamp.add(razorEdge);
+
+  // Colossal brass slotted screw right in the center of the giant steel razor blade!
+  const screwHead = new THREE.Mesh(new THREE.CylinderGeometry(0.50, 0.52, 0.24, 24), brassMat);
+  screwHead.position.set(0.10, 0.25, -0.22);
+  screwHead.castShadow = true;
+  bladeRamp.add(screwHead);
+  const screwSlot = new THREE.Mesh(new THREE.BoxGeometry(0.84, 0.12, 0.15), darkBoreMat);
+  screwSlot.position.set(0.10, 0.35, -0.22);
+  screwSlot.rotation.y = 0.48;
+  bladeRamp.add(screwSlot);
+
+  // MASSIVE INDUSTRIAL ROTARY CRANK WHEEL on the left-front flank (-X / +Z)
+  const giantCrankPivot = new THREE.Group();
+  giantCrankPivot.position.set(-1.75, 1.85, 2.02);
+  shakePivot.add(giantCrankPivot);
+
+  const wheelHub = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.48, 0.34, 20), steelFrameMat);
+  wheelHub.rotation.x = Math.PI / 2;
+  wheelHub.castShadow = true;
+  giantCrankPivot.add(wheelHub);
+
+  const crankBar = new THREE.Mesh(new THREE.BoxGeometry(0.28, 1.65, 0.20), chromeBladeMat);
+  crankBar.position.set(0, 0.78, 0.20);
+  crankBar.castShadow = true;
+  giantCrankPivot.add(crankBar);
+
+  const crankHandle = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.22, 0.26, 0.78, 18),
+    new THREE.MeshStandardMaterial({ color: 0xffd92e, roughness: 0.24, metalness: 0.15 })
+  );
+  crankHandle.rotation.x = Math.PI / 2;
+  crankHandle.position.set(0, 1.50, 0.60);
+  crankHandle.castShadow = true;
+  giantCrankPivot.add(crankHandle);
+
+  scene.add(g);
+
+  // Exact world coordinates of tunnel mouth (+X face rotated by y=0.72) & shaving chute (+Z blade ramp)
+  const cosR = Math.cos(0.72), sinR = Math.sin(0.72);
+  const tmX = hx + 3.05 * cosR;
+  const tmZ = hz - 3.05 * sinR;
+  const chX = hx + 0.35 * cosR + 2.05 * sinR;
+  const chZ = hz - 0.35 * sinR + 2.05 * cosR;
+
+  return {
+    group: g,
+    shakePivot,
+    giantCrankPivot,
+    tunnelMouth: new THREE.Vector3(tmX, getHillY(tmX, tmZ), tmZ),
+    chuteWorld: new THREE.Vector3(chX, getHillY(chX, chZ) + 3.15, chZ)
+  };
+}
+const houseSharpener = buildHouseSharpener();
+
+// ---------- Finale Herd: 5 "Other Unicorns" — NOTHING BUT HORSES! ----------
+// Placed cleanly down the sunlit far pasture (100% hidden behind the y=3.95 hill crest during Beats 1-3!)
+function buildHerd() {
+  const specs = [
+    // Front-mid pair on the far sunny slope (big, vivid colorful sharpeners, zero overlap or edge crop!)
+    { x: -0.92, z: -16.1, rotY:  0.22, coat: 0xfbf8f2, mane: 0xfff8e8, sharp: 0x2072eb, cord: 0x1857b8, lookDir: -1, iris: irisHeroTex },
+    { x:  0.96, z: -16.3, rotY: -0.26, coat: 0xf7f5ef, mane: 0xfef4f8, sharp: 0xf2be1a, cord: 0xc9960c, lookDir:  1, iris: irisAmberTex },
+    // Back hillside trio framed cleanly between & above the front pair!
+    { x: -1.50, z: -18.4, rotY:  0.34, coat: 0xf9f6f0, mane: 0xf2f7ff, sharp: 0x1ba350, cord: 0x127839, lookDir: -1, iris: irisAmberTex },
+    { x:  0.02, z: -18.7, rotY: -0.04, coat: 0xfdfaf4, mane: 0xfff6e5, sharp: 0xe32b8d, cord: 0xb01a6a, lookDir:  1, iris: irisHeroTex },
+    { x:  1.48, z: -18.3, rotY: -0.38, coat: 0xf6f3ec, mane: 0xf8f3eb, sharp: 0xe87b1e, cord: 0xb5590d, lookDir:  1, iris: irisHeroTex }
+  ];
+
+  const horses = [];
+  for (let i = 0; i < specs.length; i++) {
+    const sp = specs[i];
+    const eq = buildChubbyEquine({
+      hasHorn: false,      // NOTHING BUT HORSES! Smooth bald foreheads!
+      hasCactus: false,
+      coatColor: sp.coat,
+      maneColor: sp.mane,
+      sharpenerColor: sp.sharp,
+      lanyardColor: sp.cord,
+      irisTex: sp.iris
+    });
+    const y = getHillY(sp.x, sp.z);
+    eq.root.position.set(sp.x, y, sp.z);
+    eq.root.rotation.y = sp.rotY;
+    // Make neck sharpeners slightly extra bold so EVERY neck sharpener pops cleanly from across the meadow!
+    eq.neckSharpener.scale.setScalar(1.22);
+    scene.add(eq.root);
+    horses.push({ eq, spec: sp, phase: i * 1.37 });
+  }
+
+  // Sculpted 3D Whistling Musical Notes & Whistling Air-Puff O-Rings (no text/fonts!)
+  const noteGroup = new THREE.Group();
+  scene.add(noteGroup);
+
+  const noteMat = new THREE.MeshPhysicalMaterial({
+    color: 0xfff8d6,
+    emissive: 0x4a3b10,
+    roughness: 0.22,
+    metalness: 0.25,
+    clearcoat: 0.8
+  });
+  const puffMat = new THREE.MeshBasicMaterial({
+    color: 0xffffff,
+    transparent: true,
+    opacity: 0.55
+  });
+
+  function create3DNote(isBeamed) {
+    const ng = new THREE.Group();
+    const head1 = new THREE.Mesh(new THREE.SphereGeometry(0.055, 12, 10), noteMat);
+    head1.scale.set(1.25, 0.88, 0.65);
+    head1.rotation.z = 0.35;
+    ng.add(head1);
+    const stem1 = new THREE.Mesh(new THREE.CylinderGeometry(0.013, 0.013, 0.24, 8), noteMat);
+    stem1.position.set(0.052, 0.12, 0);
+    ng.add(stem1);
+    if (isBeamed) {
+      const head2 = head1.clone();
+      head2.position.set(0.15, 0.035, 0);
+      ng.add(head2);
+      const stem2 = stem1.clone();
+      stem2.position.set(0.202, 0.155, 0);
+      ng.add(stem2);
+      const beam = new THREE.Mesh(new THREE.BoxGeometry(0.17, 0.036, 0.024), noteMat);
+      beam.position.set(0.127, 0.25, 0);
+      beam.rotation.z = 0.22;
+      ng.add(beam);
+    } else {
+      const flag = new THREE.Mesh(new THREE.BoxGeometry(0.095, 0.032, 0.022), noteMat);
+      flag.position.set(0.095, 0.21, 0);
+      flag.rotation.z = -0.48;
+      ng.add(flag);
+    }
+    return ng;
+  }
+
+  const whistleFx = [];
+  for (let i = 0; i < horses.length; i++) {
+    for (let k = 0; k < 3; k++) {
+      const note = create3DNote((i + k) % 2 === 0);
+      note.visible = false;
+      noteGroup.add(note);
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(0.048, 0.012, 8, 16), puffMat.clone());
+      ring.visible = false;
+      noteGroup.add(ring);
+      whistleFx.push({ horseIdx: i, slot: k, note, ring });
+    }
+  }
+
+  return { horses, whistleFx };
+}
+const herd = buildHerd();
+
+// ---------- Custom 3D Ruffled Curly Pencil Shaving Geometry ----------
+function createShavingCurlGeometry() {
+  const segU = 16, segV = 3;
+  const positions = [];
+  const uvs = [];
+  const indices = [];
+  const arc = Math.PI * 1.45;
+  for (let iu = 0; iu <= segU; iu++) {
+    const u = iu / segU;
+    const ang = u * arc;
+    // Spiral curl radius winds inward like a real wood-pencil shaving
+    const spiral = 1.0 - u * 0.34;
+    for (let iv = 0; iv <= segV; iv++) {
+      const v = iv / segV;
+      const rInner = 0.022 * spiral;
+      const rOuter = 0.098 * spiral;
+      // Scalloped ruffled outer edge!
+      const ruffle = Math.sin(u * Math.PI * 7.0) * 0.013 * v;
+      const r = lerp(rInner, rOuter, v) + ruffle;
+      const x = Math.cos(ang) * r;
+      const z = Math.sin(ang) * r;
+      // Slight helical conical pitch so every curl has rich 3D depth
+      const y = (u - 0.5) * 0.055 + v * 0.022 + Math.cos(u * Math.PI * 7.0) * 0.008 * v;
+      positions.push(x, y, z);
+      uvs.push(u, v);
+    }
+  }
+  const stride = segV + 1;
+  for (let iu = 0; iu < segU; iu++) {
+    for (let iv = 0; iv < segV; iv++) {
+      const a = iu * stride + iv;
+      const b = (iu + 1) * stride + iv;
+      indices.push(a, b, a + 1, b, b + 1, a + 1);
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+const shavingMat = new THREE.MeshStandardMaterial({
+  map: shavingTex,
+  roughness: 0.46,
+  metalness: 0.04,
+  side: THREE.DoubleSide
+});
+
+// Deterministic ballistic trajectory with realistic 2-bounce ground settlement on getHillY(x, z)
+function evalBallistic(p, age, outPos) {
+  const g = 9.8;
+  // Approximate ground plane near landing for fast analytical multi-bounce
+  const xEst = p.sx + p.vx * Math.min(age, 1.3);
+  const zEst = p.sz + p.vz * Math.min(age, 1.3);
+  const gy = getHillY(xEst, zEst) + p.groundOff;
+  const h0 = Math.max(0.05, p.sy - gy);
+  // Time to first impact: h0 + vy*t - 0.5*g*t^2 = 0
+  const disc = p.vy * p.vy + 2 * g * h0;
+  const t1 = (p.vy + Math.sqrt(Math.max(0, disc))) / g;
+
+  if (age < t1) {
+    outPos.set(
+      p.sx + p.vx * age,
+      p.sy + p.vy * age - 0.5 * g * age * age,
+      p.sz + p.vz * age
+    );
+    return 0; // airborne
+  }
+  // First bounce
+  const vy1 = Math.sqrt(Math.max(0, disc)) * 0.34;
+  const tBounce1 = (2 * vy1) / g;
+  const age1 = age - t1;
+  const x1 = p.sx + p.vx * t1;
+  const z1 = p.sz + p.vz * t1;
+  if (age1 < tBounce1) {
+    const bx = x1 + p.vx * 0.45 * age1;
+    const bz = z1 + p.vz * 0.45 * age1;
+    outPos.set(bx, getHillY(bx, bz) + p.groundOff + vy1 * age1 - 0.5 * g * age1 * age1, bz);
+    return 1; // bouncing
+  }
+  // Settled firmly on the green grass!
+  const fx = x1 + p.vx * 0.45 * tBounce1;
+  const fz = z1 + p.vz * 0.45 * tBounce1;
+  outPos.set(fx, getHillY(fx, fz) + p.groundOff, fz);
+  return 2; // settled
+}
+
+// ---------- Pooled Curly Shavings System (196 instances, 1 draw call!) ----------
+function buildShavingsSystem() {
+  const geo = createShavingCurlGeometry();
+  const particles = [];
+
+  // Pool A: Beat 1 Neck Sharpener spray (48 curls)
+  for (let i = 0; i < 48; i++) {
+    const spawnT = 0.22 + (i / 48) * 1.48;
+    const side = (i % 2 === 0 ? 1 : -1);
+    const spread = (rand() - 0.5) * 1.3;
+    const sx = -0.05 + side * 0.14;
+    const sy = getHillY(-0.15, 2.6) + 1.56;
+    const sz = 2.98;
+    particles.push({
+      spawnT,
+      sx, sy, sz,
+      vx: side * (0.95 + rand() * 1.55) + spread * 0.55,
+      vy: 1.45 + rand() * 1.75,
+      vz: 0.45 + rand() * 1.45,
+      rx: rand() * 6, ry: rand() * 6, rz: rand() * 6,
+      vrx: (rand() - 0.5) * 14, vry: (rand() - 0.5) * 14, vrz: (rand() - 0.5) * 14,
+      scale: 0.85 + rand() * 0.65,
+      groundOff: 0.045
+    });
+  }
+
+  // Pool B: Beat 2 Big Crank Sharpener fountain (72 curls)
+  const csx = 2.82, csz = 1.65;
+  const csy = getHillY(csx, csz) + 1.88;
+  for (let i = 0; i < 72; i++) {
+    const spawnT = 4.02 + (i / 72) * 1.82;
+    const ang = rand() * Math.PI * 2;
+    const spd = 0.85 + rand() * 2.15;
+    particles.push({
+      spawnT,
+      sx: csx + (rand() - 0.5) * 0.25,
+      sy: csy,
+      sz: csz + (rand() - 0.5) * 0.25,
+      vx: Math.cos(ang) * spd - 0.35,
+      vy: 2.3 + rand() * 2.6,
+      vz: Math.sin(ang) * spd + 0.55,
+      rx: rand() * 6, ry: rand() * 6, rz: rand() * 6,
+      vrx: (rand() - 0.5) * 16, vry: (rand() - 0.5) * 16, vrz: (rand() - 0.5) * 16,
+      scale: 1.15 + rand() * 0.95,
+      groundOff: 0.055
+    });
+  }
+
+  // Pool C: Beat 3 House-Sized Sharpener JUMBO shavings cascade (64 giant curls!)
+  const hsx = houseSharpener.chuteWorld.x;
+  const hsy = houseSharpener.chuteWorld.y;
+  const hsz = houseSharpener.chuteWorld.z;
+  for (let i = 0; i < 64; i++) {
+    const spawnT = 8.75 + (i / 64) * 2.55;
+    const ang = -0.35 + (rand() - 0.5) * 1.45;
+    const spd = 2.2 + rand() * 4.4;
+    particles.push({
+      spawnT,
+      sx: hsx + (rand() - 0.5) * 1.1,
+      sy: hsy + (rand() - 0.5) * 0.4,
+      sz: hsz + (rand() - 0.5) * 0.9,
+      vx: Math.cos(ang) * spd + 1.2,
+      vy: 3.0 + rand() * 3.8,
+      vz: Math.sin(ang) * spd + 2.4,
+      rx: rand() * 6, ry: rand() * 6, rz: rand() * 6,
+      vrx: (rand() - 0.5) * 11, vry: (rand() - 0.5) * 11, vrz: (rand() - 0.5) * 11,
+      scale: 2.5 + rand() * 2.0,
+      groundOff: 0.13
+    });
+  }
+
+  // Pool D: Subtle telltale settled shavings scattered in the grass around the far herd horses!
+  for (let i = 0; i < 16; i++) {
+    const hx = -2.3 + rand() * 4.6;
+    const hz = -15.4 - rand() * 4.2;
+    particles.push({
+      spawnT: -10, // Always visible in the far pasture grass
+      sx: hx, sy: getHillY(hx, hz) + 0.045, sz: hz,
+      vx: 0, vy: 0, vz: 0,
+      rx: (rand() - 0.5) * 0.6, ry: rand() * 6.28, rz: (rand() - 0.5) * 0.6,
+      vrx: 0, vry: 0, vrz: 0,
+      scale: 0.9 + rand() * 0.75,
+      groundOff: 0.045
+    });
+  }
+
+  const mesh = new THREE.InstancedMesh(geo, shavingMat, particles.length);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  mesh.frustumCulled = false;
+  scene.add(mesh);
+
+  const dummy = new THREE.Object3D();
+  const pos = new THREE.Vector3();
+  const zeroMat = new THREE.Matrix4().makeScale(0, 0, 0);
+
+  function update(t) {
+    for (let i = 0; i < particles.length; i++) {
+      const p = particles[i];
+      if (t < p.spawnT) {
+        mesh.setMatrixAt(i, zeroMat);
+        continue;
+      }
+      if (p.spawnT < 0) {
+        dummy.position.set(p.sx, p.sy, p.sz);
+        dummy.rotation.set(p.rx, p.ry, p.rz);
+        dummy.scale.setScalar(p.scale);
+        dummy.updateMatrix();
+        mesh.setMatrixAt(i, dummy.matrix);
+        continue;
+      }
+      const age = t - p.spawnT;
+      const state = evalBallistic(p, age, pos);
+      const popIn = smoothstep(0, 0.09, age);
+      dummy.position.copy(pos);
+      if (state < 2) {
+        dummy.rotation.set(p.rx + p.vrx * age, p.ry + p.vry * age, p.rz + p.vrz * age);
+      } else {
+        // Rest naturally flat-tilted on grass
+        dummy.rotation.set(0.25 + (p.rx % 0.6), p.ry + p.vry * 0.8, 0.2 + (p.rz % 0.6));
+      }
+      dummy.scale.setScalar(p.scale * popIn);
+      dummy.updateMatrix();
+      mesh.setMatrixAt(i, dummy.matrix);
+    }
+    mesh.instanceMatrix.needsUpdate = true;
+  }
+
+  return { mesh, update };
+}
+const shavingsSys = buildShavingsSystem();
+
+// ---------- Beat 3 Showstopper: 6 GIGANTIC UNROLLING CARPETS OF SHAVINGS! ----------
+function buildRollingCarpets() {
+  // Build a multi-layered spiral coil geometry for the rolling cylinder at the front of each carpet
+  function createSpiralRollMesh(width) {
+    const g = new THREE.Group();
+    const layers = 4;
+    for (let l = 0; l < layers; l++) {
+      const r = 0.22 + l * 0.11;
+      const cyl = new THREE.Mesh(
+        new THREE.CylinderGeometry(r, r * 1.03, width, 24, 1, true),
+        shavingMat
+      );
+      cyl.rotation.z = Math.PI / 2;
+      cyl.castShadow = true;
+      cyl.receiveShadow = true;
+      g.add(cyl);
+    }
+    // End-cap spiral rings so the side profile screams "giant rolled shaving carpet"!
+    const capGeo = new THREE.CircleGeometry(0.54, 24);
+    const capCanvas = document.createElement('canvas');
+    capCanvas.width = capCanvas.height = 128;
+    const cctx = capCanvas.getContext('2d');
+    cctx.fillStyle = '#f6ecd5';
+    cctx.fillRect(0, 0, 128, 128);
+    cctx.strokeStyle = '#c89b52';
+    cctx.lineWidth = 5;
+    cctx.beginPath();
+    for (let a = 0; a < Math.PI * 10; a += 0.15) {
+      const rad = 4 + a * 1.85;
+      const x = 64 + Math.cos(a) * rad, y = 64 + Math.sin(a) * rad;
+      if (a === 0) cctx.moveTo(x, y); else cctx.lineTo(x, y);
+    }
+    cctx.stroke();
+    const capTex = new THREE.CanvasTexture(capCanvas);
+    capTex.colorSpace = THREE.SRGBColorSpace;
+    const capMat = new THREE.MeshStandardMaterial({ map: capTex, roughness: 0.5, side: THREE.DoubleSide });
+    for (const side of [-1, 1]) {
+      const cap = new THREE.Mesh(capGeo, capMat);
+      cap.position.x = side * (width * 0.5 + 0.005);
+      cap.rotation.y = side > 0 ? Math.PI / 2 : -Math.PI / 2;
+      g.add(cap);
+    }
+    return g;
+  }
+
+  // 6 huge carpets fanning dramatically down the sunlit green hill from the house-sized sharpener blade!
+  const cx0 = houseSharpener.chuteWorld.x;
+  const cz0 = houseSharpener.chuteWorld.z;
+  const defs = [
+    { startT: 8.85, dur: 2.35, dirX:  0.52, dirZ: 0.85, startX: cx0 + 0.5, startZ: cz0 + 0.1, dist: 9.8, width: 1.15, wave:  0.34 },
+    { startT: 9.05, dur: 2.45, dirX:  0.80, dirZ: 0.60, startX: cx0 + 1.0, startZ: cz0 - 0.2, dist: 9.4, width: 1.05, wave: -0.30 },
+    { startT: 9.25, dur: 2.35, dirX:  0.22, dirZ: 0.97, startX: cx0 - 0.3, startZ: cz0 + 0.3, dist: 9.2, width: 1.10, wave:  0.26 },
+    { startT: 9.48, dur: 2.40, dirX:  0.94, dirZ: 0.34, startX: cx0 + 1.3, startZ: cz0 - 0.5, dist: 8.6, width: 0.98, wave:  0.38 },
+    { startT: 9.72, dur: 2.30, dirX: -0.14, dirZ: 0.99, startX: cx0 - 1.1, startZ: cz0 + 0.5, dist: 8.4, width: 1.02, wave: -0.24 },
+    { startT: 9.95, dur: 2.35, dirX:  0.66, dirZ: 0.75, startX: cx0 + 0.2, startZ: cz0 + 0.2, dist: 7.4, width: 1.18, wave: -0.35 }
+  ];
+
+  const segL = 28;
+  const segW = 4;
+  const carpets = defs.map((d) => {
+    const geo = new THREE.BufferGeometry();
+    const vertCount = (segL + 1) * (segW + 1);
+    const posArr = new Float32Array(vertCount * 3);
+    const uvArr = new Float32Array(vertCount * 2);
+    const idx = [];
+    for (let il = 0; il <= segL; il++) {
+      for (let iw = 0; iw <= segW; iw++) {
+        const vi = il * (segW + 1) + iw;
+        uvArr[vi * 2] = (il / segL) * 4.0;
+        uvArr[vi * 2 + 1] = iw / segW;
+      }
+    }
+    for (let il = 0; il < segL; il++) {
+      for (let iw = 0; iw < segW; iw++) {
+        const a = il * (segW + 1) + iw;
+        const b = (il + 1) * (segW + 1) + iw;
+        idx.push(a, b, a + 1, b, b + 1, a + 1);
+      }
+    }
+    geo.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
+    geo.setAttribute('uv', new THREE.BufferAttribute(uvArr, 2));
+    geo.setIndex(idx);
+
+    const ribbon = new THREE.Mesh(geo, shavingMat);
+    ribbon.castShadow = true;
+    ribbon.receiveShadow = true;
+    ribbon.frustumCulled = false;
+    ribbon.visible = false;
+    scene.add(ribbon);
+
+    const roll = createSpiralRollMesh(d.width);
+    roll.visible = false;
+    scene.add(roll);
+
+    return { def: d, ribbon, geo, posArr, roll, lastProg: -1 };
+  });
+
+  function update(t) {
+    for (const c of carpets) {
+      const d = c.def;
+      if (t < d.startT) {
+        c.ribbon.visible = false;
+        c.roll.visible = false;
+        c.lastProg = -1;
+        continue;
+      }
+      c.ribbon.visible = true;
+      c.roll.visible = true;
+
+      const prog = clamp((t - d.startT) / d.dur, 0, 1);
+      // Skip expensive geometry rebuild once carpet has finished unrolling (huge laptop FPS boost!)
+      if (Math.abs(prog - c.lastProg) < 0.0005) continue;
+      c.lastProg = prog;
+
+      const eased = 1 - Math.pow(1 - prog, 1.85);
+      const curDist = Math.max(0.25, eased * d.dist);
+
+      const px = -d.dirZ;
+      const pz = d.dirX;
+
+      const posAttr = c.geo.attributes.position;
+      for (let il = 0; il <= segL; il++) {
+        const frac = il / segL;
+        const s = frac * curDist;
+        const sway = Math.sin(s * 0.85) * d.wave * smoothstep(0.0, 2.0, s);
+        const cx = d.startX + d.dirX * s + px * sway;
+        const cz = d.startZ + d.dirZ * s + pz * sway;
+
+        const chuteDrop = (1 - smoothstep(0.0, 2.1, s)) * 2.45;
+        for (let iw = 0; iw <= segW; iw++) {
+          const vf = iw / segW - 0.5;
+          const edgeRuffle = Math.sin(s * 5.2 + vf * 3.0) * 0.08 * Math.abs(vf * 2);
+          const halfW = d.width * (0.5 + 0.08 * Math.sin(s * 4.5));
+          const wx = cx + px * (vf * halfW * 2);
+          const wz = cz + pz * (vf * halfW * 2);
+          const curlUp = Math.pow(Math.abs(vf * 2), 2.2) * 0.14;
+          const wy = getHillY(wx, wz) + 0.07 + chuteDrop + curlUp + edgeRuffle;
+
+          const vi = il * (segW + 1) + iw;
+          posAttr.setXYZ(vi, wx, wy, wz);
+        }
+      }
+      posAttr.needsUpdate = true;
+      c.geo.computeVertexNormals();
+
+      const swayEnd = Math.sin(curDist * 0.85) * d.wave * smoothstep(0.0, 2.0, curDist);
+      const ex = d.startX + d.dirX * curDist + px * swayEnd;
+      const ez = d.startZ + d.dirZ * curDist + pz * swayEnd;
+      const rollRadiusScale = lerp(1.15, 0.58, eased);
+      const chuteDropEnd = (1 - smoothstep(0.0, 2.1, curDist)) * 2.45;
+      c.roll.position.set(ex, getHillY(ex, ez) + 0.52 * rollRadiusScale + chuteDropEnd, ez);
+      c.roll.scale.set(1.0, rollRadiusScale, rollRadiusScale);
+      const yaw = Math.atan2(d.dirX, d.dirZ);
+      c.roll.rotation.set(0, yaw, 0);
+      c.roll.rotateX(curDist * 2.8);
+    }
+  }
+
+  return { update };
+}
+const carpetsSys = buildRollingCarpets();
+
+// ---------- Beat 2 Detached Broken Horn Tip Projectile + TICK Sparks + KRRRT Dust Puffs ----------
+const brokenTip2 = new THREE.Mesh(
+  new THREE.ConeGeometry(0.022, 0.16, 12),
+  new THREE.MeshStandardMaterial({ color: 0xfff8e6, roughness: 0.22, metalness: 0.15 })
+);
+brokenTip2.castShadow = true;
+brokenTip2.visible = false;
+scene.add(brokenTip2);
+
+// Crisp bright TICK spark fragments & KRRRT sunlit ivory dust clouds (pooled InstancedMesh)
+function buildFxPuffs() {
+  const geo = new THREE.DodecahedronGeometry(0.08, 1);
+  const mat = new THREE.MeshStandardMaterial({
+    color: 0xfffaf0,
+    emissive: 0x554b35,
+    roughness: 0.72,
+    transparent: true,
+    opacity: 0.88
+  });
+
+  const items = [];
+  // 14 crisp TICK #1 impact chips at apple (t=2.48s)
+  for (let i = 0; i < 14; i++) {
+    const a = (i / 14) * Math.PI * 2 + rand() * 0.4;
+    items.push({
+      kind: 'spark',
+      t0: 2.48, dur: 0.55,
+      sx: 0.46, sy: getHillY(0.68, 3.22) + 0.86, sz: 3.04,
+      vx: Math.cos(a) * (1.2 + rand() * 1.4),
+      vy: 1.1 + rand() * 1.8,
+      vz: Math.sin(a) * (1.2 + rand() * 1.4),
+      size: 0.35 + rand() * 0.35
+    });
+  }
+  // 14 crisp TICK #2 impact chips at soap bubble (t=6.95s)
+  for (let i = 0; i < 14; i++) {
+    const a = (i / 14) * Math.PI * 2 + rand() * 0.4;
+    items.push({
+      kind: 'spark',
+      t0: 6.95, dur: 0.55,
+      sx: 1.82, sy: getHillY(1.88, 2.74) + 1.84, sz: 2.74,
+      vx: Math.cos(a) * (1.1 + rand() * 1.3),
+      vy: 0.9 + rand() * 1.6,
+      vz: Math.sin(a) * (1.1 + rand() * 1.3),
+      size: 0.32 + rand() * 0.3
+    });
+  }
+  // 32 sparkling fine sunlit ivory sawdust chips erupting around the giant steel razor blade (never blocking the view!)
+  const ch = houseSharpener.chuteWorld;
+  for (let i = 0; i < 32; i++) {
+    const t0 = 8.75 + (i / 32) * 2.55;
+    items.push({
+      kind: 'spark',
+      t0, dur: 0.95,
+      sx: ch.x + (rand() - 0.5) * 2.2,
+      sy: ch.y + (rand() - 0.5) * 0.5,
+      sz: ch.z + (rand() - 0.5) * 1.1,
+      vx: 1.6 + (rand() - 0.3) * 3.8,
+      vy: 2.4 + rand() * 3.4,
+      vz: 1.8 + rand() * 3.6,
+      size: 0.55 + rand() * 0.65
+    });
+  }
+
+  const mesh = new THREE.InstancedMesh(geo, mat, items.length);
+  mesh.frustumCulled = false;
+  scene.add(mesh);
+  const dummy = new THREE.Object3D();
+  const zeroMat = new THREE.Matrix4().makeScale(0, 0, 0);
+
+  function update(t) {
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      const age = t - it.t0;
+      if (age < 0 || age > it.dur) {
+        mesh.setMatrixAt(i, zeroMat);
+        continue;
+      }
+      const f = age / it.dur;
+      if (it.kind === 'spark') {
+        dummy.position.set(
+          it.sx + it.vx * age,
+          it.sy + it.vy * age - 4.9 * age * age,
+          it.sz + it.vz * age
+        );
+        dummy.rotation.set(age * 10, age * 8, age * 12);
+        dummy.scale.setScalar(it.size * (1 - f));
+      } else {
+        dummy.position.set(
+          it.sx + it.vx * age,
+          it.sy + it.vy * age * (1 - f * 0.3),
+          it.sz + it.vz * age
+        );
+        dummy.rotation.set(age * 0.9, age * 1.3, 0);
+        const swell = Math.sin(f * Math.PI);
+        dummy.scale.setScalar(it.size * (0.5 + swell * 0.85));
+      }
+      dummy.updateMatrix();
+      mesh.setMatrixAt(i, dummy.matrix);
+    }
+    mesh.instanceMatrix.needsUpdate = true;
+  }
+
+  return { update };
+}
+const fxPuffs = buildFxPuffs();
+
+// Align Beat 2 crank sharpener so bore faces hero on left AND big spinning red crank arm sits prominently on right!
+crankSharpener.group.rotation.y = -0.34;
+
+// ---------- Camera Rig & Smooth Blend Helpers ----------
+const camPos = new THREE.Vector3();
+const camLook = new THREE.Vector3();
+const tmpVec = new THREE.Vector3();
+
+// Subtle sunny daylight blink overlay for butter-smooth loop wraparound (no black flash, zero UI!)
+const blinkDiv = document.createElement('div');
+blinkDiv.style.cssText = 'position:fixed;inset:0;pointer-events:none;background:#e8f4ff;opacity:0;';
+document.body.appendChild(blinkDiv);
+
+// Helper for crisp 4-leg equine poses (idle, brace, hop, charge gallop, proud high-stepping diagonal trot)
+function poseLegs(eq, mode, phase, strength = 1) {
+  const { fl, fr, bl, br } = eq.legs;
+  for (const l of [fl, fr, bl, br]) {
+    l.hip.rotation.set(0, 0, 0);
+    l.knee.rotation.set(0, 0, 0);
+  }
+  if (mode === 'stand') {
+    const breath = Math.sin(phase * 2.2) * 0.025;
+    fl.hip.rotation.x = breath;
+    fr.hip.rotation.x = -breath;
+  } else if (mode === 'holdSharpener') {
+    const w = Math.sin(phase * 28) * 0.08;
+    fl.hip.rotation.set(-1.35 + w, 0, -0.26);
+    fl.knee.rotation.x = 0.95;
+    fr.hip.rotation.set(-1.35 - w, 0, 0.26);
+    fr.knee.rotation.x = 0.95;
+    bl.hip.rotation.x = 0.14;
+    br.hip.rotation.x = 0.14;
+  } else if (mode === 'braceCrank') {
+    fl.hip.rotation.set(-0.22, 0, -0.06);
+    fr.hip.rotation.set(-0.95 + Math.sin(phase * 18) * 0.35, 0, 0.12);
+    fr.knee.rotation.set(0.65 + Math.cos(phase * 18) * 0.25, 0, 0);
+    bl.hip.rotation.x = 0.22;
+    br.hip.rotation.x = 0.22;
+  } else if (mode === 'hop') {
+    const s = Math.sin(phase);
+    fl.hip.rotation.x = -0.55 * Math.max(0, s) * strength;
+    fr.hip.rotation.x = -0.55 * Math.max(0, s) * strength;
+    fl.knee.rotation.x = 0.65 * Math.max(0, s) * strength;
+    fr.knee.rotation.x = 0.65 * Math.max(0, s) * strength;
+    bl.hip.rotation.x = 0.55 * Math.max(0, s) * strength;
+    br.hip.rotation.x = 0.55 * Math.max(0, s) * strength;
+  } else if (mode === 'gallop') {
+    const a = Math.sin(phase);
+    const b = Math.sin(phase + 0.55);
+    const c = Math.sin(phase + Math.PI);
+    const d = Math.sin(phase + Math.PI + 0.55);
+    fl.hip.rotation.x = a * 0.78 * strength;
+    fl.knee.rotation.x = Math.max(0, -a) * 0.85 * strength;
+    fr.hip.rotation.x = b * 0.78 * strength;
+    fr.knee.rotation.x = Math.max(0, -b) * 0.85 * strength;
+    bl.hip.rotation.x = c * 0.78 * strength;
+    bl.knee.rotation.x = Math.max(0, c) * 0.65 * strength;
+    br.hip.rotation.x = d * 0.78 * strength;
+    br.knee.rotation.x = Math.max(0, d) * 0.65 * strength;
+  } else if (mode === 'kickInTunnel') {
+    const k = Math.sin(phase * 22);
+    bl.hip.rotation.x = 0.45 + k * 0.42;
+    bl.knee.rotation.x = 0.3 + Math.max(0, k) * 0.5;
+    br.hip.rotation.x = 0.45 - k * 0.42;
+    br.knee.rotation.x = 0.3 + Math.max(0, -k) * 0.5;
+    fl.hip.rotation.x = -0.35;
+    fr.hip.rotation.x = -0.35;
+  } else if (mode === 'proudTrot') {
+    const s1 = Math.sin(phase);
+    const s2 = -s1;
+    fl.hip.rotation.x = s1 * 0.72 * strength;
+    fl.knee.rotation.x = Math.max(0, -s1) * 1.15 * strength;
+    br.hip.rotation.x = s1 * 0.62 * strength;
+    br.knee.rotation.x = Math.max(0, s1) * 0.55 * strength;
+    fr.hip.rotation.x = s2 * 0.72 * strength;
+    fr.knee.rotation.x = Math.max(0, -s2) * 1.15 * strength;
+    bl.hip.rotation.x = s2 * 0.62 * strength;
+    bl.knee.rotation.x = Math.max(0, s2) * 0.55 * strength;
+  }
+}
+
+// ---------- Master 18.5-Second Choreographed Timeline ----------
+const LOOP_DURATION = 18.5;
+
+function updateSceneAtTime(t) {
+  grassWindUniform.value = t;
+  soapBubble.mat.uniforms.uTime.value = t;
+
+  // Reset per-frame defaults
+  hero.bodyPivot.position.set(0, 0, 0);
+  hero.bodyPivot.rotation.set(0, 0, 0);
+  hero.bodyPivot.scale.set(1, 1, 1);
+  hero.neckPivot.rotation.set(0, 0, 0);
+  hero.headPivot.rotation.set(0, 0, 0);
+  hero.sharpenerAnchor.position.set(0, 0.12, 0.36);
+  hero.sharpenerAnchor.rotation.set(0, 0, 0);
+  hero.neckSharpener.position.set(0, -0.285, 0.035);
+  hero.neckSharpener.rotation.set(0.14, 0.08, 0.04);
+  hero.tailPivot.rotation.set(0, Math.sin(t * 3.8) * 0.22, 0);
+  if (hero.cactusPivot) {
+    hero.cactusPivot.visible = false;
+    hero.cactusPivot.scale.setScalar(0.0001);
+    hero.cactusPivot.rotation.set(0.34, 0, 0);
+  }
+  appleProp.applePivot.rotation.set(0, 0, 0);
+  appleProp.stuckTip.visible = (t >= 2.48);
+  crankSharpener.mech.position.set(0, 1.04, 0);
+  crankSharpener.mech.rotation.set(0, 0, 0);
+  houseSharpener.shakePivot.position.set(0, 0, 0);
+  houseSharpener.shakePivot.rotation.set(0, 0, 0);
+  soapBubble.mesh.visible = false;
+  brokenTip2.visible = false;
+
+  // Subtle sun-blink at loop boundary
+  let blinkOp = 0;
+  if (t > 18.25) blinkOp = smoothstep(18.25, 18.5, t) * 0.85;
+  else if (t < 0.18) blinkOp = (1 - smoothstep(0.0, 0.18, t)) * 0.85;
+  blinkDiv.style.opacity = blinkOp.toFixed(3);
+
+  let shadX = 0, shadY = 2.8, shadZ = 2.4, shadExt = 6.0;
+
+  // =====================================================================
+  // BEAT 1 (0.0s – 3.0s): Neck Sharpener KRRRT! -> Apple Prick -> TICK!
+  // =====================================================================
+  if (t < 3.0) {
+    let hx = -0.12, hz = 2.55, rotY = 0.45;
+    const baseY = getHillY(hx, hz);
+
+    if (t < 1.72) {
+      // KRRRT! Turning horn fiercely inside the red sharpener worn round its neck!
+      const grind = smoothstep(0.0, 0.16, t) * (1 - smoothstep(1.52, 1.72, t));
+      const vib = Math.sin(t * 42);
+      const twist = Math.sin(t * 32);
+
+      hero.root.position.set(hx, baseY, hz);
+      hero.root.rotation.set(0, rotY + twist * 0.06 * grind, 0);
+      hero.bodyPivot.position.y = -0.06 * grind + Math.abs(vib) * 0.02 * grind;
+      hero.bodyPivot.rotation.x = -0.14 * grind;
+      hero.bodyPivot.scale.set(1 + 0.03 * grind, 1 - 0.04 * grind, 1 + 0.02 * grind);
+      hero.neckPivot.rotation.x = 0.36 * grind;
+      hero.headPivot.rotation.set(0.45 * grind, twist * 0.20 * grind, twist * 0.36 * grind);
+
+      // Lift neck sharpener right up over the twisting spiral horn!
+      hero.sharpenerAnchor.position.set(0, lerp(0.12, 0.56, grind), lerp(0.36, 0.56, grind));
+      hero.sharpenerAnchor.rotation.set(lerp(0, -1.05, grind), 0, -twist * 0.24 * grind);
+      hero.neckSharpener.position.set(0, lerp(-0.285, 0.04, grind), lerp(0.035, 0.10, grind));
+      hero.neckSharpener.rotation.set(lerp(0.14, 0.52, grind), 0.12, 0.08);
+
+      poseLegs(hero, 'holdSharpener', t, grind);
+      hero.setHornState(t < 1.25 ? 'full' : 'sharp1', 0);
+      hero.setExpression({
+        eyeYaw: 0, eyePitch: 0.15,
+        squint: 0.85 * grind, browAng: 0.36 * grind,
+        mouth: 'grit', earPin: 0.72 * grind
+      });
+    } else if (t < 2.48) {
+      // Sharp! Gleam star -> Proudly leans forward cleanly to prick the glossy red apple!
+      const pPoke = smoothstep(2.04, 2.48, t);
+      hx = lerp(-0.12, 0.02, pPoke);
+      hz = lerp(2.55, 2.66, pPoke);
+      rotY = lerp(0.45, 0.68, smoothstep(1.82, 2.38, t));
+
+      hero.root.position.set(hx, getHillY(hx, hz), hz);
+      hero.root.rotation.set(0, rotY, 0);
+      const proudPop = Math.sin(smoothstep(1.72, 2.12, t) * Math.PI);
+      hero.bodyPivot.position.y = proudPop * 0.07 - pPoke * 0.05;
+      hero.bodyPivot.rotation.x = -proudPop * 0.09 + pPoke * 0.16;
+      hero.neckPivot.rotation.x = -proudPop * 0.16 + pPoke * 0.36;
+      hero.headPivot.rotation.x = -proudPop * 0.10 + pPoke * 0.28;
+
+      const swing = Math.sin((t - 1.72) * 14) * Math.exp(-(t - 1.72) * 3.8) * 0.38;
+      hero.sharpenerAnchor.rotation.set(swing, 0, swing * 0.4);
+
+      poseLegs(hero, 'stand', t);
+      const glint = Math.sin(smoothstep(1.72, 2.25, t) * Math.PI) * 1.25;
+      hero.setHornState('sharp1', glint);
+      hero.setExpression({
+        eyeYaw: 0.14 * (1 - pPoke), eyePitch: 0.20 * pPoke,
+        happy: proudPop * 0.55, browAng: pPoke * 0.18,
+        mouth: 'smile'
+      });
+    } else {
+      // 2.48s TICK! Tip breaks off into the wobbling red apple -> Shocked wide-eyed recoil!
+      const age = t - 2.48;
+      const recoil = Math.sin(clamp(age / 0.34, 0, 1) * Math.PI * 0.85) * Math.exp(-age * 1.5);
+      const settle = smoothstep(2.48, 2.86, t);
+      hx = lerp(0.14, -0.06, settle);
+      hz = lerp(2.74, 2.54, settle);
+      rotY = lerp(0.80, 0.46, smoothstep(2.58, 2.95, t));
+
+      hero.root.position.set(hx, getHillY(hx, hz), hz);
+      hero.root.rotation.set(0, rotY, 0);
+      hero.bodyPivot.position.y = recoil * 0.10;
+      hero.bodyPivot.rotation.x = -recoil * 0.18;
+      hero.neckPivot.rotation.x = -recoil * 0.22;
+      hero.headPivot.rotation.x = -recoil * 0.14 + smoothstep(2.62, 2.95, t) * 0.08;
+      hero.sharpenerAnchor.rotation.x = -recoil * 0.55;
+
+      appleProp.applePivot.rotation.z = Math.sin(age * 34) * Math.exp(-age * 4.5) * 0.26;
+      appleProp.applePivot.rotation.x = Math.cos(age * 28) * Math.exp(-age * 4.5) * 0.18;
+
+      poseLegs(hero, 'stand', t);
+      hero.setHornState('broken1', 0);
+      const angry = smoothstep(2.82, 3.0, t);
+      hero.setExpression({
+        eyeYaw: 0, eyePitch: -0.32 * (1 - angry),
+        wide: 1.0 * (1 - angry),
+        browAng: angry * 0.48,
+        mouth: angry > 0.5 ? 'grit' : 'shock',
+        earPin: angry * 0.5
+      });
+    }
+
+    // Generous heroic close portrait: entire head, sharp horn, red neck sharpener & red apple cleanly framed!
+    const yG = getHillY(0, 2.6);
+    camPos.set(0.50, yG + 1.48, 6.42);
+    camLook.set(0.18, yG + 1.18, 2.75);
+    shadX = 0.2; shadY = yG + 0.8; shadZ = 2.7; shadExt = 5.2;
+
+  // =====================================================================
+  // BEAT 2 (3.0s – 7.8s): Big Crank Sharpener -> Soap Bubble -> TICK! Again!
+  // =====================================================================
+  } else if (t < 7.8) {
+    if (t < 3.95) {
+      // Determined hop over to the BIG vintage teal crank sharpener on the oak stump!
+      const p = smoothstep(3.0, 3.95, t);
+      const hx = lerp(-0.06, 1.72, p);
+      const hz = lerp(2.54, 1.62, p);
+      const hopArc = Math.abs(Math.sin(p * Math.PI * 2)) * 0.40;
+      hero.root.position.set(hx, getHillY(hx, hz) + hopArc, hz);
+      hero.root.rotation.set(0, lerp(0.46, 1.48, smoothstep(3.0, 3.65, t)), 0);
+      hero.bodyPivot.rotation.x = Math.cos(p * Math.PI * 4) * 0.14;
+      hero.sharpenerAnchor.rotation.x = -0.35 * Math.sin(p * Math.PI * 2);
+
+      poseLegs(hero, 'hop', p * Math.PI * 2, 1);
+      hero.setHornState('broken1', 0);
+      hero.setExpression({
+        eyeYaw: 0.15, eyePitch: 0,
+        browAng: 0.42, mouth: 'grit', earPin: 0.35
+      });
+
+      const yM = getHillY(2.2, 1.65);
+      camPos.set(lerp(0.50, 2.82, p), yM + lerp(1.48, 1.68, p), lerp(6.42, 7.65, p));
+      camLook.set(lerp(0.18, 2.52, p), yM + lerp(1.18, 1.28, p), lerp(2.75, 1.65, p));
+      shadX = 2.3; shadY = yM + 1.0; shadZ = 1.7; shadExt = 5.8;
+
+    } else if (t < 5.90) {
+      // KRRRT! Horn jammed into the big teal crank sharpener while giant chrome & cherry-red crank spins wildly!
+      const age = t - 3.95;
+      const grind = smoothstep(3.95, 4.12, t) * (1 - smoothstep(5.72, 5.90, t));
+      const vib = Math.sin(t * 48);
+      const hx = 1.68, hz = 1.66;
+
+      hero.root.position.set(hx, getHillY(hx, hz), hz);
+      hero.root.rotation.set(0, 1.48, 0);
+      hero.bodyPivot.position.set(vib * 0.025 * grind, -0.04 + Math.abs(vib) * 0.025 * grind, 0);
+      hero.bodyPivot.rotation.x = 0.14 * grind;
+      hero.neckPivot.rotation.x = 0.38 * grind;
+      hero.headPivot.rotation.set(0.18 * grind, 0, Math.sin(t * 36) * 0.16 * grind);
+
+      // Spin big red-knob crank arm WILDLY & rattle whole cast-iron sharpener on stump!
+      crankSharpener.crankPivot.rotation.x = age * 19.5;
+      crankSharpener.mech.position.set(vib * 0.028 * grind, 1.04 + Math.abs(vib) * 0.022 * grind, Math.cos(t * 44) * 0.022 * grind);
+      crankSharpener.mech.rotation.z = vib * 0.045 * grind;
+
+      poseLegs(hero, 'braceCrank', t, grind);
+      hero.setHornState(t < 5.2 ? 'broken1' : 'sharp2', 0);
+      hero.setExpression({
+        squint: 0.92 * grind, browAng: 0.45 * grind,
+        mouth: 'grit', earPin: 0.85 * grind
+      });
+
+      const yM = getHillY(2.3, 1.65);
+      const camVib = Math.sin(t * 52) * 0.015 * grind;
+      // Framed cleanly so unicorn on left, teal crank sharpener in middle, AND giant spinning red crank on right all shine unclipped!
+      camPos.set(2.82 + camVib, yM + 1.68 - camVib, 7.65);
+      camLook.set(2.52, yM + 1.28, 1.65);
+      shadX = 2.3; shadY = yM + 1.0; shadZ = 1.7; shadExt = 5.8;
+
+    } else if (t < 6.95) {
+      // Needle-sharp horn! Hero turns toward shimmering rainbow soap bubble hovering cleanly IN FRONT of the needle horn against blue sky!
+      const pTurn = smoothstep(5.90, 6.36, t);
+      const pPoke = smoothstep(6.48, 6.95, t);
+      const hx = lerp(1.68, 1.25, pTurn) + pPoke * 0.14;
+      const hz = lerp(1.66, 2.15, pTurn) + pPoke * 0.12;
+      const yHero = getHillY(hx, hz);
+      hero.root.position.set(hx, yHero, hz);
+      hero.root.rotation.set(0, lerp(1.48, 0.72, pTurn), 0);
+
+      hero.bodyPivot.rotation.x = pPoke * 0.14;
+      hero.neckPivot.rotation.x = lerp(-0.14, 0.18, pPoke);
+      hero.headPivot.rotation.x = lerp(-0.08, 0.14, pPoke);
+
+      crankSharpener.crankPivot.rotation.x = 1.95 * 19.5 + (1 - Math.exp(-(t - 5.90) * 4)) * 3.0;
+
+      // Rainbow soap bubble drifts gently RIGHT IN FRONT of the gleaming needle horn tip against the plain blue sky!
+      const bIn = smoothstep(5.95, 6.45, t);
+      soapBubble.mesh.visible = true;
+      soapBubble.mat.uniforms.uWobble.value = 0.08;
+      soapBubble.mesh.scale.setScalar(easeOutBack(bIn) * 0.96);
+      soapBubble.mesh.position.set(
+        lerp(2.62, 2.02, bIn) + Math.sin(t * 2.8) * 0.025,
+        yHero + 1.74 + Math.cos(t * 3.1) * 0.03,
+        lerp(3.15, 2.94, bIn)
+      );
+
+      poseLegs(hero, 'stand', t);
+      const glint = Math.sin(smoothstep(5.92, 6.52, t) * Math.PI) * 1.25;
+      hero.setHornState('sharp2', glint);
+      hero.setExpression({
+        eyeYaw: 0.22, eyePitch: -0.10,
+        happy: (1 - pPoke) * 0.45,
+        squint: pPoke * 0.22,
+        mouth: 'smile'
+      });
+
+      const yM = getHillY(1.6, 2.2);
+      camPos.set(lerp(2.82, 1.78, pTurn), yM + 1.62, lerp(7.65, 6.52, pTurn));
+      camLook.set(lerp(2.52, 1.64, pTurn), yM + 1.38, lerp(1.65, 2.42, pTurn));
+      shadX = 1.8; shadY = yM + 1.0; shadZ = 2.2; shadExt = 5.8;
+
+    } else {
+      // 6.95s TICK! AGAIN! Soap bubble wobbles completely unpopped & floats UP-RIGHT into blue sky; needle tip breaks off!
+      const age = t - 6.95;
+      const recoil = Math.sin(clamp(age / 0.35, 0, 1) * Math.PI * 0.85) * Math.exp(-age * 1.5);
+      const hx = lerp(1.39, 1.24, smoothstep(6.95, 7.35, t));
+      const hz = lerp(2.27, 2.12, smoothstep(6.95, 7.35, t));
+      const yHero = getHillY(hx, hz);
+      hero.root.position.set(hx, yHero, hz);
+      hero.root.rotation.set(0, 0.56, 0);
+
+      hero.bodyPivot.position.y = recoil * 0.10;
+      hero.bodyPivot.rotation.x = -recoil * 0.20;
+      hero.neckPivot.rotation.x = -recoil * 0.22;
+      hero.headPivot.rotation.x = -recoil * 0.14;
+      hero.sharpenerAnchor.rotation.x = -recoil * 0.50;
+
+      // Soap bubble jelly-boings intact & drifts merrily UP-RIGHT into plain blue sky!
+      soapBubble.mesh.visible = true;
+      soapBubble.mat.uniforms.uWobble.value = Math.exp(-age * 2.0) * 1.45;
+      soapBubble.mesh.scale.setScalar(0.96);
+      soapBubble.mesh.position.set(
+        2.02 + age * 0.34 + Math.sin(age * 6.0) * 0.05,
+        yHero + 1.74 + age * 0.65,
+        2.94 + age * 0.10
+      );
+
+      // Broken needle tip #2 flips through the air & bounces onto the green grass!
+      brokenTip2.visible = true;
+      const tipSpec = {
+        sx: 1.82, sy: yHero + 1.72, sz: 2.78,
+        vx: -0.78, vy: 1.65, vz: 0.68, groundOff: 0.05
+      };
+      const tipState = evalBallistic(tipSpec, age, tmpVec);
+      brokenTip2.position.copy(tmpVec);
+      if (tipState < 2) {
+        brokenTip2.rotation.set(age * 16, age * 9, age * 13);
+      } else {
+        brokenTip2.rotation.set(Math.PI / 2, 0.6, 0.2);
+      }
+
+      poseLegs(hero, 'stand', t);
+      hero.setHornState('broken2', 0);
+      const fury = smoothstep(7.45, 7.80, t);
+      hero.setExpression({
+        eyeYaw: 0.25 * (1 - fury), eyePitch: -0.35 * (1 - fury),
+        wide: 1.0 * (1 - fury),
+        browAng: fury * 0.52,
+        mouth: fury > 0.45 ? 'grit' : 'shock',
+        earPin: fury * 0.65
+      });
+
+      const yM = getHillY(1.6, 2.2);
+      camPos.set(1.78, yM + 1.62, 6.52);
+      camLook.set(1.64, yM + 1.42, 2.42);
+      shadX = 1.8; shadY = yM + 1.0; shadZ = 2.2; shadExt = 5.8;
+    }
+
+  // =====================================================================
+  // BEAT 3 (7.8s – 12.6s): HOUSE-SIZED SHARPENER! Carpets Roll Away -> HORSE!
+  // =====================================================================
+  } else if (t < 12.6) {
+    const tm = houseSharpener.tunnelMouth;
+
+    if (t < 8.75) {
+      // Sweeping reveal of the COLOSSAL house-sized sharpener + determined unicorn charges straight into giant round bore!
+      const pCam = smoothstep(7.80, 8.65, t);
+      const pRun = smoothstep(7.92, 8.75, t);
+      const hx = lerp(1.35, tm.x + 0.12, pRun);
+      const hz = lerp(2.14, tm.z + 0.18, pRun);
+      const bounce = Math.abs(Math.sin(pRun * Math.PI * 5)) * 0.24;
+
+      hero.root.position.set(hx, getHillY(hx, hz) + bounce, hz);
+      // Aim directly into the colossal round steel-rimmed tunnel bore (-X/-Z)!
+      const chargeYaw = Math.atan2(tm.x - 1.35, tm.z - 2.14);
+      hero.root.rotation.set(0, lerp(0.45, chargeYaw, smoothstep(7.80, 8.15, t)), 0);
+      hero.bodyPivot.rotation.x = 0.15;
+      hero.neckPivot.rotation.x = 0.25;
+
+      poseLegs(hero, 'gallop', t * 18, 1);
+      hero.setHornState('broken2', 0);
+      hero.setExpression({
+        browAng: 0.55, squint: 0.35, mouth: 'grit', earPin: 0.85
+      });
+
+      const yH = getHillY(-4.5, -1.0);
+      camPos.set(lerp(1.78, 3.15, pCam), lerp(getHillY(1.6, 2.2) + 1.62, yH + 3.05, pCam), lerp(6.52, 11.45, pCam));
+      camLook.set(lerp(1.64, -4.35, pCam), lerp(getHillY(1.6, 2.2) + 1.42, yH + 2.15, pCam), lerp(2.42, -1.35, pCam));
+      shadX = -4.2; shadY = yH + 1.8; shadZ = -0.8; shadExt = 12.0;
+
+    } else if (t < 11.35) {
+      // KRRRT!! EARTH-SHAKING HOUSE-SIZED SHARPENER + 6 GIGANTIC CARPETS OF SHAVINGS ROLLING AWAY!
+      const age = t - 8.75;
+      const power = smoothstep(8.75, 8.95, t) * (1 - smoothstep(11.05, 11.35, t));
+      const shake1 = Math.sin(t * 46);
+      const shake2 = Math.cos(t * 37);
+
+      // Chubby unicorn half-inside the giant round steel bore, fluffy white rump & kicking rear hooves poking out!
+      const tx = tm.x - 0.16 + shake1 * 0.06 * power;
+      const tz = tm.z + 0.12 + shake2 * 0.05 * power;
+      hero.root.position.set(tx, getHillY(tx, tz) + 0.58 + Math.abs(shake1) * 0.08 * power, tz);
+      hero.root.rotation.set(0.08, -2.28, shake2 * 0.14 * power);
+      poseLegs(hero, 'kickInTunnel', t, power);
+      hero.setHornState('none', 0);
+
+      houseSharpener.shakePivot.position.set(
+        shake1 * 0.095 * power,
+        Math.abs(shake2) * 0.075 * power,
+        shake2 * 0.08 * power
+      );
+      houseSharpener.shakePivot.rotation.set(shake2 * 0.014 * power, 0, shake1 * 0.018 * power);
+      houseSharpener.giantCrankPivot.rotation.z = -age * 11.5;
+
+      // Heroic 3/4 wide shot showcasing giant round bore + kicking rump + colossal steel blade + ALL rolling carpets!
+      const pan = smoothstep(8.8, 11.3, t);
+      const yH = getHillY(-4.2, -0.5);
+      const camRumbleX = shake1 * 0.042 * power;
+      const camRumbleY = shake2 * 0.036 * power;
+      camPos.set(lerp(3.15, 2.85, pan) + camRumbleX, yH + lerp(3.05, 3.40, pan) + camRumbleY, lerp(11.45, 12.35, pan));
+      camLook.set(lerp(-4.35, -3.25, pan), yH + lerp(2.15, 1.55, pan), lerp(-1.35, 1.15, pan));
+      shadX = -3.6; shadY = yH + 1.5; shadZ = 0.8; shadExt = 13.5;
+
+    } else {
+      // 11.35s – 12.60s: OUT COMES... A HORSE! Completely smooth bald forehead!
+      const pOut = smoothstep(11.35, 11.98, t);
+      const pTurn = smoothstep(11.75, 12.25, t);
+      const hx = lerp(tm.x, -1.35, pOut);
+      const hz = lerp(tm.z, 0.35, pOut);
+
+      hero.root.position.set(hx, getHillY(hx, hz) + Math.abs(Math.sin(pOut * Math.PI * 3)) * 0.06, hz);
+      hero.root.rotation.set(0, lerp(-1.98, 0.30, pTurn), 0);
+      hero.headPivot.rotation.x = smoothstep(12.05, 12.45, t) * -0.16;
+
+      houseSharpener.giantCrankPivot.rotation.z = -2.6 * 11.5 - (1 - Math.exp(-(t - 11.35) * 3.5)) * 2.5;
+
+      poseLegs(hero, pOut < 0.95 ? 'proudTrot' : 'stand', t * 9, 0.45);
+      hero.setHornState('none', 0);
+
+      const realize = smoothstep(12.0, 12.35, t);
+      const blink = Math.exp(-Math.pow((t - 12.05) / 0.055, 2));
+      hero.setExpression({
+        eyeYaw: 0,
+        eyePitch: -0.44 * realize,
+        squint: blink * 0.95,
+        wide: realize * 0.85 * (1 - blink),
+        mouth: realize > 0.3 ? 'shock' : 'smile',
+        earDroop: realize * 0.92
+      });
+
+      const pZoom = smoothstep(11.40, 12.25, t);
+      const yHero = getHillY(-1.35, 0.35);
+      camPos.set(lerp(2.55, -0.52, pZoom), lerp(getHillY(-4.2, -0.5) + 3.35, yHero + 1.56, pZoom), lerp(12.15, 4.38, pZoom));
+      camLook.set(lerp(-3.15, -1.32, pZoom), lerp(getHillY(-4.2, -0.5) + 1.55, yHero + 1.38, pZoom), lerp(1.25, 0.38, pZoom));
+      shadX = -1.6; shadY = yHero + 1.0; shadZ = 0.5; shadExt = 8.5;
+    }
+
+  // =====================================================================
+  // BEAT 4 (12.6s – 18.5s): POTTED CACTUS DISGUISE -> PROUD TROT OVER HILL -> HERD OF HORSES!
+  // =====================================================================
+  } else {
+    const hxStart = -1.35, hzStart = 0.35;
+
+    if (t < 14.15) {
+      // 12.60–13.05: Lightbulb idea + quick cheeky crouch; 13.05–14.15: BOING! POTTED SAGUARO CACTUS ON FOREHEAD!
+      const yHero = getHillY(hxStart, hzStart);
+      hero.root.position.set(hxStart, yHero, hzStart);
+      hero.root.rotation.set(0, 0.30, 0);
+      hero.setHornState('none', 0);
+
+      if (t < 13.05) {
+        const duck = Math.sin(smoothstep(12.68, 13.05, t) * Math.PI);
+        hero.bodyPivot.position.y = -duck * 0.32;
+        hero.bodyPivot.scale.set(1 + duck * 0.12, 1 - duck * 0.14, 1 + duck * 0.08);
+        hero.neckPivot.rotation.x = duck * 0.55;
+        hero.headPivot.rotation.x = duck * 0.45;
+        poseLegs(hero, 'stand', t);
+        hero.setExpression({
+          eyeYaw: 0.25, eyePitch: -0.1,
+          happy: 0.45, browY: 0.03,
+          mouth: 'smile', earDroop: 0
+        });
+      } else {
+        // TRIUMPHANT POP-UP WITH UNMISTAKABLE POTTED SAGUARO CACTUS TAPED TO FOREHEAD!
+        const age = t - 13.05;
+        const pop = easeOutBack(clamp(age / 0.32, 0, 1));
+        const proudBounce = Math.sin(clamp(age / 0.4, 0, 1) * Math.PI) * 0.12;
+        const wobble = Math.sin(age * 16) * Math.exp(-age * 3.8) * 0.26;
+
+        hero.bodyPivot.position.y = proudBounce;
+        hero.bodyPivot.rotation.x = -0.10;
+        hero.neckPivot.rotation.x = -0.14;
+        hero.headPivot.rotation.set(-0.06, Math.sin(age * 3.2) * 0.12, wobble * 0.22);
+
+        hero.cactusPivot.visible = true;
+        hero.cactusPivot.scale.setScalar(Math.max(0.001, pop * 1.12));
+        hero.cactusPivot.rotation.set(0.32 + wobble * 0.35, 0, wobble * 0.55);
+
+        poseLegs(hero, 'stand', t);
+        hero.setExpression({
+          eyeYaw: 0, eyePitch: 0,
+          happy: 0.85, mouth: 'smile', earDroop: 0
+        });
+      }
+
+      // Iconic poster framing: ENTIRE potted cactus + hot-pink flower + tape + smug huge-eyed horse + red neck sharpener!
+      const pFrame = smoothstep(13.0, 13.38, t);
+      camPos.set(-0.52, yHero + lerp(1.56, 1.68, pFrame), lerp(4.38, 4.95, pFrame));
+      camLook.set(-1.32, yHero + lerp(1.38, 1.62, pFrame), 0.38);
+      shadX = -1.3; shadY = yHero + 1.0; shadZ = 0.4; shadExt = 6.5;
+
+    } else if (t < 15.68) {
+      // PROUD HIGH-STEPPING TROT UP AND OVER THE PURE SUNLIT GREEN HILL CREST!
+      const p = smoothstep(14.15, 15.68, t);
+      const hx = lerp(-1.35, -1.20, p);
+      const hz = lerp(0.35, -13.85, easeInOutCubic(p));
+      const yH = getHillY(hx, hz);
+      const trotPhase = (t - 14.15) * 14.5;
+      const bounce = Math.abs(Math.sin(trotPhase)) * 0.20;
+
+      const slopeFwd = (getHillY(hx, hz - 0.5) - getHillY(hx, hz + 0.5));
+      hero.root.position.set(hx, yH + bounce, hz);
+      const yaw = t < 14.42
+        ? lerp(0.30, Math.PI, smoothstep(14.15, 14.42, t))
+        : lerp(Math.PI, 1.98, smoothstep(15.22, 15.68, t));
+      hero.root.rotation.set(0, yaw, 0);
+      hero.bodyPivot.rotation.x = -slopeFwd * 0.45 - 0.08;
+      hero.neckPivot.rotation.x = -0.22 + Math.sin(trotPhase * 2) * 0.07;
+      hero.headPivot.rotation.x = -0.10;
+      hero.tailPivot.rotation.x = 0.55 + Math.sin(trotPhase) * 0.18;
+      hero.sharpenerAnchor.rotation.set(0.25 + Math.sin(trotPhase * 2) * 0.28, 0, Math.cos(trotPhase) * 0.18);
+
+      hero.cactusPivot.visible = true;
+      hero.cactusPivot.scale.setScalar(1.12);
+      hero.cactusPivot.rotation.set(0.32 + Math.sin(trotPhase * 2) * 0.10, 0, Math.cos(trotPhase) * 0.14);
+
+      poseLegs(hero, 'proudTrot', trotPhase, 1);
+      hero.setHornState('none', 0);
+      hero.setExpression({ happy: 0.9, mouth: 'smile' });
+
+      // Locked heroic tracking shot: stays cleanly right-front of our cactus-crowned hero cresting the green hill against plain blue sky!
+      const revealBlend = smoothstep(0.68, 1.0, p);
+      const trackX = hx + 2.45;
+      const trackZ = hz - 3.35;
+      const trackY = getHillY(trackX, trackZ) + 1.32;
+
+      const endCamX = 0.26, endCamZ = -9.15;
+      const endCamY = getHillY(endCamX, endCamZ) + 1.56;
+
+      // Smooth entry from Beat 4A close-up -> hilltop front-3/4 trot tracking -> finale reveal camera!
+      const enterBlend = smoothstep(0.0, 0.28, p);
+      const cxA = lerp(-0.52, trackX, enterBlend);
+      const czA = lerp(4.95, trackZ, enterBlend);
+      const cyA = lerp(getHillY(-1.35, 0.35) + 1.68, trackY, enterBlend);
+
+      camPos.set(lerp(cxA, endCamX, revealBlend), lerp(cyA, endCamY, revealBlend), lerp(czA, endCamZ, revealBlend));
+      camLook.set(
+        lerp(hx, -0.04, revealBlend),
+        lerp(yH + 1.36, getHillY(0, -16.8) + 1.52, revealBlend),
+        lerp(hz, -16.6, revealBlend)
+      );
+      shadX = hx; shadY = yH + 1.0; shadZ = hz - 1.5; shadExt = 9.0;
+
+    } else {
+      // 15.68s – 18.50s: FINALE REVEAL! NOTHING BUT HORSES! WHISTLE & LOOK AWAY! ROUND EVERY NECK A SHARPENER!
+      const age = t - 15.68;
+      const hx = -1.20, hz = -13.85;
+      const yH = getHillY(hx, hz);
+
+      hero.root.position.set(hx, yH, hz);
+      hero.root.rotation.set(0, 1.98, 0);
+      hero.setHornState('none', 0);
+
+      hero.cactusPivot.visible = true;
+      hero.cactusPivot.scale.setScalar(1.12);
+      const stopWob = Math.sin(age * 11) * Math.exp(-age * 2.6) * 0.14;
+      hero.cactusPivot.rotation.set(0.32 + stopWob * 0.4, 0, stopWob);
+
+      poseLegs(hero, 'stand', t);
+
+      const confused = smoothstep(0.55, 0.95, age);
+      const doubleTake = Math.sin(clamp((age - 0.95) * 2.2, 0, Math.PI * 1.5)) * 0.30 * confused;
+      const blink = Math.exp(-Math.pow((age - 0.62) / 0.055, 2));
+      hero.neckPivot.rotation.set(lerp(-0.18, 0.04, confused), doubleTake * 0.5, 0);
+      hero.headPivot.rotation.set(lerp(-0.08, 0.02, confused), doubleTake, -confused * 0.09);
+      hero.setExpression({
+        eyeYaw: doubleTake * 1.1,
+        eyePitch: 0,
+        happy: (1 - confused) * 0.9,
+        squint: blink * 0.95,
+        wide: confused * 0.85 * (1 - blink),
+        mouth: confused > 0.55 ? 'shock' : 'smile',
+        earDroop: confused * 0.25
+      });
+
+      // Clean generous portrait tableau: Cactus hero lower-left + ALL 5 hornless whistling horses & colorful sharpeners clearly visible!
+      const settleCam = smoothstep(0, 0.45, age);
+      const camZ = lerp(-9.15, -8.85, settleCam);
+      const camX = lerp(0.26, 0.18, settleCam);
+      camPos.set(camX, getHillY(camX, camZ) + 1.56, camZ);
+      camLook.set(-0.04, getHillY(0, -16.8) + 1.52, -16.6);
+      shadX = 0.0; shadY = getHillY(0, -16.2) + 1.0; shadZ = -16.2; shadExt = 9.5;
+    }
+  }
+
+  // =====================================================================
+  // ANIMATE THE HERD OF 5 HORNLESS HORSES (WHISTLE & LOOK AWAY!)
+  // =====================================================================
+  const herdReact = smoothstep(15.25, 15.85, t);
+  for (let i = 0; i < herd.horses.length; i++) {
+    const h = herd.horses[i];
+    const eq = h.eq;
+    const sp = h.spec;
+    const dir = sp.lookDir;
+
+    poseLegs(eq, 'stand', t + h.phase);
+    if (herdReact > 0.2) {
+      const tap = Math.max(0, Math.sin((t + h.phase) * 7.5)) * 0.32 * herdReact;
+      eq.legs.fr.hip.rotation.x = -tap;
+      eq.legs.fr.knee.rotation.x = tap * 1.4;
+    }
+    eq.tailPivot.rotation.set(0, Math.sin(t * 3.4 + h.phase) * 0.28, 0);
+
+    eq.sharpenerAnchor.rotation.set(
+      0.08 + Math.sin(t * 3.2 + h.phase) * 0.08,
+      0,
+      Math.cos(t * 2.6 + h.phase) * 0.10
+    );
+
+    const bob = Math.sin(t * 4.5 + h.phase) * 0.05 * herdReact;
+    eq.neckPivot.rotation.set(-0.18 * herdReact + bob, dir * 0.42 * herdReact, -dir * 0.06 * herdReact);
+    eq.headPivot.rotation.set(-0.28 * herdReact + bob, dir * 0.48 * herdReact, dir * 0.12 * herdReact);
+
+    eq.setExpression({
+      eyeYaw: dir * 0.56 * herdReact,
+      eyePitch: -0.34 * herdReact,
+      happy: 0.15 * herdReact,
+      browY: 0.025 * herdReact,
+      mouth: herdReact > 0.35 ? 'whistle' : 'smile',
+      earDroop: 0.08 * herdReact
+    });
+  }
+
+  for (const fx of herd.whistleFx) {
+    if (t < 15.65) {
+      fx.note.visible = false;
+      fx.ring.visible = false;
+      continue;
+    }
+    const h = herd.horses[fx.horseIdx];
+    h.eq.root.updateMatrixWorld(true);
+    h.eq.mouthWhistle.getWorldPosition(tmpVec);
+
+    const cycle = ((t - 15.65) * 0.85 + fx.slot * 0.33 + fx.horseIdx * 0.17) % 1.0;
+    const fade = smoothstep(0, 0.15, cycle) * (1 - smoothstep(0.75, 1.0, cycle));
+    const driftX = h.spec.lookDir * (0.15 + cycle * 0.55) + Math.sin(cycle * 7 + fx.horseIdx) * 0.08;
+    const driftY = 0.08 + cycle * 1.45;
+    const driftZ = 0.18 + Math.cos(cycle * 5 + fx.slot) * 0.08;
+
+    fx.note.visible = fade > 0.02;
+    fx.note.position.set(tmpVec.x + driftX, tmpVec.y + driftY, tmpVec.z + driftZ);
+    fx.note.rotation.set(0, Math.sin(t * 2 + fx.slot) * 0.3, Math.sin(cycle * 6) * 0.22);
+    fx.note.scale.setScalar(0.85 * fade + 0.15);
+
+    fx.ring.visible = cycle < 0.55;
+    const rF = clamp(cycle / 0.55, 0, 1);
+    fx.ring.position.set(tmpVec.x + driftX * 0.45, tmpVec.y + driftY * 0.38, tmpVec.z + 0.12);
+    fx.ring.lookAt(camPos);
+    fx.ring.scale.setScalar(0.55 + rF * 1.55);
+    fx.ring.material.opacity = (1 - rF) * 0.55;
+  }
+
+  shavingsSys.update(t);
+  carpetsSys.update(t);
+  fxPuffs.update(t);
+
+  camera.position.copy(camPos);
+  camera.lookAt(camLook);
+  updateShadowFocus(shadX, shadY, shadZ, shadExt);
+}
+
+// ---------- Autonomous Real-Time Loop (zero clicks, zero wait, loops seamlessly forever!) ----------
+let manualTime = null;
+let startMs = performance.now();
+
+// Optional silent hook for automated frame-by-frame visual verification
+window.__setTime = (sec) => {
+  manualTime = ((sec % LOOP_DURATION) + LOOP_DURATION) % LOOP_DURATION;
+  updateSceneAtTime(manualTime);
+  renderer.render(scene, camera);
+};
+window.__resumeAuto = () => {
+  manualTime = null;
+  startMs = performance.now();
+};
+
+// Render first frame IMMEDIATELY on load so there is never an empty frame or loading screen!
+updateSceneAtTime(0);
+renderer.render(scene, camera);
+
+function animate(now) {
+  requestAnimationFrame(animate);
+  if (manualTime !== null) return;
+  const elapsed = ((now - startMs) * 0.001) % LOOP_DURATION;
+  updateSceneAtTime(elapsed);
+  renderer.render(scene, camera);
+}
+requestAnimationFrame(animate);
+
+</script>
+</body>
+</html>
