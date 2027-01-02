@@ -1,0 +1,2642 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Fwip</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#eebb35}
+body{display:flex;align-items:center;justify-content:center}
+canvas{display:block;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script type="module">
+const CDN = 'three@0.170.0/build/three.module.min.js';
+const THREE = await import('https://cdn.jsdelivr.net/npm/' + CDN)
+  .catch(() => import('https://unpkg.com/' + CDN));
+
+/* ---------- small maths ---------- */
+const { Vector3, Quaternion, Matrix4, Color, Group, Mesh } = THREE;
+const { sin, cos, abs, min, max, sqrt, exp, pow, floor, PI } = Math;
+const TAU = PI * 2;
+const V = (x = 0, y = 0, z = 0) => new Vector3(x, y, z);
+const lin = hex => new Color(hex);
+const clamp = (x, a = 0, b = 1) => x < a ? a : x > b ? b : x;
+const lerp = (a, b, t) => a + (b - a) * t;
+const ease = (a, b, x) => { x = clamp((x - a) / (b - a)); return x * x * (3 - 2 * x); };
+const bump = (t, a, b, c, d) => ease(a, b, t) * (1 - ease(c, d, t));
+const spring = (t, freq = 14, damp = 5) => t <= 0 ? 0 : 1 - exp(-damp * t) * cos(freq * t);
+const ring = (t, freq = 18, damp = 6) => t <= 0 ? 0 : exp(-damp * t) * sin(freq * t);
+const rng = seed => () => {
+  seed = seed + 0x6D2B79F5 | 0;
+  let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+  t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+  return ((t ^ t >>> 14) >>> 0) / 4294967296;
+};
+
+/* ---------- sculpting: signed distance shapes -> smooth meshes ---------- */
+const smin = (a, b, k) => { const h = k - abs(a - b); return h > 0 ? min(a, b) - h * h * .25 / k : min(a, b); };
+const smax = (a, b, k) => -smin(-a, -b, k);
+const ball = (x, y, z, cx, cy, cz, r) => { x -= cx; y -= cy; z -= cz; return sqrt(x * x + y * y + z * z) - r; };
+const ell = (x, y, z, cx, cy, cz, a, b, c) => {
+  x = (x - cx) / a; y = (y - cy) / b; z = (z - cz) / c;
+  const k = sqrt(x * x + y * y + z * z);
+  if (k < 1e-4) return -min(a, b, c);
+  x /= a; y /= b; z /= c;
+  return k * (k - 1) / sqrt(x * x + y * y + z * z);
+};
+const cap = (x, y, z, ax, ay, az, bx, by, bz, r, s = r) => {
+  const dx = bx - ax, dy = by - ay, dz = bz - az;
+  let t = ((x - ax) * dx + (y - ay) * dy + (z - az) * dz) / (dx * dx + dy * dy + dz * dz);
+  t = t < 0 ? 0 : t > 1 ? 1 : t;
+  x -= ax + dx * t; y -= ay + dy * t; z -= az + dz * t;
+  return sqrt(x * x + y * y + z * z) - r - (s - r) * t;
+};
+const tilted = (cx, cy, cz, a, b, c, ex, ey, ez) => {
+  const m = new Matrix4().makeRotationFromEuler(new THREE.Euler(ex, ey, ez)).elements;
+  return (x, y, z) => {
+    x -= cx; y -= cy; z -= cz;
+    return ell(x * m[0] + y * m[1] + z * m[2], x * m[4] + y * m[5] + z * m[6], x * m[8] + y * m[9] + z * m[10], 0, 0, 0, a, b, c);
+  };
+};
+
+// Surface nets over a sparsely sampled grid; vertices are pulled onto the true surface afterwards.
+function sculpt(f, [x0, y0, z0, x1, y1, z1], h, relax = 2) {
+  const nx = Math.ceil((x1 - x0) / h) + 1, ny = Math.ceil((y1 - y0) / h) + 1, nz = Math.ceil((z1 - z0) / h) + 1;
+  const sx = 1, sy = nx, sz = nx * ny, F = new Float32Array(sz * nz), B = 4, far = h * B * 1.35;
+  for (let bz = 0; bz < nz; bz += B) for (let by = 0; by < ny; by += B) for (let bx = 0; bx < nx; bx += B) {
+    const c = f(x0 + (bx + 1.5) * h, y0 + (by + 1.5) * h, z0 + (bz + 1.5) * h), skip = abs(c) > far;
+    for (let k = bz; k < bz + B && k < nz; k++) for (let j = by; j < by + B && j < ny; j++) for (let i = bx; i < bx + B && i < nx; i++)
+      F[i + j * sy + k * sz] = skip ? c : f(x0 + i * h, y0 + j * h, z0 + k * h);
+  }
+  const id = new Int32Array(F.length).fill(-1), P = [], I = [];
+  const edges = [[0, 1], [0, 2], [0, 4], [1, 3], [1, 5], [2, 3], [2, 6], [3, 7], [4, 5], [4, 6], [5, 7], [6, 7]];
+  const off = [0, sx, sy, sx + sy, sz, sx + sz, sy + sz, sx + sy + sz], g = new Float32Array(8);
+  for (let k = 0; k < nz - 1; k++) for (let j = 0; j < ny - 1; j++) for (let i = 0; i < nx - 1; i++) {
+    const o = i + j * sy + k * sz;
+    let m = 0;
+    for (let c = 0; c < 8; c++) if ((g[c] = F[o + off[c]]) < 0) m |= 1 << c;
+    if (m === 0 || m === 255) continue;
+    let px = 0, py = 0, pz = 0, n = 0;
+    for (const [a, b] of edges) {
+      if ((m >> a & 1) === (m >> b & 1)) continue;
+      const t = g[a] / (g[a] - g[b]);
+      px += (a & 1) + ((b & 1) - (a & 1)) * t;
+      py += (a >> 1 & 1) + ((b >> 1 & 1) - (a >> 1 & 1)) * t;
+      pz += (a >> 2) + ((b >> 2) - (a >> 2)) * t;
+      n++;
+    }
+    id[o] = P.length / 3;
+    P.push(x0 + (i + px / n) * h, y0 + (j + py / n) * h, z0 + (k + pz / n) * h);
+  }
+  const quad = (a, b, c, d, flip) => flip ? I.push(a, c, b, a, d, c) : I.push(a, b, c, a, c, d);
+  for (let k = 1; k < nz - 1; k++) for (let j = 1; j < ny - 1; j++) for (let i = 1; i < nx - 1; i++) {
+    const o = i + j * sy + k * sz, s = F[o] < 0;
+    if (s !== F[o + sx] < 0) quad(id[o - sy - sz], id[o - sz], id[o], id[o - sy], !s);
+    if (s !== F[o + sy] < 0) quad(id[o - sx - sz], id[o - sx], id[o], id[o - sz], !s);
+    if (s !== F[o + sz] < 0) quad(id[o - sx - sy], id[o - sy], id[o], id[o - sx], !s);
+  }
+  const N = P.length / 3, e = h * .4, G = new Float32Array(P.length);
+  const snap = (steps) => {
+    for (let v = 0; v < N; v++) {
+      let x = P[v * 3], y = P[v * 3 + 1], z = P[v * 3 + 2], a, b, c, l;
+      for (let s = 0; s <= steps; s++) {
+        a = f(x + e, y, z) - f(x - e, y, z); b = f(x, y + e, z) - f(x, y - e, z); c = f(x, y, z + e) - f(x, y, z - e);
+        l = sqrt(a * a + b * b + c * c) || 1; a /= l; b /= l; c /= l;
+        if (s < steps) { const d = clamp(f(x, y, z), -h, h) * .9; x -= a * d; y -= b * d; z -= c * d; }
+      }
+      P[v * 3] = x; P[v * 3 + 1] = y; P[v * 3 + 2] = z; G[v * 3] = a; G[v * 3 + 1] = b; G[v * 3 + 2] = c;
+    }
+  };
+  for (let r = 0; r < relax; r++) {
+    const S = new Float32Array(P.length), W = new Float32Array(N);
+    for (let t = 0; t < I.length; t += 3) for (let q = 0; q < 3; q++) {
+      const a = I[t + q], b = I[t + (q + 1) % 3];
+      for (let c = 0; c < 3; c++) { S[a * 3 + c] += P[b * 3 + c]; S[b * 3 + c] += P[a * 3 + c]; }
+      W[a]++; W[b]++;
+    }
+    for (let v = 0; v < N; v++) if (W[v]) for (let c = 0; c < 3; c++) P[v * 3 + c] = lerp(P[v * 3 + c], S[v * 3 + c] / W[v], .6);
+    snap(1);
+  }
+  snap(1);
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(P), 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(G, 3));
+  geo.setIndex(I);
+  return geo;
+}
+
+// Adds a custom vertex attribute computed from rest position and normal.
+function paint(geo, name, size, fn) {
+  const p = geo.attributes.position.array, n = geo.attributes.normal.array, N = p.length / 3, out = new Float32Array(N * size);
+  for (let i = 0; i < N; i++) {
+    const r = fn(p[i * 3], p[i * 3 + 1], p[i * 3 + 2], n[i * 3], n[i * 3 + 1], n[i * 3 + 2]);
+    if (size === 1) out[i] = r; else for (let c = 0; c < size; c++) out[i * size + c] = r[c];
+  }
+  geo.setAttribute(name, new THREE.BufferAttribute(out, size));
+  return geo;
+}
+
+/* ---------- one tiling 3D texture drives every surface ---------- */
+// R: hair strands (cone profile)  G: random id per strand  B: soft noise  A: reptile scales
+function grainTexture() {
+  const S = 64, data = new Uint8Array(S * S * S * 4);
+  const cells = (n, seed) => {
+    const r = rng(seed), p = new Float32Array(n * n * n * 4);
+    for (let i = 0; i < p.length; i++) p[i] = r();
+    return p;
+  };
+  const near = (pts, n, x, y, z, out) => {
+    x = x * n / S; y = y * n / S; z = z * n / S;
+    const X = floor(x), Y = floor(y), Z = floor(z);
+    let d1 = 9, d2 = 9, rid = 0;
+    for (let k = -1; k < 2; k++) for (let j = -1; j < 2; j++) for (let i = -1; i < 2; i++) {
+      const o = ((X + i + n) % n + ((Y + j + n) % n) * n + ((Z + k + n) % n) * n * n) * 4;
+      const a = X + i + pts[o] - x, b = Y + j + pts[o + 1] - y, c = Z + k + pts[o + 2] - z, d = a * a + b * b + c * c;
+      if (d < d1) { d2 = d1; d1 = d; rid = pts[o + 3]; } else if (d < d2) d2 = d;
+    }
+    out[0] = sqrt(d1); out[1] = sqrt(d2); out[2] = rid;
+  };
+  const A = cells(16, 7), C = cells(9, 21), noise = cells(8, 5), o = [0, 0, 0];
+  const smooth = t => t * t * (3 - 2 * t);
+  const value = (x, y, z) => {
+    const q = S / 8, X = floor(x / q), Y = floor(y / q), Z = floor(z / q);
+    const u = smooth(x / q - X), v = smooth(y / q - Y), w = smooth(z / q - Z);
+    const at = (i, j, k) => noise[(((X + i) % 8) + ((Y + j) % 8) * 8 + ((Z + k) % 8) * 64) * 4];
+    return lerp(lerp(lerp(at(0, 0, 0), at(1, 0, 0), u), lerp(at(0, 1, 0), at(1, 1, 0), u), v),
+      lerp(lerp(at(0, 0, 1), at(1, 0, 1), u), lerp(at(0, 1, 1), at(1, 1, 1), u), v), w);
+  };
+  for (let z = 0, i = 0; z < S; z++) for (let y = 0; y < S; y++) for (let x = 0; x < S; x++, i += 4) {
+    near(A, 16, x, y, z, o);
+    data[i] = 255 * clamp(1.12 - o[0] * 1.25);
+    data[i + 1] = 255 * o[2];
+    data[i + 2] = 255 * value(x, y, z);
+    near(C, 9, x, y, z, o);
+    data[i + 3] = 255 * clamp((o[1] - o[0]) * 1.9);
+  }
+  const t = new THREE.Data3DTexture(data, S, S, S);
+  t.format = THREE.RGBAFormat;
+  t.wrapS = t.wrapT = t.wrapR = THREE.RepeatWrapping;
+  t.magFilter = THREE.LinearFilter;
+  t.minFilter = THREE.LinearMipmapLinearFilter;
+  t.generateMipmaps = true;
+  t.needsUpdate = true;
+  return t;
+}
+
+/* ---------- stage ---------- */
+const canvas = document.getElementById('stage');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.BasicShadowMap;
+
+// Contact-hardening sun shadows: crisp where things touch, soft where they are far apart.
+THREE.ShaderChunk.shadowmap_pars_fragment = THREE.ShaderChunk.shadowmap_pars_fragment.replace(
+  /float getShadow\([\s\S]*?return mix\( 1\.0, shadow, shadowIntensity \);\s*\}/, `
+  float noiseIGN( vec2 p ) { return fract( 52.9829189 * fract( dot( p, vec2( .06711056, .00583715 ) ) ) ); }
+  float getShadow( sampler2D map, vec2 size, float intensity, float bias, float radius, vec4 c ) {
+    c.xyz /= c.w; c.z += bias;
+    if ( c.x <= .002 || c.x >= .998 || c.y <= .002 || c.y >= .998 || c.z >= 1. ) return 1.;
+    float a = noiseIGN( gl_FragCoord.xy ) * 6.2831853, s = 0.;
+    vec2 px = 1. / size;
+    #ifdef LITE_SHADOW
+      for ( int i = 0; i < 5; i ++ ) {
+        float r = sqrt( ( float( i ) + .5 ) / 5. ) * 2.6, t = a + float( i ) * 2.3999632;
+        s += texture2DCompare( map, c.xy + vec2( cos( t ), sin( t ) ) * r * px, c.z );
+      }
+      return mix( 1., s / 5., intensity );
+    #else
+      float n = 0., z = 0., w = radius * .16;
+      for ( int i = 0; i < 9; i ++ ) {
+        float r = sqrt( ( float( i ) + .5 ) / 9. ) * w, t = a + float( i ) * 2.3999632;
+        float d = unpackRGBAToDepth( texture2D( map, c.xy + vec2( cos( t ), sin( t ) ) * r ) );
+        if ( d < c.z ) { z += d; n += 1.; }
+      }
+      if ( n < .5 ) return 1.;
+      w = clamp( ( c.z - z / n ) * radius, 1.3 * px.x, .03 );
+      for ( int i = 0; i < 14; i ++ ) {
+        float r = sqrt( ( float( i ) + .5 ) / 14. ) * w, t = a + float( i ) * 2.3999632;
+        s += texture2DCompare( map, c.xy + vec2( cos( t ), sin( t ) ) * r, c.z );
+      }
+      return mix( 1., s / 14., intensity );
+    #endif
+  }`);
+
+const camera = new THREE.PerspectiveCamera(30, .5, .1, 400);
+const addSun = scene => {
+  const s = scene.sun = new THREE.DirectionalLight(0xffffff, 3);
+  s.castShadow = true; s.shadow.mapSize.set(2048, 2048);
+  scene.add(s, s.target);
+};
+
+// Uniforms shared by every hand-written material.
+const U = {
+  uTime: { value: 0 },
+  uSunDir: { value: V(-.5, .7, .6).normalize() },
+  uSunCol: { value: V(3, 2.9, 2.6) },
+  uAmb: { value: Array.from({ length: 6 }, () => V(.5, .5, .5)) },   // +x -x +y -y +z -z
+  uGrain: { value: grainTexture() },
+  uWinX: { value: V(1, 0, 0) }, uWinY: { value: V(0, 1, 0) },
+  uRoom: { value: 1 },                                               // 1 indoors, 0 outdoors
+};
+
+const GLSL_LIGHT = `
+precision highp sampler3D;
+uniform sampler3D uGrain;
+uniform vec3 uSunDir, uSunCol, uWinX, uWinY;
+uniform vec3 uAmb[ 6 ];
+uniform float uTime, uRoom;
+vec3 ambient( vec3 n ) {
+  vec3 q = n * n;
+  return q.x * ( n.x > 0. ? uAmb[ 0 ] : uAmb[ 1 ] ) + q.y * ( n.y > 0. ? uAmb[ 2 ] : uAmb[ 3 ] ) + q.z * ( n.z > 0. ? uAmb[ 4 ] : uAmb[ 5 ] );
+}
+// What a wet surface mirrors: a four-pane window indoors, sky, sun and meadow outdoors.
+vec3 mirror( vec3 r ) {
+  float f = dot( r, uSunDir );
+  vec2 w = vec2( dot( r, uWinX ), dot( r, uWinY ) ) / max( f, .05 );
+  vec2 e = smoothstep( vec2( .50, .62 ), vec2( .42, .54 ), abs( w ) ) * smoothstep( .025, .06, abs( w ) );
+  vec3 room = ambient( r ) * .05 + vec3( 1., 1.02, 1.05 ) * 11. * e.x * e.y * step( .1, f );
+  vec2 b = smoothstep( vec2( .36, .42 ), vec2( .26, .32 ), abs( w ) );
+  vec3 sky = ambient( r ) * .05 + vec3( 1., 1.02, 1.05 ) * 11. * b.x * b.y * step( .1, f );
+  return mix( sky, room, uRoom );
+}`;
+
+const GLSL_SUN = `
+#include <packing>
+uniform bool receiveShadow;
+#include <shadowmap_pars_fragment>
+float sunlight() {
+  #if defined( USE_SHADOWMAP ) && NUM_DIR_LIGHT_SHADOWS > 0
+    DirectionalLightShadow s = directionalLightShadows[ 0 ];
+    return receiveShadow ? getShadow( directionalShadowMap[ 0 ], s.shadowMapSize, s.shadowIntensity, s.shadowBias, s.shadowRadius, vDirectionalShadowCoord[ 0 ] ) : 1.;
+  #else
+    return 1.;
+  #endif
+}`;
+
+function lit({ uniforms = {}, vertexShader, fragmentShader, defines = {}, ...rest }) {
+  const m = new THREE.ShaderMaterial({
+    lights: true, uniforms: THREE.UniformsUtils.clone(THREE.UniformsLib.lights),
+    vertexShader: '#include <common>\n#include <shadowmap_pars_vertex>\n' + vertexShader,
+    fragmentShader: '#include <common>\n' + GLSL_SUN + GLSL_LIGHT + fragmentShader, defines, ...rest,
+  });
+  Object.assign(m.uniforms, U, uniforms);
+  return m;
+}
+
+/* ---------- picture finishing ---------- */
+const quadCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+const quad = new Mesh(new THREE.BufferGeometry()
+  .setAttribute('position', new THREE.Float32BufferAttribute([-1, -1, 0, 3, -1, 0, -1, 3, 0], 3)));
+quad.frustumCulled = false;
+const pass = (fragmentShader, uniforms) => new THREE.ShaderMaterial({
+  uniforms, depthTest: false, depthWrite: false,
+  vertexShader: 'varying vec2 vUv; void main() { vUv = position.xy * .5 + .5; gl_Position = vec4( position.xy, 0., 1. ); }',
+  fragmentShader: 'varying vec2 vUv;\n' + fragmentShader,
+});
+const half = { type: THREE.HalfFloatType, depthBuffer: false };
+const rtScene = new THREE.WebGLRenderTarget(4, 4, { type: THREE.HalfFloatType, samples: 4 });
+rtScene.depthTexture = new THREE.DepthTexture(4, 4, THREE.UnsignedIntType);
+const rtAO = new THREE.WebGLRenderTarget(4, 4, { depthBuffer: false });
+const rtGlowA = new THREE.WebGLRenderTarget(4, 4, half), rtGlowB = new THREE.WebGLRenderTarget(4, 4, half);
+const rtSoftA = new THREE.WebGLRenderTarget(24, 40, half), rtSoftB = new THREE.WebGLRenderTarget(24, 40, half);
+
+const matAO = pass(`
+  uniform sampler2D tDepth; uniform mat4 uInv, uProj; uniform vec2 uPx; uniform float uRadius;
+  vec3 at( vec2 uv ) { uv = ( floor( uv / uPx + .01 ) + .5 ) * uPx; vec4 p = uInv * vec4( vec3( uv, texture2D( tDepth, uv ).x ) * 2. - 1., 1. ); return p.xyz / p.w; }
+  void main() {
+    vec3 p = at( vUv );
+    if ( texture2D( tDepth, vUv ).x > .99999 ) { gl_FragColor = vec4( 1. ); return; }
+    vec3 r = at( vUv + vec2( uPx.x, 0. ) ), l = at( vUv - vec2( uPx.x, 0. ) ), u = at( vUv + vec2( 0., uPx.y ) ), d = at( vUv - vec2( 0., uPx.y ) );
+    vec3 dx = abs( r.z - p.z ) < abs( p.z - l.z ) ? r - p : p - l, dy = abs( u.z - p.z ) < abs( p.z - d.z ) ? u - p : p - d;
+    vec3 n = normalize( cross( dx, dy ) );
+    float a = fract( 52.9829189 * fract( dot( floor( gl_FragCoord.xy ), vec2( .06711056, .00583715 ) ) ) ) * 6.2831853, o = 0.;
+    float s = uRadius * uProj[ 1 ][ 1 ] * .5 / - p.z;
+    for ( int i = 0; i < 10; i ++ ) {
+      float k = ( float( i ) + .5 ) / 10., t = a + float( i ) * 2.3999632;
+      vec3 q = at( vUv + vec2( cos( t ) * uProj[ 0 ][ 0 ] / uProj[ 1 ][ 1 ], sin( t ) ) * s * k ) - p;
+      float dd = dot( q, q );
+      o += max( dot( n, q ) - .05 * uRadius, 0. ) / ( dd + .02 * uRadius * uRadius ) * smoothstep( uRadius * uRadius * 2.2, 0., dd );
+    }
+    gl_FragColor = vec4( vec3( clamp( 1. - o * uRadius * .16, 0., 1. ) ), 1. );
+  }`, { tDepth: { value: rtScene.depthTexture }, uInv: { value: new Matrix4() }, uProj: { value: new Matrix4() }, uPx: { value: new THREE.Vector2() }, uRadius: { value: .6 } });
+
+const matGlow = pass(`
+  uniform sampler2D tMap; uniform vec2 uDir; uniform float uKnee;
+  void main() {
+    vec3 c = vec3( 0. ); float w = 0.;
+    for ( int i = -5; i <= 5; i ++ ) {
+      float g = exp( - float( i * i ) * .09 );
+      vec3 s = min( texture2D( tMap, vUv + uDir * float( i ) ).rgb, vec3( 12. ) );
+      c += s * g * smoothstep( uKnee, uKnee + 1.2, max( s.r, max( s.g, s.b ) ) + .0001 ); w += g;
+    }
+    gl_FragColor = vec4( c / w, 1. );
+  }`, { tMap: { value: null }, uDir: { value: new THREE.Vector2() }, uKnee: { value: 1 } });
+
+const matFinal = pass(`
+  uniform sampler2D tMap, tGlow, tAO, tSoft; uniform vec2 uPxAO; uniform float uTime, uExposure, uAO, uFlash, uStage;
+  vec3 film( vec3 c ) {                       // filmic shoulder that keeps saturated colours saturated
+    float p = max( c.r, max( c.g, c.b ) );
+    vec3 t = c * ( 1. + c * .06 ) ;
+    t = ( t * ( 2.35 * t + .06 ) ) / ( t * ( 2.28 * t + .62 ) + .11 );
+    float l = ( p * ( 2.35 * p + .06 ) ) / ( p * ( 2.28 * p + .62 ) + .11 );
+    vec3 hue = c / max( p, 1e-4 ) * l;
+    return clamp( mix( t, mix( hue, vec3( 1. ), smoothstep( .9, 1.03, l ) * .35 ), .45 ), 0., 1. );
+  }
+  void main() {
+    vec2 uv = vec2( ( vUv.x - .5 ) / uStage + .5, vUv.y ); float side = max( abs( uv.x - .5 ) - .5, 0. );
+    vec3 c;
+    if ( side <= 0. ) {
+      c = texture2D( tMap, uv ).rgb;
+      float ao = 0.;
+      for ( int y = 0; y < 4; y ++ ) for ( int x = 0; x < 4; x ++ ) ao += texture2D( tAO, uv + ( vec2( x, y ) - 1.5 ) * uPxAO ).r;
+      c *= mix( vec3( 1. ), mix( vec3( .36, .24, .2 ), vec3( 1. ), ao / 16. ), uAO );
+      c += texture2D( tGlow, uv ).rgb * .16;
+    } else c = texture2D( tSoft, vec2( uv.x < .5 ? .06 : .94, mix( uv.y, .5, .12 ) ) ).rgb * mix( .74, .42, smoothstep( 0., 1.1, side ) ) * smoothstep( -.03, .05, side );
+    vec2 q = vec2( min( abs( uv.x - .5 ), .5 ), uv.y - .5 );
+    c *= uExposure * ( 1. - dot( q, q ) * .42 );
+    c = film( c ) + uFlash;
+    c = mix( c * 12.92, 1.055 * pow( max( c, vec3( 0. ) ), vec3( 1. / 2.4 ) ) - .055, step( .0031308, c ) );
+    float g = fract( sin( dot( gl_FragCoord.xy + fract( uTime ) * 61., vec2( 12.9898, 78.233 ) ) ) * 43758.5453 );
+    gl_FragColor = vec4( c + ( g - .5 ) * .012, 1. );
+  }`, {
+  tMap: { value: rtScene.texture }, tGlow: { value: rtGlowB.texture }, tAO: { value: rtAO.texture }, tSoft: { value: null }, uStage: { value: 1 }, uPxAO: { value: new THREE.Vector2() },
+  uTime: U.uTime, uExposure: { value: 1 }, uAO: { value: 1 }, uFlash: { value: 0 },
+});
+
+const size = { w: 4, h: 4, scale: 1 }, STAGE = .64;                 // widest the picture gets, as width / height
+function resize(force) {
+  const H = innerHeight, W = min(innerWidth, H * STAGE), w = Math.round(W * size.scale), h = Math.round(H * size.scale);
+  const full = Math.round(innerWidth * size.scale);
+  if (!force && w === size.w && h === size.h && full === canvas.width) return;
+  size.w = w; size.h = h;
+  renderer.setPixelRatio(1);
+  renderer.setSize(full, h, false);
+  canvas.style.width = innerWidth + 'px'; canvas.style.height = H + 'px';
+  rtScene.setSize(w, h);
+  rtAO.setSize(w >> 1, h >> 1); rtGlowA.setSize(w >> 2, h >> 2); rtGlowB.setSize(w >> 2, h >> 2);
+  matAO.uniforms.uPx.value.set(1 / w, 1 / h);
+  matFinal.uniforms.uPxAO.value.set(2 / w, 2 / h);
+  matFinal.uniforms.uStage.value = W / innerWidth;
+  camera.aspect = W / H;
+}
+
+const blit = (mat, target) => { quad.material = mat; renderer.setRenderTarget(target); renderer.render(quad, quadCam); };
+function present(scene) {
+  renderer.setRenderTarget(rtScene);
+  renderer.render(scene, camera);
+  matAO.uniforms.uInv.value.copy(camera.projectionMatrixInverse);
+  matAO.uniforms.uProj.value.copy(camera.projectionMatrix);
+  blit(matAO, rtAO);
+  const g = matGlow.uniforms;
+  g.tMap.value = rtScene.texture; g.uKnee.value = 1.9; g.uDir.value.set(3 / size.w, 0); blit(matGlow, rtGlowA);
+  g.tMap.value = rtGlowA.texture; g.uKnee.value = -2; g.uDir.value.set(0, 6 / size.h); blit(matGlow, rtGlowB);
+  if (matFinal.uniforms.uStage.value < .995) {
+    g.tMap.value = rtScene.texture; g.uDir.value.set(.022, 0); blit(matGlow, rtSoftA);
+    g.tMap.value = rtSoftA.texture; g.uDir.value.set(0, .022); blit(matGlow, rtSoftB);
+    matFinal.uniforms.tSoft.value = rtSoftB.texture;
+  }
+  blit(matFinal, null);
+}
+
+/* ---------- fur: thin shells whose strands are cut from the 3D grain ---------- */
+const COAT_GLSL = {
+  // Basset tricolour; vMask = white, dark, bare skin, occlusion
+  DOG: `
+  uniform vec3 uTan, uWhite, uDark, uSkin;
+  vec3 coat( vec4 st, vec4 lo, out float bare ) {
+    float r = st.g - .5, n = lo.b - .5;
+    vec3 c = mix( uTan * vec3( .62, .5, .42 ), uTan * 1.22, clamp( .5 + n * 1.3 + r * .5 - vMask.y * .5, 0., 1. ) );
+    c = mix( c, uDark * ( 1. + r * .6 ), smoothstep( -.05, .07, vMask.y + r * .14 + n * .2 ) );
+    float w = smoothstep( -.045, .045, vMask.x + r * .09 + n * .14 );
+    vec4 dot1 = texture( uGrain, vRest * .8 + .11 );
+    float fleck = smoothstep( .62, .80, dot1.r + r * .1 ) * step( .62, dot1.g ) * smoothstep( .45, .6, texture( uGrain, vRest * .37 ).b );
+    c = mix( c, mix( uWhite * ( .93 + r * .12 ), uTan * .8, fleck * .75 ), w );
+    bare = vMask.z;
+    return mix( c, uSkin, bare );
+  }`,
+  // Kittens: per-instance pattern, eyes, nose and mouth are painted from the rest pose
+  KITTEN: `
+  varying vec4 vLook, vState, vCoat; varying vec3 vColA, vColB;
+  vec3 eyeGlow;
+  vec3 coat( vec4 st, vec4 lo, out float bare ) {
+    vec3 p = vRest; float r = st.g - .5, n = lo.b - .5, kind = vCoat.x, seed = vCoat.y;
+    bare = 0.; eyeGlow = vec3( 0. );
+    float ax = abs( p.x );
+    vec3 c = vColA * ( 1. + r * .22 + n * .2 );
+    float pale = smoothstep( .1, -.02, length( ( p - vec3( 0., .62, .28 ) ) * vec3( 1., 1.25, .8 ) ) - .05 + r * .05 );
+    if ( kind < 1.5 ) {                                   // tabby
+      float s = p.y > .55 && p.z > -.12
+        ? sin( p.x * 52. + sin( p.y * 20. ) * .6 ) * smoothstep( .76, .82, p.y ) * smoothstep( .17, .1, ax ) + sin( p.y * 46. + ax * 30. ) * smoothstep( .12, .17, ax ) * step( p.y, .78 )
+        : sin( p.y * 42. + sin( p.x * 9. + seed * 6. ) * 1.3 + p.z * 11. );
+      c = mix( c, vColB, smoothstep( .05, .5, s + r * .7 + n ) * .85 * step( .5, kind ) );
+      pale = max( pale, smoothstep( .05, .16, p.z ) * smoothstep( .13, .05, ax + r * .05 ) * smoothstep( .6, .5, p.y ) * smoothstep( .1, .2, p.y ) );
+      c = mix( c, mix( vColA, vec3( .9, .82, .72 ), .75 ), pale * .9 );
+    } else if ( kind < 2.5 ) {                            // tuxedo
+      float w = max( pale, max( smoothstep( .07, .1, .2 - ax - ( .6 - p.y ) * .1 + r * .06 ) * smoothstep( .06, .13, p.z ) * smoothstep( .6, .55, p.y ), smoothstep( .13, .09, p.y + r * .03 ) * step( -.16, p.z ) ) );
+      w = max( w, smoothstep( .035, .015, ax + r * .02 ) * smoothstep( .2, .26, p.z ) );
+      c = mix( c, vColB, w );
+    } else if ( kind < 3.5 ) {                            // calico
+      float q = texture( uGrain, p * .33 + seed * 7.31 ).b + r * .1, t = texture( uGrain, p * .29 + seed * 3.17 + .4 ).b + r * .1;
+      c = mix( vec3( .88, .84, .78 ), vColA, smoothstep( .5, .54, q ) );
+      c = mix( c, vec3( .035, .028, .025 ), smoothstep( .56, .6, t ) );
+      c = mix( c, vec3( .88, .84, .78 ), pale );
+    } else {                                              // points
+      float m = smoothstep( .17, .04, length( ( p - vec3( 0., .67, .3 ) ) * vec3( 1., .9, 1. ) ) + r * .07 );
+      m = max( m, max( smoothstep( .86, .92, p.y + r * .04 ), max( smoothstep( .14, .03, p.y + r * .04 ), smoothstep( -.28, -.36, p.z + r * .05 ) ) ) );
+      c = mix( c, vColB, m * .92 );
+    }
+    if ( p.y > .5 && p.z > .02 ) {
+      // inner ears
+      vec3 e = vec3( ax - .172, p.y - .895, p.z - .085 );
+      float ear = smoothstep( .062, .035, length( e * vec3( 1.25, .72, .6 ) + vec3( e.y * .35, 0., 0. ) ) ) * smoothstep( .05, .075, p.z );
+      c = mix( c, vec3( .75, .36, .32 ), ear * .8 );
+      if ( p.z > .2 ) {
+        // eyes
+        vec2 q = ( vec2( ax, p.y ) - vec2( .1, .715 ) ) / .066;
+        float side = sign( p.x ), open = clamp( vState.x, 0., 1.3 ), d = length( q * vec2( 1., .96 ) );
+        if ( d < 1.18 ) {
+          float lid = open * sqrt( max( 0., 1.1 - q.x * q.x * .9 ) ), happy = ( .28 - q.x * q.x * .55 ) * ( 1. - open );
+          float y = q.y - happy, edge = lid - abs( y );
+          if ( open > .12 && edge > 0. ) {
+            vec2 g = q - vec2( vLook.w * side, vState.w ) * .22;
+            float a = length( g ), pup = mix( .40, .70, clamp( open - .45, 0., 1. ) );
+            vec3 iris = mix( vec3( .55, .75, .12 ), mix( vec3( .95, .55, .08 ), vec3( .15, .5, .95 ), step( .66, vCoat.z ) ), step( .33, vCoat.z ) );
+            iris *= mix( 1.5, .35, smoothstep( .3, 1., a ) ) * ( .8 + .4 * lo.b );
+            c = mix( vec3( .004 ), iris, smoothstep( pup, pup + .1, a ) );
+            c = mix( c, vec3( .012, .008, .006 ), smoothstep( .84, .98, d ) );
+            c *= .35 + .65 * smoothstep( 0., .5, lid - y );
+            vec2 h = ( q - vec2( -.3 * side, .34 ) ) * vec2( side, 1. );
+            eyeGlow = vec3( 2.6 ) * smoothstep( .27, .2, max( abs( h.x ), abs( h.y ) * .9 ) ) * step( .05, lid - y ) + vec3( .5 ) * smoothstep( .16, .08, length( q - vec2( .32 * side, -.4 ) ) );
+            bare = 1.;
+          } else {
+            float line = smoothstep( .2, .06, abs( edge ) * ( open > .12 ? 1. : 1. ) ) * step( d, 1.08 );
+            c = mix( c, vec3( .02, .012, .01 ), line ); bare = max( bare, line );
+          }
+        }
+        // nose and mouth
+        vec2 m = vec2( ax, p.y - .664 );
+        float nose = smoothstep( .004, -.004, max( abs( p.x ) * 1.1 + ( -m.y ) * .9 - .026, m.y - .012 ) ) * step( .29, p.z );
+        c = mix( c, vec3( .75, .24, .22 ), nose ); bare = max( bare, nose );
+        float mew = vState.y;
+        vec2 o = vec2( p.x, p.y - ( .612 - mew * .012 ) ) / vec2( .030 + mew * .008, .001 + mew * .034 );
+        if ( mew > .04 && dot( o, o ) < 1. ) { c = mix( vec3( .32, .03, .04 ), vec3( .85, .25, .27 ), smoothstep( -.1, -.6, o.y ) ); bare = 1.; }
+        else {
+          float w = abs( p.y - ( .628 - .016 * sin( min( ax / .05, 1. ) * PI ) ) );
+          float l = smoothstep( .0075, .003, w ) * step( ax, .05 ) + smoothstep( .005, .002, ax ) * step( .628, p.y ) * step( p.y, .65 );
+          c = mix( c, vec3( .05, .02, .018 ), clamp( l, 0., 1. ) * .8 );
+        }
+      }
+    }
+    return c;
+  }`,
+};
+
+const FUR_VERT = `
+attribute vec3 aRest;
+attribute vec4 aComb, aMask;
+uniform float uLayers, uLen, uLie, uWet, uLift;
+uniform vec3 uBlow;
+varying vec3 vRest, vN, vT, vP;
+varying vec4 vMask;
+varying float vH;
+#ifdef MORPH
+  attribute vec3 aSmile, aBrow;
+  uniform float uSmile, uBrow, uDrag;
+#endif
+#ifdef KITTEN
+  attribute vec4 iA, iB, iC, iLook, iState, iCoat;
+  attribute vec3 iColA, iColB;
+  attribute vec2 aRig;                       // head weight, tail parameter
+  varying vec4 vLook, vState, vCoat; varying vec3 vColA, vColB;
+  uniform float uTime;
+  mat3 turn( vec3 e ) {
+    vec3 s = sin( e ), c = cos( e );
+    return mat3( c.x, 0., -s.x, 0., 1., 0., s.x, 0., c.x ) * mat3( 1., 0., 0., 0., c.y, s.y, 0., -s.y, c.y ) * mat3( c.z, s.z, 0., -s.z, c.z, 0., 0., 0., 1. );
+  }
+#endif
+void main() {
+  float h = uLayers > 1.5 ? 1. - float( gl_InstanceID % int( uLayers ) ) / uLayers : 0.;
+  vec3 p = position, n = normal, c = aComb.xyz;
+  float len = aComb.w * uLen;
+  #ifdef MORPH
+    p += aSmile * uSmile + aBrow * uBrow;
+    p.y += uDrag * .34 * smoothstep( 1.5, .2, abs( p.x ) ) * smoothstep( -1.2, .5, p.y ) * smoothstep( -.2, .9, p.z );
+  #endif
+  #ifdef KITTEN
+    mat3 R = turn( vec3( iLook.x, iLook.y, iLook.z ) * aRig.x );
+    vec3 neck = vec3( 0., .54, .02 );
+    p = R * ( p - neck ) + neck; n = R * n; c = R * c;
+    float tp = aRig.y, sway = ( sin( uTime * ( 1.6 + iCoat.y ) + iCoat.y * 40. - tp * 2.2 ) * .55 ) * tp;
+    vec3 rump = vec3( 0., .1, -.26 );
+    mat3 T = turn( vec3( sway, 0., sway * .8 ) );
+    p = mix( p, T * ( p - rump ) + rump, step( .001, tp ) ); n = mix( n, T * n, step( .001, tp ) );
+    vLook = iLook; vState = iState; vCoat = iCoat; vColA = iColA; vColB = iColB;
+    vec4 wp = vec4( dot( iA, vec4( p, 1. ) ), dot( iB, vec4( p, 1. ) ), dot( iC, vec4( p, 1. ) ), 1. );
+    mat3 M = transpose( mat3( iA.xyz, iB.xyz, iC.xyz ) );
+    float sc = length( iB.xyz );
+  #else
+    vec4 wp = modelMatrix * vec4( p, 1. );
+    mat3 M = mat3( modelMatrix );
+    float sc = length( M[ 1 ] );
+  #endif
+  vec3 N = normalize( M * n ), C = M * c;
+  C -= N * dot( C, N );
+  C = normalize( C + vec3( 0., -1e-4, 0. ) );
+  float lie = uLie;
+  C = normalize( C + uBlow * ( 1. - uWet ) + vec3( 0., uLift, 0. ) + vec3( 0., -.25, 0. ) );
+  wp.xyz += ( N * h * ( 1. - lie * .42 * h ) + C * h * h * lie * .62 ) * len * sc;
+  vN = N; vT = normalize( N * ( 1. - lie * .62 * h ) + C * ( .25 + 1.1 * h ) * lie );
+  vP = wp.xyz; vRest = aRest; vMask = aMask; vH = len < .004 ? 0. : h;
+  vec4 worldPosition = wp; vec3 transformedNormal = mat3( viewMatrix ) * N;
+  #include <shadowmap_vertex>
+  gl_Position = projectionMatrix * viewMatrix * wp;
+}`;
+
+const FUR_FRAG = `
+uniform float uDens, uWet, uGloss;
+varying vec3 vRest, vN, vT, vP;
+varying vec4 vMask;
+varying float vH;
+COAT
+void main() {
+  vec4 st = texture( uGrain, vRest * uDens );
+  float cover = 1.;
+  if ( vH > 0. ) {
+    float clump = mix( st.r, texture( uGrain, vRest * uDens * .42 ).r, uWet * .6 );
+    float cut = mix( .1, .86, vH ) - ( st.g - .5 ) * .18;
+    cover = ( clump - cut ) / max( fwidth( clump ), .05 ) + .5;
+    if ( cover <= .02 ) discard;
+  }
+  vec4 lo = texture( uGrain, vRest * uDens * .12 + .37 );
+  float bare;
+  vec3 alb = coat( st, lo, bare );
+  vec3 N = normalize( vN ), E = normalize( cameraPosition - vP ), T = normalize( vT );
+  float sh = sunlight(), nl = dot( N, uSunDir ), ne = max( dot( N, E ), 0. );
+  float tl = dot( T, uSunDir ), te = dot( T, E ), sl = sqrt( max( 0., 1. - tl * tl ) ), se = sqrt( max( 0., 1. - te * te ) );
+  float deep = mix( mix( .42, 1.12, smoothstep( 0., .95, vH ) ), 1., bare ) * vMask.w;
+  #ifdef KITTEN
+    deep *= vState.z; alb *= mix( .55, 1., vState.z );
+  #endif
+  alb *= mix( 1., .74, uWet * ( 1. - bare ) );
+  float diff = clamp( ( nl + .28 ) / 1.28, 0., 1. ) * mix( 1., sl, .45 * ( 1. - bare ) );
+  float cone = max( sl * se - tl * te, 0. );
+  vec3 sheen = ( vec3( .055 ) * pow( cone, 70. ) + alb * .35 * pow( cone, 14. ) ) * clamp( nl + .2, 0., 1. ) * ( uGloss + uWet * 3. ) * ( 1. - bare );
+  vec3 c = uSunCol * sh * ( alb * diff * ( .35 + .65 * deep ) + sheen * deep ) + ambient( N ) * alb * deep;
+  float rim = pow( 1. - ne, 3. );
+  c += ( alb * .6 + .04 ) * rim * vH * ( ambient( -E ) * .5 + uSunCol * .22 * sh * smoothstep( -.3, .6, dot( uSunDir, -E ) + .35 ) );
+  #ifdef KITTEN
+    c += eyeGlow;
+    if ( bare > .5 ) c += mirror( reflect( -E, N ) ) * .05;
+  #endif
+  gl_FragColor = vec4( c, clamp( cover, 0., 1. ) );
+}`;
+
+const DOG_COAT = { uTan: { value: lin('#8f4e28') }, uWhite: { value: lin('#f3e9dc') }, uDark: { value: lin('#2c1c14') }, uSkin: { value: lin('#3a211c') } };
+
+const furSets = [];
+function furMaterials(kind, { layers = 14, len = 1, lie = 1, dens = 9, gloss = 1, defines = {}, uniforms = {} } = {}) {
+  const shared = {
+    uLen: { value: len }, uLie: { value: lie }, uDens: { value: dens }, uGloss: { value: gloss },
+    uWet: { value: 0 }, uLift: { value: 0 }, uBlow: { value: V() }, ...(kind === 'DOG' ? DOG_COAT : {}), ...uniforms,
+  };
+  const make = (n, extra) => lit({
+    uniforms: { ...shared, uLayers: { value: n } }, defines: { [kind]: 1, LITE_SHADOW: 1, ...defines },
+    vertexShader: FUR_VERT, fragmentShader: FUR_FRAG.replace('COAT', COAT_GLSL[kind]), ...extra,
+  });
+  const set = { skin: make(1, {}), shell: make(layers, { alphaToCoverage: true }), uniforms: shared, layers, full: layers, users: [] };
+  furSets.push(set);
+  return set;
+}
+// Thinner fur for slower machines: every shell mesh follows its material's layer count.
+function furQuality(q, sets = furSets) {
+  for (const s of sets) { const n = max(4, Math.round(s.full * q)); if (n === s.layers) continue; s.layers = n; s.shell.uniforms.uLayers.value = s.layers; for (const u of s.users) u(s.layers); }
+}
+
+// A furry body = opaque skin (casts the shadow) + instanced shells drawn from the tips inwards.
+function furry(geo, mats) {
+  if (!geo.attributes.aRest) geo.setAttribute('aRest', geo.attributes.position);
+  const shells = new THREE.InstancedBufferGeometry();
+  for (const k in geo.attributes) shells.setAttribute(k, geo.attributes[k]);
+  shells.setIndex(geo.index);
+  shells.instanceCount = mats.layers; mats.users.push(n => { shells.instanceCount = n; });
+  const skin = new Mesh(geo, mats.skin), fur = new Mesh(shells, mats.shell), g = new Group();
+  skin.castShadow = skin.receiveShadow = fur.receiveShadow = true;
+  fur.frustumCulled = skin.frustumCulled = false;
+  g.add(skin, fur);
+  return g;
+}
+
+/* ---------- flexible straps: ears, tongues, tails, flying tissue ---------- */
+class Strap {
+  // size(v) -> [half width, half thickness]; fold(u, v) -> offset along the strap's face normal
+  constructor(nu, nv, size, fold = () => 0, color = () => [-1, -1, 0, 1], hair = () => 0) {
+    Object.assign(this, { nu, nv, size, fold });
+    const N = (nu + 1) * (nv + 1), geo = this.geo = new THREE.BufferGeometry(), I = [];
+    const attr = (k, n) => { const a = new THREE.BufferAttribute(new Float32Array(N * n), n); geo.setAttribute(k, a); return a.array; };
+    this.p = attr('position', 3); this.n = attr('normal', 3); this.c = attr('aComb', 4);
+    const rest = attr('aRest', 3), mask = attr('aMask', 4), uv = attr('uv', 2);
+    for (let j = 0; j <= nv; j++) for (let i = 0; i <= nu; i++) {
+      const o = j * (nu + 1) + i, v = j / nv, a = i / nu * TAU, [w, t] = size(v);
+      rest.set([cos(a) * w + .31, -v * 3, sin(a) * max(t, .03) * 1.7], o * 3);
+      mask.set(color(cos(a), v, sin(a)), o * 4);
+      uv.set([i / nu, v], o * 2);
+      this.c[o * 4 + 3] = hair(cos(a), v, sin(a));
+      if (j < nv && i < nu) { const b = o + nu + 1; I.push(o, o + 1, b, o + 1, b + 1, b); }
+    }
+    geo.setIndex(I);
+    for (const k of ['position', 'normal', 'aComb']) geo.attributes[k].setUsage(THREE.DynamicDrawUsage);
+  }
+  // pts: spine points; side: width direction at the root; twist: extra roll towards the tip
+  bend(pts, side, twist = 0, scale = 1) {
+    const { nu, nv, p, n, c } = this, K = pts.length - 1, T = Strap.T, S = Strap.S.copy(side), B = Strap.B, C = Strap.C, D = Strap.D;
+    for (let j = 0; j <= nv; j++) {
+      const v = j / nv, f = min(v * K, K - 1e-4), k = floor(f), t = f - k;
+      const a = pts[max(k - 1, 0)], b = pts[k], d = pts[k + 1], e = pts[min(k + 2, K)], t2 = t * t, t3 = t2 * t;
+      const w0 = -.5 * t3 + t2 - .5 * t, w1 = 1.5 * t3 - 2.5 * t2 + 1, w2 = -1.5 * t3 + 2 * t2 + .5 * t, w3 = .5 * t3 - .5 * t2;
+      const d0 = -1.5 * t2 + 2 * t - .5, d1 = 4.5 * t2 - 5 * t, d2 = -4.5 * t2 + 4 * t + .5, d3 = 1.5 * t2 - t;
+      C.set(a.x * w0 + b.x * w1 + d.x * w2 + e.x * w3, a.y * w0 + b.y * w1 + d.y * w2 + e.y * w3, a.z * w0 + b.z * w1 + d.z * w2 + e.z * w3);
+      T.set(a.x * d0 + b.x * d1 + d.x * d2 + e.x * d3, a.y * d0 + b.y * d1 + d.y * d2 + e.y * d3, a.z * d0 + b.z * d1 + d.z * d2 + e.z * d3).normalize();
+      S.addScaledVector(T, -S.dot(T)).normalize();
+      B.crossVectors(T, S);
+      const [w, th] = this.size(v), ca = cos(twist * v), sa = sin(twist * v);
+      const sx = S.x * ca + B.x * sa, sy = S.y * ca + B.y * sa, sz = S.z * ca + B.z * sa;
+      const bx = B.x * ca - S.x * sa, by = B.y * ca - S.y * sa, bz = B.z * ca - S.z * sa;
+      for (let i = 0; i <= nu; i++) {
+        const q = i / nu * TAU, u = cos(q), o = (j * (nu + 1) + i) * 3, x = u * w * scale, z = (sin(q) * th + this.fold(u, v)) * scale;
+        p[o] = C.x + sx * x + bx * z; p[o + 1] = C.y + sy * x + by * z; p[o + 2] = C.z + sz * x + bz * z;
+        const r = o / 3 * 4; c[r] = T.x; c[r + 1] = T.y; c[r + 2] = T.z;
+      }
+    }
+    n.fill(0);
+    const I = this.geo.index.array;
+    for (let i = 0; i < I.length; i += 3) {
+      const a = I[i] * 3, b = I[i + 1] * 3, d = I[i + 2] * 3;
+      const x1 = p[b] - p[a], y1 = p[b + 1] - p[a + 1], z1 = p[b + 2] - p[a + 2], x2 = p[d] - p[a], y2 = p[d + 1] - p[a + 1], z2 = p[d + 2] - p[a + 2];
+      const X = y1 * z2 - z1 * y2, Y = z1 * x2 - x1 * z2, Z = x1 * y2 - y1 * x2;
+      for (const q of [a, b, d]) { n[q] += X; n[q + 1] += Y; n[q + 2] += Z; }
+    }
+    for (let j = 0; j <= nv; j++) {                       // weld the seam
+      const a = j * (nu + 1) * 3, b = a + nu * 3;
+      for (let q = 0; q < 3; q++) n[a + q] = n[b + q] = n[a + q] + n[b + q];
+    }
+    for (let i = 0; i < n.length; i += 3) { const l = sqrt(n[i] ** 2 + n[i + 1] ** 2 + n[i + 2] ** 2) || 1; n[i] /= l; n[i + 1] /= l; n[i + 2] /= l; }
+    for (const k of ['position', 'normal', 'aComb']) this.geo.attributes[k].needsUpdate = true;
+  }
+}
+Strap.T = V(); Strap.S = V(); Strap.B = V(); Strap.C = V(); Strap.D = V();
+
+/* ---------- the basset hound ---------- */
+const EYE = { x: .452, y: .27, z: .47, r: .385 };
+const browShape = tilted(.37, .74, .55, .29, .11, .20, 0, .35, -.66);
+const bagShape = tilted(.50, -.16, .70, .27, .10, .16, .3, .35, -.16);
+const wrinkles = (x, y, z) => .026 * (1 - 1.6 * abs(sin(y * 11.5 + cos(x * 4.6) * 1.5)) ** .6) * ease(.72, .86, y) * ease(1.22, 1.08, y) * ease(.0, .3, z) * ease(.62, .2, abs(x));
+function headShape(x, y, z) {
+  const X = abs(x);
+  let d = ell(x, y, z, 0, .38, -.22, .84, .82, .92);
+  d = smin(d, ell(x, y, z, 0, .78, -.35, .46, .38, .55), .3);
+  d = smin(d, ell(X, y, z, .50, -.16, .14, .36, .54, .52), .3);               // cheeks
+  d = smin(d, cap(x, y, z, 0, -.3, -.45, 0, -1.15, -.75, .55, .62), .3);      // neck
+  d = smin(d, ell(X, y, z, .70, .14, .22, .22, .40, .34), .2);                // temples wrap the outer corner of the eye
+  d = smin(d, browShape(X, y, z), .2);
+  d = smin(d, cap(x, y, z, 0, .12, .48, 0, -.17, 1.32, .33, .25), .24);       // bridge of the nose
+  d = smin(d, ell(X, y, z, .27, -.50, 1.04, .29, .40, .45), .15);             // front flews
+  d = smin(d, ell(X, y, z, .43, -.60, .58, .27, .46, .46), .2);               // hanging lips
+  d = smin(d, bagShape(X, y, z), .09);
+  d = smax(d, -cap(x, y, z, 0, -.36, 1.60, 0, -.95, 1.50, .03, .05), .07);    // split under the nose
+  d = smax(d, -ell(x, y, z, 0, -.90, .72, .27, .40, .62), .1);                // room for the jaw
+  d = smax(d, -ball(X, y, z, EYE.x, EYE.y, EYE.z, EYE.r + .03), .06);
+  return d + wrinkles(x, y, z);
+}
+const jawShape = (x, y, z) => {
+  let d = smin(cap(x, y, z, 0, -.84, .05, 0, -.87, 1.06, .30, .20), ell(x, y, z, 0, -.90, .95, .24, .15, .25), .1);
+  return smax(d, -ell(x, y, z, 0, -.66, .74, .19, .15, .56), .07);
+};
+const noseShape = (x, y, z) => {
+  const X = abs(x);
+  let d = smin(ell(x, y, z, 0, 0, 0, .245, .165, .16), ell(X, y, z, .14, -.02, .01, .13, .13, .14), .08);
+  d = smin(d, ell(x, y, z, 0, -.13, .02, .09, .12, .10), .08);
+  d = smax(d, -ell(X, y, z, .105, -.028, .15, .052, .046, .10), .035);
+  d = smax(d, -cap(X, y, z, .14, -.045, .13, .235, -.07, .04, .020, .012), .03);
+  return smax(d, -cap(x, y, z, 0, -.03, .185, 0, -.25, .15, .011, .018), .03);
+};
+const pawShape = (x, y, z) => {
+  let d = ell(x, y, z, 0, 0, 0, .27, .18, .30);
+  for (let i = 0; i < 4; i++) {
+    const a = (i - 1.5) * .31;
+    d = smin(d, ell(x, y, z, sin(a) * .40, -.035, cos(a) * .36 - .07, .088, .115, .15), .035);
+  }
+  d = smin(d, cap(x, y, z, 0, .03, -.1, 0, .05, -2.3, .20, .33), .14);
+  return d + .012 * sin(z * 20 + x * 6) * ease(-.25, -.5, z) * ease(-1.7, -1.1, z);        // loose basset skin
+};
+const bodyShape = (x, y, z) => {
+  const X = abs(x);
+  let d = smin(ell(x, y, z, 0, -1.95, -.80, .98, 1.15, .84), cap(x, y, z, 0, -.5, -.6, 0, -1.5, -.75, .60, .80), .35);
+  d = smin(d, cap(x, y, z, 0, -1.0, -.12, 0, -1.75, -.05, .24, .36), .3);
+  d = smin(d, ell(x, y, z, 0, -3.1, -.95, 1.12, 1.05, 1.05), .5);
+  d = smin(d, ell(X, y, z, .84, -3.55, -.55, .52, .62, .85), .3);
+  d = smin(d, ell(X, y, z, .98, -4.03, .28, .27, .19, .40), .14);
+  for (let i = 0; i < 3; i++) d = smin(d, ell(X, y, z, .80 + i * .17, -4.06, .62 - abs(i - 1) * .04, .09, .12, .13), .04);
+  return d;
+};
+const occlude = f => (x, y, z, a, b, c) => {
+  let o = 0;
+  for (const [r, w] of [[.08, .3], [.2, .4], [.42, .3]]) o += w * clamp(f(x + a * r, y + b * r, z + c * r) / r);
+  return .3 + .7 * o;
+};
+
+function makeDog() {
+  const dog = new Group(), head = new Group(), ao = occlude(headShape);
+  dog.add(head);
+  const near = (x, y, z, cx, cy, cz, r) => // soft brush
+     exp(-((abs(x) - cx) ** 2 + (y - cy) ** 2 + (z - cz) ** 2) / (r * r));
+
+  /* head */
+  const g = sculpt(headShape, [-1.1, -1.55, -1.5, 1.1, 1.45, 1.72], .043);
+  paint(g, 'aComb', 4, (x, y, z) => {
+    const r = sqrt(x * x + (y + .12) ** 2 + (z - 1.62) ** 2), e = ball(abs(x), y, z, EYE.x, EYE.y, EYE.z, EYE.r);
+    const down = .55 * ease(.1, -.5, y);
+    return [x / r, (y + .12) / r * (1 - down) - down, (z - 1.62) / r, .066 * ease(.02, .1, e) * ease(.1, .5, r) * (1 + .5 * ease(-.5, -1, y) * ease(.4, 0, z) + .55 * ease(.95, 1.3, y))];
+  });
+  paint(g, 'aMask', 4, (x, y, z, a, b, c) => {
+    const X = abs(x), e = ball(X, y, z, EYE.x, EYE.y, EYE.z, EYE.r);
+    const blaze = .075 + .10 * ease(.35, 1.1, y) + .10 * ease(.55, 1, z) - X, muzzle = (z - .86 - X * .16) * .8 + .1 * ease(-.1, -.7, y);
+    const throat = ease(.5, .2, X) * ease(-.55, -.9, y) * .4 - .12;
+    const lip = ease(-.80, -.93, y) * ease(.1, .3, z) * ease(-.1, -.5, b);
+    return [max(blaze, muzzle, throat), (-.62 - z) * .7, max(ease(.05, .02, e), lip * .85), ao(x, y, z, a, b, c)];
+  });
+  paint(g, 'aSmile', 3, (x, y, z) => {
+    const s = Math.sign(x), l = near(x, y, z, .50, -.68, .52, .40), f = near(x, y, z, .28, -.78, 1.02, .42), k = near(x, y, z, .56, -.10, .55, .3);
+    return [s * (l * .17 + f * .15 + k * .04), l * .34 + f * .25 + k * .12, -l * .05 - f * .07 + k * .04];
+  });
+  paint(g, 'aBrow', 3, (x, y, z) => { const b = near(x, y, z, .32, .72, .62, .30); return [0, b * .17, b * .02]; });
+  const morph = { uSmile: { value: 0 }, uBrow: { value: 0 }, uDrag: { value: 0 } };
+  const fur = furMaterials('DOG', { layers: 13, lie: 1.25, dens: 8.5, defines: { MORPH: 1 }, uniforms: morph });
+  head.add(furry(g, fur));
+
+  /* smaller furry pieces share one material set */
+  const short = furMaterials('DOG', { layers: 9, lie: 1.25, dens: 8.5 });
+  const whiteTop = (x, y, z, a, b, c) => [1, -1, 0, 1];
+
+  /* lower jaw, mouth, tongue */
+  const jaw = new Group(), jawPivot = V(0, -.5, -.02);
+  const jg = sculpt(jawShape, [-.45, -1.2, -.35, .45, -.5, 1.35], .034), jao = occlude(jawShape);
+  const inMouth = (x, y, z, b) => ease(.2, .6, b) * ease(-.86, -.78, y) * ease(.235, .2, abs(x));
+  paint(jg, 'aComb', 4, (x, y, z, a, b) => [0, -.3, -1, .05 * (1 - inMouth(x, y, z, b))]);
+  paint(jg, 'aMask', 4, (x, y, z, a, b, c) => [1, -1, inMouth(x, y, z, b), jao(x, y, z, a, b, c)]);
+  jg.translate(-jawPivot.x, -jawPivot.y, -jawPivot.z);
+  jaw.position.copy(jawPivot);
+  jaw.add(furry(jg, short));
+  const wet = new THREE.MeshPhysicalMaterial({ color: '#d8596a', roughness: .42, clearcoat: .7, clearcoatRoughness: .25, sheen: .5, sheenColor: lin('#ff8a90') });
+  const tongue = new Strap(18, 22, v => { const w = .145 + .05 * ease(0, .7, v); return [w * sqrt(max(0, 1 - clamp((v - .68) / .32) ** 2.2)) + .004, .038 * (1 - v * .35) + .002]; },
+    (u, v) => -.035 * exp(-u * u * 18) * (1 - v) + .02 * u * u);
+  const tongueMesh = new Mesh(tongue.geo, wet);
+  tongueMesh.castShadow = tongueMesh.receiveShadow = true; tongueMesh.frustumCulled = false;
+  jaw.add(tongueMesh);
+  const gullet = new Mesh(new THREE.SphereGeometry(1, 24, 16), new THREE.MeshStandardMaterial({ color: '#4a1418', roughness: .6, side: THREE.BackSide }));
+  gullet.scale.set(.25, .30, .55); gullet.position.set(0, -.72, .55);
+  head.add(jaw, gullet);
+
+  /* nose */
+  const leather = new THREE.MeshPhysicalMaterial({ color: '#15100f', roughness: .5, clearcoat: .8, clearcoatRoughness: .3 });
+  leather.onBeforeCompile = s => {
+    s.uniforms.uGrain = U.uGrain;
+    s.vertexShader = s.vertexShader.replace('#include <common>', '#include <common>\nvarying vec3 vR;').replace('#include <begin_vertex>', '#include <begin_vertex>\nvR = position;');
+    s.fragmentShader = s.fragmentShader.replace('#include <common>', '#include <common>\nprecision highp sampler3D;\nuniform sampler3D uGrain; varying vec3 vR;')
+      .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
+      float hg = texture( uGrain, vR * 4.2 ).a; vec3 dpx = dFdx( - vViewPosition ), dpy = dFdy( - vViewPosition );
+      vec3 r1 = cross( dpy, normal ), r2 = cross( normal, dpx ); float dt = dot( dpx, r1 );
+      normal = normalize( abs( dt ) * normal - sign( dt ) * ( dFdx( hg ) * r1 + dFdy( hg ) * r2 ) * .0045 * smoothstep( .05, .008, fwidth( vR.x ) ) );`);
+  };
+  const nose = new Mesh(sculpt(noseShape, [-.34, -.32, -.24, .34, .24, .26], .017), leather);
+  nose.position.set(0, -.155, 1.52); nose.rotation.x = -.12; nose.castShadow = nose.receiveShadow = true;
+  head.add(nose);
+
+  /* eyes */
+  const eyeUniforms = { uPupil: { value: .46 }, uLid: { value: .6 }, uWell: { value: 1 } };
+  const eyeMat = lit({
+    uniforms: eyeUniforms,
+    vertexShader: `varying vec3 vL, vE, vN, vP, vH;
+      void main() { vL = position; vec4 worldPosition = modelMatrix * vec4( position, 1. ); vP = worldPosition.xyz; vN = normalize( mat3( modelMatrix ) * position );
+      vE = transpose( mat3( modelMatrix ) ) * ( cameraPosition - vP ); vec3 transformedNormal = mat3( viewMatrix ) * vN;
+      #include <shadowmap_vertex>
+      gl_Position = projectionMatrix * viewMatrix * worldPosition; }`,
+    fragmentShader: `varying vec3 vL, vE, vN, vP; uniform float uPupil, uWell;
+      void main() {
+        vec3 d = normalize( vL ), e = normalize( vE ), N = normalize( vN ), E = normalize( cameraPosition - vP );
+        const float ri = .84; float zi = .54;
+        vec3 r = refract( - e, d, .76 );
+        vec2 q = d.xy + r.xy * ( d.z > zi ? ( zi - d.z ) / min( r.z, - .05 ) : 0. );
+        float a = length( q ) / ri, th = atan( q.y, q.x );
+        float fib = texture( uGrain, vec3( cos( th ) * 1.7, sin( th ) * 1.7, a * .35 ) ).b * .6 + texture( uGrain, vec3( cos( th ) * 5., sin( th ) * 5., a * .5 ) ).b * .4;
+        vec3 iris = mix( vec3( .195, .062, .014 ), vec3( .034, .010, .004 ), smoothstep( .45, .98, a ) ) * ( .35 + fib * 1.3 );
+        iris *= 1. + 1.3 * smoothstep( .3, -.9, dot( normalize( q + 1e-4 ), normalize( vec2( dot( uSunDir, uWinX ), .9 ) ) ) ) * smoothstep( .95, .6, a );
+        iris = mix( iris, vec3( .003, .002, .002 ), 1. - smoothstep( uPupil, uPupil + .09, a ) );
+        float vein = smoothstep( .62, .8, texture( uGrain, d * vec3( .9, 2.6, 1. ) + .2 ).b ) * smoothstep( .9, .4, d.z );
+        vec3 white = mix( vec3( .82, .77, .72 ), vec3( .66, .30, .24 ), vein * .35 + smoothstep( .55, .05, d.z ) * .4 );
+        vec3 alb = mix( iris, white, smoothstep( .93, 1.04, a ) );
+        alb *= mix( 1., .35, smoothstep( .14, .0, abs( a - .99 ) ) );
+        float sh = sunlight(), nl = clamp( ( dot( N, uSunDir ) + .2 ) / 1.2, 0., 1. );
+        float lidShade = mix( .32, 1., smoothstep( -.1, .75, - N.y + .62 ) );
+        vec3 c = alb * ( uSunCol * sh * nl + ambient( N ) ) * lidShade;
+        vec3 wob = N + ( texture( uGrain, d * .8 + vec3( 0., uTime * .05, 0. ) ).b - .5 ) * .05 * uWell;
+        float f = .05 + .95 * pow( 1. - max( dot( N, E ), 0. ), 5. );
+        c += mirror( reflect( - E, normalize( wob ) ) ) * f * 5. * mix( .5, 1., sh );
+        vec3 R2 = reflect( - E, N );                          // a second, softer sparkle low in the eye
+        c += vec3( 1., .97, .9 ) * .85 * smoothstep( .972, .990, dot( R2, normalize( uWinX * .58 - uWinY * .62 + uSunDir * .62 ) ) ) * sh;
+        gl_FragColor = vec4( c, 1. );
+      }`,
+  });
+  const eyeGeo = new THREE.SphereGeometry(EYE.r, 48, 32), dome = new THREE.SphereGeometry(1, 40, 14, 0, TAU, 0, PI / 2);
+  const lidGeo = flip => {
+    const q = dome.clone(); if (flip) q.rotateX(PI);
+    q.scale(EYE.r + .044, EYE.r + .044, EYE.r + .044);
+    paint(q, 'aComb', 4, (x, y, z) => [x * .6, flip ? -1 : 1, 0, .034 * ease(0, .05, abs(y))]);
+    paint(q, 'aMask', 4, (x, y, z) => [-.35, -.25 + (flip ? .0 : .05), ease(.03, .005, abs(y)), flip ? .8 : .95]);
+    return q;
+  };
+  const rimMat = new THREE.MeshPhysicalMaterial({ color: '#2a1512', roughness: .35, clearcoat: .6 });
+  const hawMat = new THREE.MeshPhysicalMaterial({ color: '#8f4640', roughness: .34, clearcoat: 1, clearcoatRoughness: .12 });
+  const rimGeo = new THREE.TorusGeometry(EYE.r + .024, .016, 8, 56).rotateX(PI / 2), up = lidGeo(false), low = lidGeo(true);
+  const hawGeo = dome.clone().rotateX(PI).scale(EYE.r + .016, EYE.r + .016, EYE.r + .016);
+  const eyes = [-1, 1].map(s => {
+    const o = new Group(); o.position.set(s * EYE.x, EYE.y, EYE.z); head.add(o);
+    const eyeball = new Mesh(eyeGeo, eyeMat), top = new Group(), bot = new Group(), haw = new Mesh(hawGeo, hawMat);
+    eyeball.receiveShadow = true;
+    const rim = new Mesh(rimGeo, rimMat), rim2 = new Mesh(rimGeo, hawMat);
+    top.add(furry(up, short), rim); bot.add(furry(low, short), rim2);
+    for (const m of [rim, rim2, haw]) m.receiveShadow = true;
+    o.add(eyeball, top, bot, haw);
+    return { s, o, ball: eyeball, top, bot, haw };
+  });
+
+  /* ears: a chain of damped springs pulled towards a pose, skinned as a folded strap */
+  const EAR = 9, earLen = 3.15;
+  const ear = { pinch: 0, at: .42 };
+  const earSize = v => {
+    const w = (.30 + .15 * ease(.15, .6, v)) * (1 - ear.pinch * .86 * exp(-(((v - ear.at) / .17) ** 2))), end = sqrt(max(0, 1 - ease(.70, 1, v) ** 2.2));
+    return [w * end + .004, (.055 - .02 * v) * (.35 + .65 * end)];
+  };
+  const ears = [-1, 1].map(s => {
+    const strap = new Strap(26, 34, earSize,
+      (u, v) => .20 * (u * u - .4) * ease(0, .3, v) + .075 * sin(u * 4.6 + v * 5.5 + s) * ease(.1, .5, v) * ease(1, .8, v),
+      (u, v, t) => [-.6, -.34, t < -.1 ? .10 : 0, (.85 + .15 * abs(u)) * (1 - .25 * ease(.2, 1, v))], () => .055);
+    const mesh = furry(strap.geo, short);
+    dog.add(mesh);
+    return { s, strap, x: Array.from({ length: EAR }, () => V()), v: Array.from({ length: EAR }, () => V()), goal: Array.from({ length: EAR }, () => V()), side: V(), mesh, fresh: true };
+  });
+
+  /* paws and body */
+  const pg = sculpt(pawShape, [-.48, -.36, -2.75, .48, .5, .62], .045), pao = occlude(pawShape);
+  paint(pg, 'aComb', 4, (x, y, z) => [x * .3, -.25, .9, .055 * ease(.5, .3, z)]);
+  paint(pg, 'aMask', 4, (x, y, z, a, b, c) => [(z + 1.05) * .5 + .1, -1, ease(-.12, -.17, y) * ease(-.3, -.1, z) * .9, pao(x, y, z, a, b, c)]);
+  const claw = new THREE.ConeGeometry(.028, .11, 8).rotateX(PI / 2 + .35), horn = new THREE.MeshStandardMaterial({ color: '#2b2320', roughness: .4 });
+  const paws = [-1, 1].map(s => {
+    const o = new Group();
+    o.add(furry(pg, short));
+    for (let i = 0; i < 4; i++) { const a = (i - 1.5) * .31, m = new Mesh(claw, horn); m.position.set(sin(a) * .5, -.06, cos(a) * .52 - .07); m.rotation.y = a; o.add(m); }
+    dog.add(o);
+    const sleeve = new Strap(14, 10, v => [.36 - .06 * v, .34 - .06 * v], undefined, () => [-.5, -1, 0, .9], () => .07), sm = furry(sleeve.geo, short);
+    dog.add(sm);
+    return { s, o, sleeve, sm, pts: [V(), V(), V()], at: V(s * .95, -2.5, 1), elbow: V(s * 1.3, -2.9, -1) };
+  });
+  const bg = sculpt(bodyShape, [-1.6, -4.35, -2.2, 1.6, .2, 1.0], .075), bao = occlude(bodyShape);
+  paint(bg, 'aComb', 4, (x, y, z) => [x * .15, -1, -.25, .085]);
+  paint(bg, 'aMask', 4, (x, y, z, a, b, c) => [max(.52 - abs(x) + .5 * ease(0, .3, z) - .5 * ease(-.1, -.7, z), (-3.7 - y) * .6), (-.95 - z) * .5, 0, bao(x, y, z, a, b, c)]);
+  const body = new Group(), coat = furMaterials('DOG', { layers: 9, lie: 1.1, dens: 6 });
+  body.add(furry(bg, coat));
+  const tail = new Strap(10, 16, v => [.13 * (1 - v * .7) + .004, .13 * (1 - v * .7) + .004], undefined, (u, v) => [(v - .72) * .6, .1 - v * .6, 0, 1], (u, v) => .1);
+  const tailMesh = furry(tail.geo, coat); dog.add(tailMesh, body);
+
+  /* tears */
+  const drop = new THREE.LatheGeometry(Array.from({ length: 22 }, (_, i) => {
+    const a = i / 21 * PI, k = (1 - cos(a)) / 2;
+    return new THREE.Vector2(sin(a) * (1 - .64 * k ** 1.7) * .19, -cos(a) * .19 + k * k * .13);
+  }), 28);
+  const waterMat = lit({
+    transparent: true, uniforms: { uTint: { value: lin('#b5692f') } },
+    vertexShader: `varying vec3 vN, vP; varying float vY;
+      void main() { vec4 worldPosition = modelMatrix * vec4( position, 1. ); vP = worldPosition.xyz; vN = normalize( mat3( modelMatrix ) * normal ); vY = position.y / .19;
+      vec3 transformedNormal = mat3( viewMatrix ) * vN;
+      #include <shadowmap_vertex>
+      gl_Position = projectionMatrix * viewMatrix * worldPosition; }`,
+    fragmentShader: `varying vec3 vN, vP; varying float vY; uniform vec3 uTint;
+      void main() {
+        vec3 N = normalize( vN ), E = normalize( cameraPosition - vP ); float ne = max( dot( N, E ), 0. ), f = .04 + .96 * pow( 1. - ne, 4. );
+        vec3 through = refract( - E, N, .75 );
+        float focus = pow( max( dot( normalize( through * vec3( 1., 1., .4 ) ), - uSunDir * vec3( 1., 1., .2 ) ), 0. ), 3. );
+        float edge = pow( 1. - ne, 1.8 ), glow = focus * .9 + .5 * smoothstep( -.1, -1.1, vY ) * smoothstep( .9, .4, ne );
+        vec3 c = mix( uTint * .35, vec3( .50, .78, 1. ), .35 + .5 * smoothstep( .6, -.8, vY ) ) * ( .25 + .75 * smoothstep( 1.2, -.7, vY ) );
+        c = mix( c, vec3( .78, .93, 1.05 ), edge * .75 ) + vec3( 1., 1.05, 1.05 ) * glow * 1.1;
+        vec3 spark = mirror( reflect( - E, N ) ) * ( .05 + .95 * f ) * 4.5;
+        gl_FragColor = vec4( c + spark, clamp( .34 + edge * .6 + glow * .5 + spark.g * .6, 0., 1. ) );
+      }`,
+  });
+  const tears = [-1, 1].map(s => { const m = new Mesh(drop, waterMat); m.castShadow = true; m.renderOrder = 3; head.add(m); return m; });
+
+  /* whiskers */
+  const wg = [], r = rng(3);
+  for (let i = 0; i < 26; i++) {
+    const s = i % 2 ? 1 : -1, y = -.28 - r() * .36, z = .95 + r() * .35, len = .28 + r() * .3;
+    wg.push(s * .5, y, z, s * (.5 + len * .9), y - .08 - r() * .16, z + .08, s * .5, y + .006, z);
+  }
+  const whiskers = new Mesh(new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(wg, 3)),
+    new THREE.MeshBasicMaterial({ color: '#efe6d8', side: THREE.DoubleSide, transparent: true, opacity: .55 }));
+  head.add(whiskers);
+
+  const face = { sad: 1, smile: 0, brow: 0, open: 1, wide: 0, squint: 0, jaw: 0, tongue: 0, lookX: 0, lookY: 0, pupil: .52, tears: [.1, .25], tearSize: [1, 1], pant: 0 };
+  const tmp = V(), tmp2 = V(), tp = Array.from({ length: 7 }, () => V()), tq = Array.from({ length: 7 }, () => V());
+
+  // Slides a tear down the sculpted cheek: k = 0 at the lid, 1 near the jowl.
+  function placeTear(i, k, sz) {
+    const s = i ? 1 : -1, m = tears[i], x = .47 + .12 * k, y = -.20 - .56 * k;
+    m.visible = sz > .01;
+    if (!m.visible) return;
+    let z = 1.3;
+    for (let q = 0; q < 14; q++) z -= headShape(x, y, z) * .8;
+    const e = .02, nx = headShape(x + e, y, z) - headShape(x - e, y, z), ny = headShape(x, y + e, z) - headShape(x, y - e, z), nz = headShape(x, y, z + e) - headShape(x, y, z - e);
+    tmp.set(s * nx, ny, nz).normalize();
+    m.position.set(s * x, y, z).addScaledVector(tmp, .055 * sz);
+    m.scale.set(sz * (1 + .1 * k), sz * (1 + .22 * k), sz * .8);
+    m.rotation.set(-.15 - tmp.y * .8, tmp.x * .8, 0);
+  }
+
+  function update(t, dt) {
+    const f = face;
+    morph.uSmile.value = f.smile; morph.uBrow.value = f.brow;
+    eyeUniforms.uPupil.value = f.pupil; eyeUniforms.uWell.value = f.sad;
+    for (const e of eyes) {
+      const lid = lerp(.78 - .04 * f.sad + .32 * f.wide + .27 * f.smile, -.62, 1 - f.open), lowLid = lerp(.68 + .04 * f.sad - .44 * f.squint, .18, (1 - f.open) * .5);
+      e.ball.rotation.set(-f.lookY, f.lookX, 0, 'YXZ');
+      e.top.rotation.set(0, 0, 0); e.top.rotateZ(-e.s * (.56 * f.sad - .30 * f.smile)); e.top.rotateY(e.s * .25); e.top.rotateX(-lid);
+      e.bot.rotation.set(0, 0, 0); e.bot.rotateZ(-e.s * (.24 * f.sad - .22 * f.smile)); e.bot.rotateX(lowLid);
+      e.haw.rotation.copy(e.bot.rotation); e.haw.rotateX(-.10 - .07 * f.sad);
+    }
+    jaw.rotation.x = f.jaw * .42;
+    const q = f.tongue, bob = sin(t * 17) * .05 * f.pant;
+    tp[0].set(0, -.20, .1); tp[1].set(0, -.17 + bob * .2, .45); tp[2].set(0, -.155 + bob * .5, .8); tp[3].set(.01, -.17 + bob, lerp(.95, 1.16, q));
+    tp[4].set(.03, lerp(-.18, -.27, q) + bob, lerp(1.0, 1.31, q)); tp[5].set(.05, lerp(-.19, -.43, q) + bob * 1.6, lerp(1.04, 1.37, q)); tp[6].set(.06, lerp(-.2, -.60, q) + bob * 2, lerp(1.08, 1.36, q));
+    tongue.bend(tp, tmp.set(1, 0, 0));
+    tongueMesh.visible = f.jaw > .12;
+    for (let i = 0; i < 2; i++) placeTear(i, f.tears[i], f.tearSize[i]);
+  }
+
+  // pose(s, k, out): goal of ear node k (0 root .. 1 tip) in head space; stiff: how firmly it is held.
+  function moveEars(dt, pose, stiff, wind) {
+    head.updateWorldMatrix(true, false);
+    const inv = Strap.M || (Strap.M = new Matrix4()); inv.copy(dog.matrixWorld).invert().multiply(head.matrixWorld);
+    for (const e of ears) {
+      for (let i = 0; i < EAR; i++) pose(e.s, i / (EAR - 1), e.goal[i]), e.goal[i].applyMatrix4(inv);
+      if (e.fresh) { e.x.forEach((x, i) => { x.copy(e.goal[i]); e.v[i].set(0, 0, 0); }); e.fresh = false; }
+      const n = max(1, Math.ceil(dt / .009)), h = dt / n;
+      for (let s = 0; s < n; s++) for (let i = 0; i < EAR; i++) {
+        const k = i / (EAR - 1), x = e.x[i], v = e.v[i];
+        if (i < 1) { v.subVectors(e.goal[i], x).multiplyScalar(1 / max(h, 1e-4)); x.copy(e.goal[i]); continue; }
+        const K = lerp(lerp(420, 60, k ** .6), 700, stiff), D = lerp(lerp(22, 7, k), 34, stiff);
+        v.addScaledVector(tmp.subVectors(e.goal[i], x), K * h).multiplyScalar(exp(-D * h));
+        if (wind) v.addScaledVector(wind, h * k);
+        x.addScaledVector(v, h);
+        tmp.subVectors(x, e.x[i - 1]);                   // keep the leather's length
+        const L = earLen / (EAR - 1), l = tmp.length() || 1;
+        x.addScaledVector(tmp, (L - l) / l * .7);
+      }
+      e.side.set(e.s * lerp(.80, 1, ear.pinch), 0, lerp(.62, -.12, ear.pinch)).transformDirection(inv);
+      e.strap.bend(e.x, e.side, e.s * -.25);
+    }
+  }
+  const hang = (s, k, o) => {                            // from the temple, along the cheek, down to the table
+    const y = .46 + .10 * sin(min(k * 5, 1) * PI) - .22 * ease(.0, .2, k) - k * 2.9;
+    return o.set(s * (.52 + .46 * ease(0, .16, k) + .06 * ease(.3, 1, k)), y, -.14 + .40 * ease(0, .35, k) + .12 * k);
+  };
+  const fly = (s, k, o) => o.set(s * (.52 + .44 * min(k * 7, 1) + .55 * k), .5 + 2.75 * k, -.12 - .35 * k);   // streaming upwards
+  const perk = (s, k, o) => {                            // held up in points: meow?
+    const a = min(k / ear.at, 1), b = max(0, (k - ear.at) / (1 - ear.at));
+    return o.set(s * (.50 + .20 * a + .50 * sin(min(b * 1.4, 1) * PI / 2)), .56 + 1.46 * a - 1.75 * b * b - .10 * b, -.06 + .34 * sin(a * PI * .6) - .62 * sin(min(b * 1.6, 1) * PI / 2));
+  };
+  function aimPaw(i, at, elbow) {
+    const p = paws[i]; p.at.copy(at); p.elbow.copy(elbow);
+    p.o.position.copy(at);
+    tmp.subVectors(at, elbow).normalize();
+    tmp2.set(0, 1, 0); if (abs(tmp.y) > .8) tmp2.set(0, 0, tmp.y > 0 ? -1 : 1);   // pads face the ground when standing, the viewer when raised
+    const X = V().crossVectors(tmp2, tmp).normalize(), Y = V().crossVectors(tmp, X);
+    p.o.quaternion.setFromRotationMatrix(new Matrix4().makeBasis(X, Y, tmp));
+    p.sm.visible = !!p.arm;
+    if (p.arm) { p.pts[0].set(p.s * .62, -1.62, -.62); p.pts[2].copy(at).addScaledVector(tmp, -2.1); p.pts[1].lerpVectors(p.pts[0], p.pts[2], .5).x += p.s * .14; p.sleeve.bend(p.pts, tmp2.set(0, 0, 1)); }
+  }
+  function wag(t, amount) {
+    for (let i = 0; i < 7; i++) { const k = i / 6, a = sin(t * 15 - k * 1.3) * amount * k; tq[i].set(a * 1.1, -3.5 + k * 1.75 + .3 * sin(k * 3), -1.75 - .75 * sin(k * 2)); }
+    tail.bend(tq, tmp.set(1, 0, 0));
+  }
+  return { root: dog, head, body, paws, ears, face, fur, short, coat, morph, update, moveEars, hang, perk, fly, ear, aimPaw, wag, tailMesh, whiskers, eyes };
+}
+
+/* ---------- kittens ---------- */
+// Height of a sitting kitten = 1. The face is painted by the coat shader, so eyes sit at (.1, .715, .255).
+const kitFace = (x, y, z) => {
+  const X = abs(x);
+  let d = ell(x, y, z, 0, .705, .085, .232, .198, .198);
+  d = smin(d, ell(X, y, z, .105, .635, .165, .10, .088, .10), .07);           // cheeks
+  d = smin(d, ell(X, y, z, .034, .632, .268, .046, .036, .046), .035);        // whisker pads
+  d = smin(d, ell(x, y, z, 0, .600, .245, .036, .026, .04), .03);             // chin
+  d = smin(d, ell(x, y, z, 0, .664, .298, .024, .018, .022), .02);            // nose
+  d = smin(d, ell(X, y, z, .1, .715, .222, .070, .070, .058), .022);          // eyeballs
+  // ears: hollow cones
+  const ex = X - .168, ey = y - .895, ez = z - .045, lean = ex - ey * .26;
+  let e = max(abs(lean) + ey * .43 - .054, -ey - .10);
+  e = smax(e, abs(ez + ey * .12) - .042 + ey * .12, .03) - .016;
+  e = smax(e, -ell(lean, ey, ez, 0, -.012, .062, .048, .085, .046), .012);
+  return smin(d, e, .045);
+};
+const kitLimb = (x, y, z, ax, ay, az, bx, by, bz, r, s, px, py, pz) =>
+  smin(cap(x, y, z, ax, ay, az, bx, by, bz, r, s), ell(x, y, z, px, py, pz, .062, .046, .078), .03);
+const sitTail = [[0, .10, -.27], [.05, .20, -.40], [.10, .36, -.45], [.10, .52, -.42], [.05, .64, -.37]];
+const hugTail = [[0, .06, -.20], [.10, -.04, -.27], [.24, -.10, -.27], [.37, -.07, -.20], [.45, .02, -.12]];
+const tailShape = (x, y, z, pts) => {
+  let d = 9;
+  for (let i = 0; i < 4; i++) d = smin(d, cap(x, y, z, ...pts[i], ...pts[i + 1], .046 - i * .003, .043 - i * .003), .02);
+  return d;
+};
+const sitShape = (x, y, z) => {
+  const X = abs(x);
+  let d = ell(x, y, z, 0, .37, .0, .172, .25, .165);
+  d = smin(d, ell(x, y, z, 0, .18, -.09, .235, .19, .235), .12);
+  d = smin(d, ell(X, y, z, .165, .135, .02, .105, .135, .18), .05);
+  d = smin(d, kitLimb(X, y, z, .078, .36, .10, .082, .06, .165, .058, .05, .083, .042, .205), .03);
+  d = smin(d, ell(X, y, z, .195, .036, .165, .056, .038, .088), .03);
+  d = smin(d, kitFace(x, y, z), .07);
+  return smin(d, tailShape(x, y, z, sitTail), .05);
+};
+const hugShape = (x, y, z) => {                            // belly down on a dog, paws spread
+  const X = abs(x);
+  let d = ell(x, y, z, 0, .36, .0, .19, .27, .16);
+  d = smin(d, ell(x, y, z, 0, .14, -.04, .22, .19, .18), .12);
+  d = smin(d, kitLimb(X, y, z, .13, .44, .02, .26, .50, .13, .060, .052, .285, .515, .155), .05);
+  d = smin(d, kitLimb(X, y, z, .14, .12, .0, .25, -.02, .09, .075, .055, .27, -.03, .125), .05);
+  d = smin(d, kitFace(x, y, z), .07);
+  return smin(d, tailShape(x, y, z, hugTail), .05);
+};
+
+function kittenGeometry(shape, tailPts, h) {
+  const g = sculpt(shape, [-.50, -.17, -.60, .56, 1.12, .42], h), ao = occlude((x, y, z) => shape(x * .34, y * .34, z * .34) / .34);
+  const along = (x, y, z) => {                             // 0..1 along the tail, 0 elsewhere
+    let best = 9, at = 0;
+    for (let i = 0; i < 4; i++) {
+      const a = tailPts[i], b = tailPts[i + 1], d = cap(x, y, z, ...a, ...b, 0);
+      if (d < best) { best = d; const l = V(...b).sub(V(...a)); at = (i + clamp(V(x, y, z).sub(V(...a)).dot(l) / l.lengthSq())) / 4; }
+    }
+    return best < .062 && y < .69 && z < -.06 ? max(at, .002) : 0;
+  };
+  paint(g, 'aRig', 2, (x, y, z) => { const t = along(x, y, z); return [t ? 0 : ease(.47, .58, y + z * .18), t]; });
+  paint(g, 'aComb', 4, (x, y, z, a, b, c) => {
+    const eye = sqrt((abs(x) - .1) ** 2 + (y - .715) ** 2), face = y > .5 && z > .16;
+    const bare = face ? ease(.064, .088, eye) * ease(.03, .06, sqrt(x * x + (y - .655) ** 2 * 1.4)) : 1;
+    const ear = y > .84 ? .55 : 1, paw = ease(.02, .1, y) * .5 + .5;
+    const r = y > .52 ? [x, y - .655, z - .33] : [x * .5, -1, -.45], l = Math.hypot(...r) || 1;
+    return [r[0] / l, r[1] / l, r[2] / l, .088 * bare * ear * paw * (face ? .62 + .6 * ease(.1, .2, abs(x)) : 1.05)];
+  });
+  paint(g, 'aMask', 4, (x, y, z, a, b, c) => [0, 0, 0, ao(x / .34, y / .34, z / .34, a, b, c)]);
+  g.setAttribute('aRest', g.attributes.position);
+  return g;
+}
+
+const KIT_DEPTH_VERT = FUR_VERT.replace('#include <shadowmap_vertex>', '').replace('uniform float uLayers, uLen, uLie, uWet, uLift;', 'const float uLayers = 1., uLen = 1., uLie = 1., uWet = 0., uLift = 0.;')
+  .replace('uniform vec3 uBlow;', 'const vec3 uBlow = vec3( 0. );');
+
+// A litter draws up to `count` kittens from one sculpture; move them through its typed arrays.
+class Litter {
+  constructor(geo, count, mats) {
+    this.count = count; this.pool = [];
+    const g = this.group = new Group();
+    this.data = {};
+    for (const [k, n] of [['iA', 4], ['iB', 4], ['iC', 4], ['iLook', 4], ['iState', 4], ['iCoat', 4], ['iColA', 3], ['iColB', 3]]) this.data[k] = new Float32Array(count * n);
+    this.attrs = [];
+    const build = per => {
+      const q = new THREE.InstancedBufferGeometry();
+      for (const k in geo.attributes) q.setAttribute(k, geo.attributes[k]);
+      q.setIndex(geo.index);
+      for (const k in this.data) {
+        const a = new THREE.InstancedBufferAttribute(this.data[k], this.data[k].length / count, false, per);
+        a.setUsage(THREE.DynamicDrawUsage); q.setAttribute(k, a); this.attrs.push(a);
+      }
+      return q;
+    };
+    this.skinGeo = build(1);
+    const skin = new Mesh(this.skinGeo, mats.skin), fur = new Mesh(undefined, mats.shell), fixed = this.attrs.length;
+    const layered = n => { if (this.furGeo) this.furGeo.dispose(); this.attrs.length = fixed; this.furGeo = fur.geometry = build(n); this.layers = n; };
+    layered(mats.layers); mats.users.push(layered);
+    skin.castShadow = skin.receiveShadow = fur.receiveShadow = true;
+    skin.frustumCulled = fur.frustumCulled = false;
+    skin.customDepthMaterial = new THREE.ShaderMaterial({
+      defines: { KITTEN: 1 }, uniforms: { uTime: U.uTime },
+      vertexShader: '#include <common>\n' + KIT_DEPTH_VERT, fragmentShader: '#include <packing>\nvoid main() { gl_FragColor = packDepthToRGBA( gl_FragCoord.z ); }',
+    });
+    g.add(skin, fur);
+    this.n = 0;
+  }
+  begin() { this.n = 0; }
+  // matrix m; k = { coat, look:[yaw,pitch,roll,gazeX], open, mew, ao, gazeY }
+  add(m, k) {
+    if (this.n >= this.count) return;
+    const i = this.n++, e = m.elements, d = this.data, a = i * 4, b = i * 3;
+    d.iA[a] = e[0]; d.iA[a + 1] = e[4]; d.iA[a + 2] = e[8]; d.iA[a + 3] = e[12];
+    d.iB[a] = e[1]; d.iB[a + 1] = e[5]; d.iB[a + 2] = e[9]; d.iB[a + 3] = e[13];
+    d.iC[a] = e[2]; d.iC[a + 1] = e[6]; d.iC[a + 2] = e[10]; d.iC[a + 3] = e[14];
+    d.iLook[a] = k.yaw || 0; d.iLook[a + 1] = k.pitch || 0; d.iLook[a + 2] = k.roll || 0; d.iLook[a + 3] = k.gx || 0;
+    d.iState[a] = k.open === undefined ? 1 : k.open; d.iState[a + 1] = k.mew || 0; d.iState[a + 2] = k.ao || 1; d.iState[a + 3] = k.gy || 0;
+    const c = k.coat;
+    d.iCoat[a] = c.kind; d.iCoat[a + 1] = c.seed; d.iCoat[a + 2] = c.eye; d.iCoat[a + 3] = 0;
+    d.iColA[b] = c.a.r; d.iColA[b + 1] = c.a.g; d.iColA[b + 2] = c.a.b;
+    d.iColB[b] = c.b.r; d.iColB[b + 1] = c.b.g; d.iColB[b + 2] = c.b.b;
+  }
+  end() {
+    for (const a of this.attrs) a.needsUpdate = true;
+    this.skinGeo.instanceCount = this.n; this.furGeo.instanceCount = this.n * this.layers;
+    this.group.visible = this.n > 0;
+  }
+}
+
+// kind: 0 plain, 1 tabby, 2 tuxedo, 3 calico, 4 points. The chameleon wears the same list.
+const COATS = [
+  { kind: 0, a: '#f4efe6', b: '#f4efe6', eye: .8 },     // white, like a tissue
+  { kind: 1, a: '#dd8a3c', b: '#a04a14', eye: .1 },     // ginger
+  { kind: 1, a: '#9a958c', b: '#3a3632', eye: .1 },     // grey tabby
+  { kind: 2, a: '#1d1a1a', b: '#f2ece2', eye: .4 },     // tuxedo
+  { kind: 3, a: '#d9822f', b: '#1a1412', eye: .1 },     // calico
+  { kind: 4, a: '#ecdcc0', b: '#3b2720', eye: .9 },     // points
+  { kind: 0, a: '#7c8087', b: '#7c8087', eye: .4 },     // blue grey
+  { kind: 1, a: '#c9a678', b: '#6d4a2b', eye: .1 },     // brown tabby
+  { kind: 0, a: '#e9b978', b: '#e9b978', eye: .1 },     // cream
+  { kind: 2, a: '#c8752f', b: '#f4ece0', eye: .4 },     // ginger and white
+].map((c, i) => ({ ...c, id: i, a: lin(c.a), b: lin(c.b), seed: i * .137 }));
+const coatOf = (i, tone = 1) => { const c = COATS[i % COATS.length]; return { ...c, a: c.a.clone().multiplyScalar(tone), seed: (i * .6180339) % 1 }; };
+
+const kitMats = { fine: furMaterials('KITTEN', { layers: 11, lie: .85, dens: 8.6 }), plain: furMaterials('KITTEN', { layers: 7, lie: .85, dens: 6.2 }), small: furMaterials('KITTEN', { layers: 5, lie: .85, dens: 6.2 }) };
+const kitGeo = {
+  sit: kittenGeometry(sitShape, sitTail, .032), hug: kittenGeometry(hugShape, hugTail, .032), crowd: kittenGeometry(hugShape, hugTail, .062), rows: kittenGeometry(sitShape, sitTail, .062),
+};
+
+/* ---------- the mother of them all: a veiled chameleon ---------- */
+// kind 0-4 as in COATS, 5 = basset tricolour, 6 = her own colours
+const SKIN_GLSL = `
+uniform vec4 uWearA, uWearB;              // kind, seed, -, -
+uniform vec3 uColA1, uColA2, uColB1, uColB2;
+uniform float uSweep;
+float soft( vec3 p ) { return texture( uGrain, p ).b; }
+vec3 wear( vec4 w, vec3 a, vec3 b, vec3 p ) {
+  float k = w.x, n = soft( p * .11 + w.y * 3.1 ), m = soft( p * .31 + w.y * 1.7 ), ax = abs( p.x );
+  float pale = smoothstep( .25, -.25, p.y - 1.72 + ( p.z > 1.9 ? -.62 : .1 * abs( p.z ) ) + ( m - .5 ) * .5 ) * smoothstep( 1.1, 1.35, p.y ) * smoothstep( .62, .42, ax );
+  vec3 c = a * ( .86 + .28 * m );
+  if ( k < .5 ) return c;
+  if ( k < 1.5 ) {
+    float s = sin( p.z * 5.6 + sin( p.y * 2.1 + n * 7. ) * 1.1 + ( m - .5 ) * 3. );
+    c = mix( c, b, smoothstep( .0, .32, s ) * .9 );
+    return mix( c, mix( a, vec3( .9, .84, .74 ), .8 ), pale );
+  }
+  if ( k < 2.5 ) return mix( c, b, max( pale, smoothstep( .16, .06, ax + ( m - .5 ) * .12 ) * step( 2.2, p.z ) ) );
+  if ( k < 3.5 ) {
+    vec3 q = vec3( .86, .82, .75 );
+    q = mix( q, a, smoothstep( .50, .53, n + ( m - .5 ) * .2 ) );
+    q = mix( q, b, smoothstep( .55, .58, soft( p * .13 + 4.7 ) + ( m - .5 ) * .2 ) );
+    return mix( q, vec3( .86, .82, .75 ), pale * .8 );
+  }
+  if ( k < 4.5 ) return mix( c, b, max( smoothstep( 2.55, 3.3, p.z + ( m - .5 ) * .7 ), max( smoothstep( .9, .35, p.y + ( m - .5 ) * .5 ), smoothstep( -2., -2.6, p.z ) ) ) );
+  if ( k < 5.5 ) {
+    vec3 q = mix( vec3( .34, .115, .032 ), vec3( .44, .17, .05 ), m );
+    q = mix( q, vec3( .030, .018, .012 ), smoothstep( .10, .16, ( p.y - 2.75 ) * .6 - abs( p.z + .35 ) * .30 + ( m - .5 ) * .35 + .1 ) );
+    float blaze = .30 - ax - .25 * smoothstep( 4., 2.5, p.z );
+    return mix( q, vec3( .84, .78, .69 ), max( pale, smoothstep( -.03, .03, blaze + ( m - .5 ) * .25 ) * step( 2.1, p.z ) ) );
+  }
+  // green, with turquoise and saffron bands that widen towards the belly
+  float band = sin( p.z * 3.5 + sin( p.y * 1.5 ) * .8 + ( n - .5 ) * 2.4 + .6 );
+  vec3 q = mix( vec3( .060, .30, .035 ), vec3( .20, .56, .045 ), smoothstep( .3, .75, m ) );
+  q = mix( q, vec3( .015, .36, .30 ), smoothstep( .35, .8, band ) * .85 );
+  q = mix( q, vec3( .92, .62, .06 ), smoothstep( -.55, -.92, band ) * smoothstep( 3.6, 1.6, p.y ) * .9 );
+  float spots = texture( uGrain, p * .21 + .3 ).r;
+  q = mix( q, vec3( .85, .30, .04 ), smoothstep( .70, .86, spots ) * .8 );
+  return mix( q, vec3( .62, .74, .22 ), pale * .6 );
+}`;
+
+// Anything below uSqueeze.y is pinched towards the slot: she leaves the box like toothpaste.
+const SQUEEZE = `
+uniform vec4 uSqueeze;
+vec3 squeeze( vec3 p ) { float k = mix( uSqueeze.w, 1., smoothstep( -.05, 1.1, p.y - uSqueeze.y ) ); p.xz = uSqueeze.xz + ( p.xz - uSqueeze.xz ) * k; return p; }`;
+const squeezeU = { value: new THREE.Vector4(0, 0, 0, 1) };
+
+const SKIN_VERT = SQUEEZE + `
+attribute vec3 aRest; attribute vec2 aTone;       // occlusion, mouth lining
+varying vec3 vRest, vN, vP; varying vec2 vTone;
+void main() {
+  vec4 worldPosition = modelMatrix * vec4( position, 1. ); worldPosition.xyz = squeeze( worldPosition.xyz );
+  vP = worldPosition.xyz; vN = normalize( mat3( modelMatrix ) * normal ); vRest = aRest; vTone = aTone;
+  vec3 transformedNormal = mat3( viewMatrix ) * vN;
+  #include <shadowmap_vertex>
+  gl_Position = projectionMatrix * viewMatrix * worldPosition;
+}`;
+const SKIN_FRAG = SKIN_GLSL + `
+varying vec3 vRest, vN, vP; varying vec2 vTone;
+uniform float uBump;
+void main() {
+  vec3 N = normalize( vN ), E = normalize( cameraPosition - vP );
+  float far = smoothstep( .0, .06, fwidth( vRest.y ) + fwidth( vRest.z ) );
+  float h1 = texture( uGrain, vRest * 1.5 ).a, h2 = texture( uGrain, vRest * .52 + .2 ).a, lining = vTone.y;
+  float h = ( h1 * .7 * ( 1. - far ) + h2 * .9 ) * ( 1. - lining );
+  vec3 dx = dFdx( vP ), dy = dFdy( vP ), r1 = cross( dy, N ), r2 = cross( N, dx ); float dt = dot( dx, r1 );
+  vec3 g = sign( dt ) * ( dFdx( h ) * r1 + dFdy( h ) * r2 );
+  float gs = length( g ) / max( abs( dt ), 1e-9 );
+  N = normalize( N - g / max( abs( dt ), 1e-9 ) * uBump / ( 1. + gs * uBump * 1.1 ) );
+  float d = ( 5.2 - vRest.z ) * .13 + ( texture( uGrain, vRest * .19 ).b - .5 ) * .22;
+  float w = smoothstep( -.045, .045, uSweep * 1.35 - d - .08 );
+  vec3 alb = mix( wear( uWearA, uColA1, uColA2, vRest ), wear( uWearB, uColB1, uColB2, vRest ), w );
+  float front = ( 1. - abs( w * 2. - 1. ) ) * step( .001, uSweep ) * step( uSweep, .999 );
+  alb = mix( alb, vec3( .9, 1., .6 ), front * .6 );
+  alb *= mix( .55, 1.16, smoothstep( .05, .6, h1 * .6 + h2 * .4 ) );
+  alb = mix( alb, vec3( .55, .10, .12 ), lining );
+  float sh = sunlight(), nl = dot( N, uSunDir ), ne = max( dot( N, E ), 0. );
+  vec3 H = normalize( uSunDir + E );
+  float spec = pow( max( dot( N, H ), 0. ), mix( 46., 90., lining ) ) * ( .5 + lining );
+  vec3 c = uSunCol * sh * ( alb * clamp( ( nl + .18 ) / 1.18, 0., 1. ) + spec * .16 * step( 0., nl ) ) + ambient( N ) * alb * vTone.x;
+  c += mirror( reflect( - E, N ) ) * ( .02 + .25 * pow( 1. - ne, 5. ) ) * vTone.x * .5;
+  c += alb * uSunCol * .10 * pow( 1. - ne, 3. ) * sh;
+  gl_FragColor = vec4( c, 1. );
+}`;
+
+const gape = z => -.30 - .07 * ease(1.45, .85, z) + .36 * ease(.62, -.40, z);          // mouth line with a smile
+const gator = (x, y, z) => {                                  // head, snout pointing to +z
+  const X = abs(x);
+  let d = ell(x, y, z, 0, .02, -.05, .60, .60, .92);
+  d = smin(d, cap(x * 1.05, y, z, 0, -.08, .50, 0, -.20, 1.28, .47, .29), .22);
+  d = smin(d, cap(X, y, z, .30, .30, .62, .13, .045, 1.40, .10, .075), .1);          // ridges eye to nose
+  d = smin(d, cap(x * 1.9, y, z, 0, .28, .08, 0, 1.42, -.66, .46, .13), .2);           // casque, leading edge
+  d = smin(d, cap(x * 1.9, y, z, 0, -.05, -.66, 0, 1.42, -.66, .52, .13), .24);
+  d = smin(d, cap(X, y, z, .40, .30, .05, .04, 1.34, -.62, .085, .06), .1);            // casque side ridges
+  d = smin(d, ell(x, y, z, 0, -.42, .42, .40, .30, .70), .2);                          // jowl
+  d = smin(d, ell(X, y, z, .43, .20, .40, .33, .36, .38), .14);                        // eye mounds
+  d = smax(d, -ell(X, y, z, .135, .02, 1.50, .035, .03, .06), .03);                    // nostrils
+  return smin(d, cap(x, y, z, 0, -.12, -.4, 0, -.12, -1.15, .56, .54), .3);
+};
+const trunk = (x, y, z) => {
+  let d = ell(x, y, z, 0, 2.30, 0, .66, .98, 1.72);
+  d = smin(d, ell(x, y, z, 0, 2.78, -.15, .36, .78, 1.38), .35);
+  d = smin(d, cap(x, y, z, 0, 2.45, 1.05, 0, 2.74, 1.85, .58, .52), .35);
+  d = smin(d, ell(abs(x), y, z, .34, 2.05, 1.02, .28, .42, .42), .25);
+  d = smin(d, ell(abs(x), y, z, .32, 1.98, -1.12, .28, .44, .46), .25);
+  return smin(d, cap(x, y, z, 0, 2.12, -1.35, 0, 1.98, -2.35, .42, .25), .3);
+};
+const mitten = (x, y, z) => {                                 // two bundles of toes, like a pair of tongs
+  let d = cap(x, y, z, 0, .42, -.05, 0, .14, .05, .15, .17);
+  d = smin(d, cap(x, y, z, .06, .12, .1, .17, .055, .44, .125, .085), .07);
+  d = smin(d, cap(x, y, z, -.06, .12, .1, -.17, .055, .44, .125, .085), .07);
+  return smin(d, cap(x, y, z, 0, .11, .0, 0, .05, -.26, .12, .075), .07);
+};
+
+function makeMother() {
+  const root = new Group(), body = new Group(), head = new Group(), jaw = new Group();
+  root.add(body); body.add(head); head.add(jaw);
+  const NECK = V(0, 2.72, 1.78), HEAD = V(0, .17, .82), JAW = V(0, -.18, .30);
+  head.position.copy(NECK);
+  const own = { kind: 6, seed: 0, a: lin('#fff'), b: lin('#fff') }, c = o => ({ value: o.clone() });
+  const skinU = { uWearA: { value: new THREE.Vector4(6, 0, 0, 0) }, uWearB: { value: new THREE.Vector4(6, 0, 0, 0) }, uColA1: c(own.a), uColA2: c(own.b), uColB1: c(own.a), uColB2: c(own.b), uSweep: { value: 0 }, uBump: { value: .024 }, uSqueeze: squeezeU };
+  const skin = lit({ uniforms: skinU, vertexShader: SKIN_VERT, fragmentShader: SKIN_FRAG });
+  skin.side = THREE.DoubleSide;
+  const mesh = (g, parent) => { const m = new Mesh(g, skin); m.castShadow = m.receiveShadow = true; m.frustumCulled = false; parent.add(m); return m; };
+  const tone = (f, lining = () => 0) => { const o = occlude((x, y, z) => f(x * 2, y * 2, z * 2) / 2); return (x, y, z, a, b, c) => [o(x / 2, y / 2, z / 2, a, b, c), lining(x, y, z, a, b, c)]; };
+  const rest = (g, o) => paint(g, 'aRest', 3, (x, y, z) => [x + o.x, y + o.y, z + o.z]);
+
+  /* head, split along the smile */
+  const at = NECK.clone().add(HEAD), cut = (x, y, z, a, b, c) => abs(y - gape(z)) < .03 && abs(b) > .55 && gator(x, y, z) < -.035 ? 1 : 0;
+  const upper = (x, y, z) => smax(gator(x, y, z), min(gape(z) - y, z + .42), .022), lower = (x, y, z) => smax(gator(x, y, z), max(y - gape(z), -.42 - z), .022);
+  const hg = sculpt(upper, [-.95, -1.0, -1.75, .95, 1.75, 1.75], .05);
+  paint(hg, 'aTone', 2, tone(upper, cut)); rest(hg, at); hg.translate(HEAD.x, HEAD.y, HEAD.z); mesh(hg, head);
+  const jg = sculpt(lower, [-.8, -1.1, -.75, .8, .3, 1.75], .05);
+  paint(jg, 'aTone', 2, tone(lower, cut)); rest(jg, at); jg.translate(-JAW.x, -JAW.y, -JAW.z); mesh(jg, jaw);
+  jaw.position.copy(HEAD).add(JAW);
+  const throat = new Mesh(new THREE.SphereGeometry(1, 20, 14), new THREE.MeshStandardMaterial({ color: '#5a141c', roughness: .7, side: THREE.BackSide }));
+  throat.scale.set(.36, .34, .75); throat.position.copy(HEAD).add(V(0, -.34, .45)); head.add(throat);
+
+  /* spikes: gular crest under the chin, saw teeth along the back */
+  const spike = (list, parent, off) => {
+    const P = [], N = [], R = [], T = [], I = [];
+    for (const { p, d, r, l, w = .5 } of list) {
+      const q = new Quaternion().setFromUnitVectors(V(0, 1, 0), d.clone().normalize()), b = P.length / 3, S = 8;
+      for (let j = 0; j <= S; j++) for (let i = 0; i < 2; i++) {
+        const a = j / S * TAU, v = V(cos(a) * r * w * (1 - i), i * l, sin(a) * r * (1 - i)).applyQuaternion(q).add(p), n = V(cos(a), .35, sin(a)).applyQuaternion(q).normalize();
+        P.push(v.x, v.y, v.z); N.push(n.x, n.y, n.z); R.push(v.x + off.x, v.y + off.y, v.z + off.z); T.push(.9, 0);
+      }
+      for (let j = 0; j < S; j++) { const o = b + j * 2; I.push(o, o + 1, o + 2, o + 2, o + 1, o + 3); }
+    }
+    const g = new THREE.BufferGeometry();
+    for (const [k, a, n] of [['position', P, 3], ['normal', N, 3], ['aRest', R, 3], ['aTone', T, 2]]) g.setAttribute(k, new THREE.Float32BufferAttribute(a, n));
+    g.setIndex(I); return mesh(g, parent);
+  };
+  const march = (f, p, d) => { p = p.clone(); for (let i = 0; i < 40; i++) p.addScaledVector(d, -f(p.x, p.y, p.z) * .7); return p; };
+  spike(Array.from({ length: 11 }, (_, i) => { const z = 1.28 - i * .17, p = march(lower, V(0, -1.4, z), V(0, -1, 0)); return { p: p.clone().sub(JAW).add(V(0, .03, 0)), d: V(0, -1, -.35), r: .065, l: .19 - .05 * abs(i - 4) / 5 }; }), jaw, at.clone().add(JAW));
+  spike(Array.from({ length: 24 }, (_, i) => { const z = 1.35 - i * .155, p = march(trunk, V(0, 4.4, z), V(0, 1, 0)); return { p: p.add(V(0, -.03, 0)), d: V(0, 1, -.45), r: .085, l: .24 - .004 * i, w: .55 }; }), body, V());
+
+  /* turret eyes */
+  const prof = [];
+  for (let i = 0; i <= 30; i++) { const a = PI - i / 30 * (PI - .40), cone = ease(1.5, .4, a), r = .345 + cone * .085 + .010 * sin(a * 34) * ease(2.2, 1.2, a); prof.push(new THREE.Vector2(sin(a) * r * (1 - cone * .12), cos(a) * r)); }
+  const tg = new THREE.LatheGeometry(prof, 40).rotateX(PI / 2);
+  const irisU = { uPupil: { value: .5 }, uSqueeze: squeezeU };
+  const ink = lit({
+    side: THREE.DoubleSide, defines: { LITE_SHADOW: 1 }, uniforms: { uSqueeze: squeezeU },
+    vertexShader: SQUEEZE + 'varying vec3 vN, vP; void main() { vec4 worldPosition = modelMatrix * vec4( position, 1. ); worldPosition.xyz = squeeze( worldPosition.xyz ); vP = worldPosition.xyz; vN = normalize( mat3( modelMatrix ) * normal ); vec3 transformedNormal = mat3( viewMatrix ) * vN;\n#include <shadowmap_vertex>\ngl_Position = projectionMatrix * viewMatrix * worldPosition; }',
+    fragmentShader: 'varying vec3 vN, vP; void main() { vec3 N = normalize( vN ), E = normalize( cameraPosition - vP ); gl_FragColor = vec4( vec3( .012, .008, .007 ) * ( uSunCol + ambient( N ) ) + uSunCol * .05 * pow( max( dot( N, normalize( E + uSunDir ) ), 0. ), 30. ), 1. ); }',
+  });
+  const iris = lit({
+    uniforms: irisU,
+    vertexShader: SQUEEZE + 'varying vec3 vL, vN, vP; void main() { vL = normalize( position ); vec4 worldPosition = modelMatrix * vec4( position, 1. ); worldPosition.xyz = squeeze( worldPosition.xyz ); vP = worldPosition.xyz; vN = normalize( mat3( modelMatrix ) * normal ); vec3 transformedNormal = mat3( viewMatrix ) * vN;\n#include <shadowmap_vertex>\ngl_Position = projectionMatrix * viewMatrix * worldPosition; }',
+    fragmentShader: `varying vec3 vL, vN, vP; uniform float uPupil;
+      void main() { vec3 N = normalize( vN ), E = normalize( cameraPosition - vP ); float a = length( vL.xy ), th = atan( vL.y, vL.x );
+        vec3 c = mix( vec3( 1.1, .62, .08 ), vec3( .55, .13, .01 ), smoothstep( .45, .9, a ) ) * ( .6 + .8 * texture( uGrain, vec3( cos( th ), sin( th ), .1 ) ).b );
+        c = mix( vec3( .004 ), c, smoothstep( uPupil, uPupil + .07, a ) ) * ( uSunCol * ( .3 + .7 * clamp( dot( N, uSunDir ), 0., 1. ) ) * .8 + ambient( N ) );
+        c += mirror( reflect( - E, N ) ) * ( .06 + .6 * pow( 1. - max( dot( N, E ), 0. ), 5. ) ) * 1.6;
+        gl_FragColor = vec4( c, 1. ); }`,
+  });
+  const turrets = [-1, 1].map(s => {
+    const o = new Group(), g = tg.clone(), p = V(s * .47, .215, .42).add(HEAD);
+    o.position.copy(p); head.add(o);
+    paint(g, 'aTone', 2, (x, y, z) => [.62 + .38 * ease(0, .2, z), 0]);
+    rest(g, p.clone().add(NECK)); mesh(g, o);
+    const e = new Mesh(new THREE.SphereGeometry(.185, 32, 20), iris); e.position.z = .262; o.add(e);
+    const ringMesh = new Mesh(new THREE.TorusGeometry(.160, .016, 8, 36), ink); ringMesh.position.z = .392; o.add(ringMesh);
+    const lash = new THREE.BufferGeometry(), L = [];
+    for (let i = 0; i < 6; i++) { const a = PI / 2 + (i - 2.5) * .30, c0 = cos(a), s0 = sin(a), w = .014; L.push(c0 * .16 - s0 * w, s0 * .16 + c0 * w, .39, c0 * .16 + s0 * w, s0 * .16 - c0 * w, .39, c0 * .33, s0 * .33 + .05, .46); }
+    lash.setAttribute('position', new THREE.Float32BufferAttribute(L, 3)); lash.computeVertexNormals();
+    o.add(new Mesh(lash, ink));
+    return { s, o };
+  });
+
+  /* body, limbs, tail */
+  const bg = sculpt(trunk, [-1.1, .9, -2.75, 1.1, 3.9, 2.6], .085);
+  paint(bg, 'aTone', 2, tone(trunk)); rest(bg, V()); mesh(bg, body);
+  const fg = sculpt(mitten, [-.4, -.1, -.45, .4, .7, .62], .045); paint(fg, 'aTone', 2, tone(mitten));
+  const claws = new THREE.ConeGeometry(.035, .16, 8).rotateX(PI / 2 + .35), horn = new THREE.MeshStandardMaterial({ color: '#3a3326', roughness: .4 });
+  const strapSkin = (nu, nv, size) => {
+    const s = new Strap(nu, nv, size);
+    s.geo.setAttribute('aTone', new THREE.BufferAttribute(new Float32Array((nu + 1) * (nv + 1) * 2).fill(.85).map((x, i) => i % 2 ? 0 : x), 2));
+    s.settle = () => { s.geo.attributes.aRest.array.set(s.p); s.geo.attributes.aRest.needsUpdate = true; };
+    return s;
+  };
+  const legs = [[-1, 1], [1, 1], [-1, -1], [1, -1]].map(([s, f]) => {
+    const strap = strapSkin(14, 20, v => { const w = lerp(.30, .165, ease(0, .55, v)) + .035 * exp(-((v - .5) ** 2) * 60) - .03 * ease(.85, 1, v); return [w, w]; });
+    mesh(strap.geo, body);
+    const foot = new Group(), g = fg.clone(); rest(g, V(s * .85, 0, f * 1.25)); mesh(g, foot);
+    for (const x of [-.24, -.12, .12, .24]) { const c = new Mesh(claws, horn); c.position.set(x, .045, .53 - abs(abs(x) - .18) * .3); foot.add(c); }
+    root.add(foot);
+    return { s, f, strap, foot, hip: V(s * .36, f > 0 ? 2.05 : 1.98, f > 0 ? 1.02 : -1.12), home: V(s * .88, 0, f > 0 ? 1.25 : -1.20) };
+  });
+  const tailStrap = strapSkin(16, 64, v => { const w = .27 * (1 - v) ** .8 + .035; return [w * .86, w]; });
+  mesh(tailStrap.geo, body);
+
+  /* tongue */
+  const lick = new Strap(20, 44, v => { const e = sqrt(max(0, 1 - clamp((v - .80) / .20) ** 2.4)); return [(.20 + .10 * ease(.5, .8, v)) * e + .004, (.10 - .03 * v) * e + .004]; },
+    (u, v) => -.055 * exp(-u * u * 14) * ease(.1, .6, v) + .03 * u * u);
+  const wetU = { uGrain: U.uGrain };
+  const tongueMat = new THREE.MeshPhysicalMaterial({ color: '#e0566e', roughness: .34, clearcoat: 1, clearcoatRoughness: .18, sheen: .6, sheenColor: lin('#ff9aa5'), side: THREE.DoubleSide });
+  tongueMat.onBeforeCompile = s => {
+    Object.assign(s.uniforms, wetU);
+    s.vertexShader = s.vertexShader.replace('#include <common>', '#include <common>\nattribute vec3 aRest; varying vec3 vR;').replace('#include <begin_vertex>', '#include <begin_vertex>\nvR = aRest;');
+    s.fragmentShader = s.fragmentShader.replace('#include <common>', '#include <common>\nprecision highp sampler3D;\nuniform sampler3D uGrain; varying vec3 vR;')
+      .replace('#include <color_fragment>', '#include <color_fragment>\nfloat bud = texture( uGrain, vR * 2.2 ).r; diffuseColor.rgb *= .82 + .42 * smoothstep( .3, .8, bud );');
+  };
+  const tongue = new Mesh(lick.geo, tongueMat); tongue.castShadow = tongue.receiveShadow = true; tongue.frustumCulled = false; tongue.visible = false;
+  root.add(tongue);
+
+  const pose = { bob: 0, sway: 0, lean: 0, pitch: 0, headYaw: 0, headPitch: 0, headRoll: 0, gait: 0, stride: 0, curl: 1, jaw: 0, lookL: V(0, 0, 1), lookR: V(0, 0, 1), pupil: .5, breath: 0 };
+  const P4 = [V(), V(), V(), V()], tailPts = Array.from({ length: 26 }, () => V()), a = V(), b = V(), m4 = new Matrix4(), Z = V(0, 0, 1), q = new Quaternion();
+  function update(t) {
+    body.position.set(pose.sway, pose.bob, pose.lean); body.rotation.set(pose.pitch, 0, -pose.sway * .25);
+    head.position.copy(NECK); head.rotation.set(pose.headPitch, pose.headYaw, pose.headRoll, 'YXZ');
+    jaw.rotation.x = pose.jaw;
+    irisU.uPupil.value = pose.pupil;
+    for (const e of turrets) { q.setFromUnitVectors(Z, a.copy(e.s < 0 ? pose.lookL : pose.lookR).normalize()); e.o.quaternion.copy(q); }
+    body.updateMatrix(); m4.copy(body.matrix).invert();
+    legs.forEach((l, i) => {
+      const ph = (pose.gait + (l.s * l.f > 0 ? 0 : .5)) % 1, swing = ease(.0, .42, ph), lift = pose.stride * sin(clamp(ph / .42) * PI) * .5;
+      const z = pose.stride * (ph < .42 ? lerp(-.5, .5, swing) : lerp(.5, -.5, (ph - .42) / .58));
+      l.foot.position.copy(l.home).add(a.set(0, max(lift, 0), z));
+      l.foot.rotation.set(lift * .8, l.s * .25, 0);
+      P4[0].copy(l.hip);
+      P4[3].copy(l.foot.position).add(a.set(0, .20, .0)).applyMatrix4(m4);
+      a.lerpVectors(P4[0], P4[3], .5); b.set(l.s * .62, .18, l.f > 0 ? -.42 : .42);
+      P4[1].copy(a).add(b); P4[2].lerpVectors(P4[1], P4[3], .55).add(a.set(l.s * .03, 0, l.f * .03));
+      l.strap.bend(P4, a.set(1, 0, 0));
+    });
+    for (let i = 0; i < 26; i++) {                         // a watch spring that breathes
+      const k = i / 25, turn = pose.curl * (k * k * 11.5) + .22 * sin(t * 1.3 - k * 3) * k, L = .30 * (1 - k * .62);
+      if (!i) tailPts[0].set(0, 2.03, -2.05);
+      else tailPts[i].copy(tailPts[i - 1]).add(a.set(.05 * sin(t * 1.1 + k * 4) * k * L * 4, -sin(turn - .15) * L, -cos(turn - .15) * L));
+    }
+    tailStrap.bend(tailPts, a.set(1, 0, 0));
+  }
+  function wearing(from, to, k) {
+    const f = from || own, n = to || own;
+    skinU.uWearA.value.set(f.kind, f.seed, 0, 0); skinU.uColA1.value.copy(f.a); skinU.uColA2.value.copy(f.b);
+    skinU.uWearB.value.set(n.kind, n.seed, 0, 0); skinU.uColB1.value.copy(n.a); skinU.uColB2.value.copy(n.b);
+    skinU.uSweep.value = k;
+  }
+  update(0);
+  for (const l of legs) l.strap.settle();
+  tailStrap.settle();
+  return { root, body, head, jaw, throat, tailPts, turrets, legs, pose, update, wearing, own, lick, tongue, NECK, HEAD, skinU };
+}
+const BASSET_SKIN = { kind: 5, seed: 0, a: lin('#8f4e28'), b: lin('#f3e9dc') };
+
+/* ---------- things that fly, all driven by one clock so they never need simulating ---------- */
+// Chunks that burst, tumble, bounce once and come to rest on the ground.
+const BALLISTIC = `
+attribute vec3 aHub, aVel; attribute vec4 aSpin; attribute float aWait;
+uniform float uBurst, uFloor, uSwell, uGrav; uniform vec3 uCore;
+mat3 spinM( vec3 a, float t ) { float c = cos( t ), s = sin( t ), k = 1. - c;
+  return mat3( a.x*a.x*k+c, a.y*a.x*k+a.z*s, a.z*a.x*k-a.y*s, a.x*a.y*k-a.z*s, a.y*a.y*k+c, a.z*a.y*k+a.x*s, a.x*a.z*k+a.y*s, a.y*a.z*k-a.x*s, a.z*a.z*k+c ); }
+void fling( inout vec3 p, inout vec3 n ) {
+  float t = max( uBurst - aWait, 0. ), low = uFloor + .02;
+  float fall = ( aVel.y + sqrt( max( aVel.y * aVel.y + 2. * uGrav * max( aHub.y - low, 0. ), 0. ) ) ) / uGrav;
+  float a = min( t, fall ), b = max( t - fall, 0. ), hop = aVel.y * .22 + 1.0, dur = 2. * hop / uGrav, b2 = min( b, dur );
+  vec3 hub = aHub + aVel * vec3( a, 0., a ) + vec3( 0., aVel.y * a - .5 * uGrav * a * a, 0. );
+  hub += vec3( aVel.x, 0., aVel.z ) * .35 * b2 + vec3( 0., hop * b2 - .5 * uGrav * b2 * b2, 0. );
+  mat3 R = spinM( normalize( aSpin.xyz ), aSpin.w * ( a + b2 * .5 ) );
+  vec3 q = ( p - uCore ) * vec3( 1., .55, 1. ); float sw = uSwell * step( t, 0. );
+  p += normalize( q + 1e-4 ) * sw * smoothstep( 1.9, .2, length( q ) );
+  if ( t > 0. ) { p = hub + R * ( p - aHub ); n = R * n; }
+}`;
+function rubbleMaterial(params, U2) {
+  const m = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: .85, ...params });
+  const d = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
+  m.onBeforeCompile = s => {
+    Object.assign(s.uniforms, U2, { uGrain: U.uGrain });
+    s.vertexShader = s.vertexShader.replace('#include <common>', '#include <common>\nvarying vec3 vR;\n' + BALLISTIC)
+      .replace('#include <beginnormal_vertex>', 'vec3 objectNormal = normal, flung = position; fling( flung, objectNormal );')
+      .replace('#include <begin_vertex>', 'vec3 transformed = flung; vR = position;');
+    s.fragmentShader = s.fragmentShader.replace('#include <common>', '#include <common>\nprecision highp sampler3D;\nuniform sampler3D uGrain; varying vec3 vR;')
+      .replace('#include <color_fragment>', '#include <color_fragment>\nfloat gr = texture( uGrain, vR * 1.3 ).b * .6 + texture( uGrain, vR * 5. ).b * .4; diffuseColor.rgb *= .78 + .44 * gr;');
+  };
+  d.onBeforeCompile = s => {
+    Object.assign(s.uniforms, U2);
+    s.vertexShader = s.vertexShader.replace('#include <common>', '#include <common>\n' + BALLISTIC)
+      .replace('#include <begin_vertex>', 'vec3 transformed = position, nn = vec3( 0. ); fling( transformed, nn );');
+  };
+  return [m, d];
+}
+class Rubble {
+  constructor() { this.P = []; this.N = []; this.C = []; this.H = []; this.V = []; this.S = []; this.W = []; this.I = []; }
+  // geo in place, flung from its own centre
+  add(geo, color, vel, spin, wait = 0) {
+    const p = geo.attributes.position, n = geo.attributes.normal, b = this.P.length / 3, c = V();
+    for (let i = 0; i < p.count; i++) c.add(V(p.getX(i), p.getY(i), p.getZ(i)));
+    c.multiplyScalar(1 / p.count);
+    for (let i = 0; i < p.count; i++) {
+      this.P.push(p.getX(i), p.getY(i), p.getZ(i)); this.N.push(n.getX(i), n.getY(i), n.getZ(i)); this.C.push(color.r, color.g, color.b);
+      this.H.push(c.x, c.y, c.z); this.V.push(vel.x, vel.y, vel.z); this.S.push(...spin); this.W.push(wait);
+    }
+    const q = geo.index ? geo.index.array : Array.from({ length: p.count }, (_, i) => i);
+    for (const i of q) this.I.push(b + i);
+  }
+  build(params, U2) {
+    const g = new THREE.BufferGeometry();
+    for (const [k, a, n] of [['position', this.P, 3], ['normal', this.N, 3], ['color', this.C, 3], ['aHub', this.H, 3], ['aVel', this.V, 3], ['aSpin', this.S, 4], ['aWait', this.W, 1]]) g.setAttribute(k, new THREE.Float32BufferAttribute(a, n));
+    g.setIndex(this.I);
+    const [m, d] = rubbleMaterial(params, U2), mesh = new Mesh(g, m);
+    mesh.customDepthMaterial = d; mesh.castShadow = mesh.receiveShadow = true; mesh.frustumCulled = false;
+    return mesh;
+  }
+}
+const rubbleUniforms = (floor, core, grav = 9) => ({ uBurst: { value: 0 }, uFloor: { value: floor }, uSwell: { value: 0 }, uCore: { value: core }, uGrav: { value: grav } });
+
+// Soft dust clouds: list of { p, v, size, t0, life, tint }
+function makeDust(list) {
+  const g = new THREE.InstancedBufferGeometry(), q = new THREE.PlaneGeometry(2, 2);
+  g.setAttribute('position', q.attributes.position); g.setIndex(q.index);
+  const at = (k, n, f) => g.setAttribute(k, new THREE.InstancedBufferAttribute(new Float32Array(list.flatMap(f)), n));
+  at('iPos', 3, o => o.p.toArray()); at('iVel', 3, o => o.v.toArray()); at('iLife', 4, (o, i) => [o.t0, o.life, o.size, (i * .618) % 1]); at('iTint', 3, o => o.tint.toArray());
+  g.instanceCount = list.length;
+  const clock = { value: -1 };
+  const m = new THREE.ShaderMaterial({
+    transparent: true, depthWrite: false, premultipliedAlpha: true, blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
+    uniforms: { ...U, uClock: clock, uCut: { value: -1e3 } },
+    vertexShader: `attribute vec3 iPos, iVel, iTint; attribute vec4 iLife; uniform float uClock; varying vec2 vQ; varying vec3 vTint, vP; varying float vA, vS;
+      void main() { float t = uClock - iLife.x, k = t / iLife.y; vQ = position.xy; vTint = iTint; vS = iLife.w;
+        vA = t < 0. || k > 1. ? 0. : smoothstep( 0., .06, k ) * pow( 1. - k, 1.5 );
+        vec3 c = iPos + iVel * ( 1. - exp( - 2.6 * max( t, 0. ) ) ) / 2.6 + vec3( 0., .10 * t, 0. );
+        float s = iLife.z * ( .35 + 1.15 * sqrt( clamp( k, 0., 1. ) ) ), a = vS * 6.28 + t * ( vS - .5 );
+        vec4 v = viewMatrix * vec4( c, 1. ); v.xy += mat2( cos( a ), sin( a ), - sin( a ), cos( a ) ) * position.xy * s * step( .0005, vA ); vP = c;
+        gl_Position = projectionMatrix * v; }`,
+    fragmentShader: GLSL_LIGHT + `varying vec2 vQ; varying vec3 vTint, vP; varying float vA, vS;
+      void main() { float r = length( vQ ); if ( r > 1. || vA <= 0. ) discard;
+        float n = texture( uGrain, vec3( vQ * .22 + vS * 7., vS + uTime * .05 ) ).b * .6 + texture( uGrain, vec3( vQ * .55 + vS * 3., vS * 2. ) ).b * .4;
+        float a = vA * smoothstep( 1., .25, r + ( n - .5 ) * 1.1 ) * smoothstep( .2, .62, n + ( 1. - r ) * .35 );
+        vec3 N = normalize( vec3( vQ, sqrt( max( 0., 1. - r * r ) ) ) * mat3( viewMatrix ) + ( n - .5 ) );
+        vec3 c = vTint * ( uSunCol * ( .22 + .5 * clamp( dot( N, uSunDir ), 0., 1. ) ) + ambient( N ) * .8 );
+        a = clamp( a, 0., 1. ) * .85;
+        gl_FragColor = vec4( c * a, a ); }`,
+  });
+  const mesh = new Mesh(g, m); mesh.frustumCulled = false; mesh.renderOrder = 5; mesh.clock = clock;
+  return mesh;
+}
+
+// Paper: tissues and lint. list of { p, v, size, t0, life, fall, sway }
+function makePaper(list, seg = 6) {
+  const g = new THREE.InstancedBufferGeometry(), q = new THREE.PlaneGeometry(2, 2, seg, seg);
+  g.setAttribute('position', q.attributes.position); g.setIndex(q.index);
+  const at = (k, n, f) => g.setAttribute(k, new THREE.InstancedBufferAttribute(new Float32Array(list.flatMap(f)), n));
+  at('iPos', 3, o => o.p.toArray()); at('iVel', 3, o => o.v.toArray()); at('iLife', 4, (o, i) => [o.t0, o.life, o.size, (i * .618) % 1]); at('iFall', 2, o => [o.fall, o.sway]);
+  g.instanceCount = list.length;
+  const clock = { value: -1 };
+  const m = lit({
+    side: THREE.DoubleSide, uniforms: { uClock: clock }, defines: { LITE_SHADOW: 1 },
+    vertexShader: `attribute vec3 iPos, iVel; attribute vec4 iLife; attribute vec2 iFall; uniform float uClock; varying vec3 vN, vP; varying vec2 vQ;
+      void main() { float t = uClock - iLife.x, s = iLife.w, on = step( 0., t ) * step( t, iLife.y ); t = max( t, 0. );
+        vec2 q = position.xy; vQ = q;
+        float c = .55 * sin( t * 3.1 + s * 40. ), cr = .10 * sin( q.x * 7. + s * 30. ) * sin( q.y * 6. + s * 17. );
+        vec3 p = vec3( q.x, q.y, c * q.x * q.x + .4 * cos( t * 2.3 + s * 9. ) * q.y * q.y + cr );
+        vec3 n = normalize( vec3( - 2. * c * q.x - .5 * cos( q.x * 7. + s * 30. ), - .8 * cos( t * 2.3 + s * 9. ) * q.y, 1. ) );
+        vec3 e = vec3( t * ( 1.1 + 2. * s ) + s * 50., t * ( 2.3 - 2. * s ) + s * 90., t * .9 + s * 20. ), C = cos( e ), S = sin( e );
+        mat3 R = mat3( C.y, 0., - S.y, 0., 1., 0., S.y, 0., C.y ) * mat3( 1., 0., 0., 0., C.x, S.x, 0., - S.x, C.x ) * mat3( C.z, S.z, 0., - S.z, C.z, 0., 0., 0., 1. );
+        float k = 2.4;
+        vec3 o = iPos + iVel * ( 1. - exp( - k * t ) ) / k + vec3( sin( t * 2.2 + s * 60. ) * iFall.y, - iFall.x * max( t - .35, 0. ), cos( t * 1.7 + s * 80. ) * iFall.y );
+        vec4 worldPosition = vec4( o + R * p * iLife.z * on, 1. ); vP = worldPosition.xyz; vN = R * n;
+        vec3 transformedNormal = mat3( viewMatrix ) * vN;
+        #include <shadowmap_vertex>
+        gl_Position = projectionMatrix * viewMatrix * worldPosition; }`,
+    fragmentShader: `varying vec3 vN, vP; varying vec2 vQ;
+      void main() { vec3 N = normalize( vN ) * ( gl_FrontFacing ? 1. : - 1. ); float nl = dot( N, uSunDir ), sh = sunlight();
+        float fib = texture( uGrain, vec3( vQ * .8, .5 ) ).b;
+        vec3 c = vec3( .93, .93, .92 ) * ( .86 + .2 * fib ) * ( uSunCol * sh * ( clamp( nl, 0., 1. ) * .85 + clamp( - nl, 0., 1. ) * .5 + .06 ) + ambient( N ) );
+        gl_FragColor = vec4( c, 1. ); }`,
+  });
+  const mesh = new Mesh(g, m); mesh.frustumCulled = false; mesh.receiveShadow = true; mesh.clock = clock;
+  return mesh;
+}
+
+/* ---------- light ---------- */
+function daylight({ sun }, { dir, color, amb, target, span, depth = 40, room, soft = .05 }) {
+  U.uSunDir.value.copy(dir).normalize();
+  U.uSunCol.value.set(...color);
+  amb.forEach((a, i) => U.uAmb.value[i].set(...a));
+  U.uRoom.value = room;
+  const d = U.uSunDir.value;
+  U.uWinX.value.set(d.z, 0, -d.x).normalize();
+  U.uWinY.value.crossVectors(d, U.uWinX.value).normalize();
+  sun.color.setRGB(...color).multiplyScalar(1 / PI); sun.intensity = PI;
+  sun.target.position.copy(target); sun.position.copy(target).addScaledVector(d, depth * .5);
+  sun.target.updateMatrixWorld(); sun.updateMatrixWorld();
+  const c = sun.shadow.camera;
+  c.left = -span; c.right = span; c.top = span; c.bottom = -span; c.near = .1; c.far = depth; c.updateProjectionMatrix();
+  sun.shadow.bias = -.0012 * 20 / depth; sun.shadow.normalBias = span * .0035;
+  sun.shadow.radius = soft * depth / (2 * span);
+}
+// Standard materials borrow the grain texture through this little patch.
+function grained(m, color, normal = '') {
+  m.onBeforeCompile = s => {
+    s.uniforms.uGrain = U.uGrain; if (m.extra) Object.assign(s.uniforms, m.extra);
+    s.vertexShader = s.vertexShader.replace('#include <common>', '#include <common>\nvarying vec3 vR;\n' + (m.headVert || '')).replace('#include <beginnormal_vertex>', '#include <beginnormal_vertex>\n' + (m.normalVert || ''))
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvR = position;\n' + (m.bodyVert || ''));
+    s.fragmentShader = s.fragmentShader.replace('#include <common>', '#include <common>\nprecision highp sampler3D;\nuniform sampler3D uGrain; varying vec3 vR;')
+      .replace('#include <color_fragment>', '#include <color_fragment>\n' + color).replace('#include <normal_fragment_maps>', '#include <normal_fragment_maps>\n' + normal);
+  };
+  return m;
+}
+const bounce = (sky, groundCol, k) => new THREE.HemisphereLight(sky, groundCol, k);
+
+/* ---------- the room ---------- */
+const ROOM_LIGHT = {
+  dir: V(-.62, .72, .78), color: [3.5, 3.25, 2.75], target: V(0, -.8, 0), span: 5.6, depth: 34, room: 1, soft: .030,
+  amb: [[.62, .48, .22], [.84, .90, .98], [.86, .82, .72], [.44, .32, .18], [.70, .68, .62], [.78, .58, .20]],
+};
+const TABLE_Y = -2.78, BOX = { x: 0, z: 1.55, w: 1.42, h: .96, d: 1.06 }, SLOT = V(BOX.x, TABLE_Y + BOX.h, BOX.z);
+
+function makeBox() {
+  const g = new Group(), { w, h, d } = BOX, rad = .07;
+  const geo = new THREE.BoxGeometry(w, h, d, 22, 16, 18), p = geo.attributes.position, n = geo.attributes.normal, f = new Float32Array(p.count * 3), v = V(), q = V(), flat = new Float32Array(n.array);
+  for (let i = 0; i < p.count; i++) {
+    v.fromBufferAttribute(p, i); f.set([v.x / w * 2, v.y / h * 2, v.z / d * 2], i * 3);
+    q.set(clamp(v.x, -w / 2 + rad, w / 2 - rad), clamp(v.y, -h / 2 + rad, h / 2 - rad), clamp(v.z, -d / 2 + rad, d / 2 - rad));
+    const face = V().fromBufferAttribute(n, i); v.sub(q); if (v.lengthSq() < 1e-9) v.copy(face); v.normalize(); q.addScaledVector(v, rad);
+    p.setXYZ(i, q.x, q.y + h / 2, q.z); n.setXYZ(i, v.x, v.y, v.z);
+  }
+  geo.setAttribute('aFace', new THREE.BufferAttribute(f, 3));
+  const art = document.createElement('canvas'); art.width = art.height = 512;      // a cheerful print: little fish and bubbles
+  const c = art.getContext('2d'); c.fillStyle = '#2aa3ad'; c.fillRect(0, 0, 512, 512);
+  const fish = (x, y, s, dir, col) => { c.save(); c.translate(x, y); c.scale(s * dir, s); c.fillStyle = col; c.beginPath(); c.ellipse(0, 0, 30, 15, 0, 0, 7); c.fill(); c.beginPath(); c.moveTo(-24, 0); c.lineTo(-48, -15); c.lineTo(-42, 0); c.lineTo(-48, 15); c.fill(); c.fillStyle = '#1d6f78'; c.beginPath(); c.arc(16, -4, 3.4, 0, 7); c.fill(); c.strokeStyle = '#1d6f78'; c.lineWidth = 2; c.beginPath(); c.arc(4, 0, 11, -1, 1); c.stroke(); c.restore(); };
+  for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) { const x = i * 128 + (j % 2 ? 96 : 32), y = j * 128 + 64; for (const ox of [0, -512]) fish(x + ox, y, 1.05, j % 2 ? -1 : 1, (i + j) % 3 ? '#fdf6e6' : '#ffd24d'); c.strokeStyle = 'rgba(255,255,255,.55)'; c.lineWidth = 3; c.beginPath(); c.arc((x + 64) % 512, y - 34, 7, 0, 7); c.stroke(); c.beginPath(); c.arc((x + 78) % 512, y - 52, 4, 0, 7); c.stroke(); }
+  const map = new THREE.CanvasTexture(art); map.colorSpace = THREE.SRGBColorSpace; map.wrapS = map.wrapT = THREE.RepeatWrapping; map.anisotropy = 8;
+  const u = { uSwell: { value: 0 }, uPoke: { value: new THREE.Vector4(0, 0, 0, 0) }, uTime: U.uTime };
+  const SWELL = `attribute vec3 aFace; uniform float uSwell, uTime; uniform vec4 uPoke;
+    vec3 puff( vec3 f ) { vec3 a = 1. - f * f; vec3 o = sign( f ) * vec3( a.y * a.z * .5, a.x * a.z * .8, a.x * a.y * .6 ) * step( .985, abs( f ) );
+      o.xz += f.xz * sqrt( max( a.y, 0. ) ) * vec2( .36, .32 ); o.xz += f.xz * step( .985, f.y ) * vec2( .16, .22 );
+      float lump = 1. + .22 * sin( f.x * 5. + uTime * 13. ) * sin( f.y * 4. - uTime * 9. ) * sin( f.z * 5. + uTime * 7. );
+      return o * uSwell * lump + o * uPoke.w * exp( - dot( f - uPoke.xyz, f - uPoke.xyz ) * 5. ); }`;
+  const card = new THREE.MeshStandardMaterial({ roughness: .62, map }); card.extra = u; card.headVert = SWELL;
+  card.normalVert = `vec3 e1 = vec3( .04, 0., 0. ), pf = puff( aFace ); vec3 nn = abs( normal );
+    objectNormal = normalize( normal - vec3( nn.x < .9 ? dot( puff( aFace + e1.xyy ) - pf, normal ) : 0., nn.y < .9 ? dot( puff( aFace + e1.yxy ) - pf, normal ) : 0., nn.z < .9 ? dot( puff( aFace + e1.yyx ) - pf, normal ) : 0. ) * 32. );`;
+  card.bodyVert = 'transformed += puff( aFace ); transformed.y += uSwell * .12;';
+  grained(card, 'diffuseColor.rgb *= .92 + .16 * texture( uGrain, vR * 1.9 ).b;');
+  const uv = geo.attributes.uv;
+  for (let i = 0; i < p.count; i++) { const a = abs(flat[i * 3]), b = abs(flat[i * 3 + 1]); const X = p.getX(i), Y = p.getY(i), Z = p.getZ(i); if (b > .7) uv.setXY(i, .004, .996); else if (a > .7) uv.setXY(i, Z * .72 + .2, Y * .72 + .12); else uv.setXY(i, X * .72 + .07, Y * .72 + .12); }
+  const shell = new Mesh(geo, card); shell.castShadow = shell.receiveShadow = true; g.add(shell);
+  const depth = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
+  depth.onBeforeCompile = s => { Object.assign(s.uniforms, u); s.vertexShader = s.vertexShader.replace('#include <common>', '#include <common>\n' + SWELL).replace('#include <begin_vertex>', '#include <begin_vertex>\ntransformed += puff( aFace ); transformed.y += uSwell * .12;'); };
+  shell.customDepthMaterial = depth;
+
+  /* the slot: dark inside, with a lip of clear film */
+  const slot = new Group(); g.add(slot);
+  const hole = new Mesh(new THREE.CircleGeometry(1, 40).rotateX(-PI / 2), new THREE.MeshBasicMaterial({ color: '#0d1a1c' })); hole.scale.set(.40, 1, .17); hole.position.y = .004;
+  const lipGeo = new THREE.TorusGeometry(1, .07, 8, 48).rotateX(PI / 2), lip = new Mesh(lipGeo, new THREE.MeshPhysicalMaterial({ color: '#e9f4f4', roughness: .2, clearcoat: 1, transparent: true, opacity: .85 }));
+  lip.scale.set(.41, .22, .18); lip.castShadow = true; slot.add(hole, lip);
+  return { g, u, slot, shell };
+}
+
+function makeTuft() {                                      // the gathered corner of a tissue, two points up
+  const nu = 72, nv = 14, P = [], I = [];
+  for (let j = 0; j <= nv; j++) for (let i = 0; i <= nu; i++) {
+    const a = i / nu * TAU, v = j / nv, fold = 1 + (.34 * cos(a * 6 + 1) + .16 * cos(a * 11)) * (1 - v * .45), rx = (.20 + .20 * v * v) * fold, rz = (.07 + .13 * v) * fold;
+    P.push(cos(a) * rx * (1 - .25 * v), v * (.34 + .20 * abs(cos(a)) ** 3 + .05 * sin(a * 5)), sin(a) * rz + .05 * v * sin(a * 2));
+    if (j < nv && i < nu) { const o = j * (nu + 1) + i; I.push(o, o + nu + 1, o + 1, o + 1, o + nu + 1, o + nu + 2); }
+  }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(P, 3)); g.setIndex(I); g.computeVertexNormals();
+  const m = new Mesh(g, lit({
+    side: THREE.DoubleSide,
+    vertexShader: 'varying vec3 vN, vP, vQ; void main() { vQ = position; vec4 worldPosition = modelMatrix * vec4( position, 1. ); vP = worldPosition.xyz; vN = normalize( mat3( modelMatrix ) * normal ); vec3 transformedNormal = mat3( viewMatrix ) * vN;\n#include <shadowmap_vertex>\ngl_Position = projectionMatrix * viewMatrix * worldPosition; }',
+    fragmentShader: `varying vec3 vN, vP, vQ; void main() { vec3 N = normalize( vN ) * ( gl_FrontFacing ? 1. : - 1. ); float nl = dot( N, uSunDir );
+      vec3 c = vec3( .92, .92, .91 ) * ( .88 + .2 * texture( uGrain, vQ * 2.4 ).b ) * ( uSunCol * sunlight() * ( clamp( nl, 0., 1. ) * .7 + .18 ) + ambient( N ) * mix( .35, 1., smoothstep( 0., .25, vQ.y ) ) ); gl_FragColor = vec4( c, 1. ); }`,
+  }));
+  m.castShadow = m.receiveShadow = true;
+  return m;
+}
+
+function makeRoom() {
+  const scene = new THREE.Scene(), g = new Group(); scene.add(g, bounce('#fff3dc', '#b88a3a', 2.3)); addSun(scene);
+  const wall = new Mesh(new THREE.PlaneGeometry(60, 40), grained(new THREE.MeshStandardMaterial({ color: '#efb52c', roughness: .92 }),
+    'diffuseColor.rgb *= .95 + .1 * texture( uGrain, vec3( vR.xy * .035, .4 ) ).b;', `
+    vec2 gr = vec2( 0. );
+    for ( int i = 0; i < 2; i ++ ) { float k = i == 0 ? .16 : .95, e0 = .012; vec3 q0 = vec3( vR.xy * k, .3 + float( i ) * .4 );
+      gr += ( i == 0 ? 1. : .55 ) * vec2( texture( uGrain, q0 + vec3( e0, 0., 0. ) ).b - texture( uGrain, q0 - vec3( e0, 0., 0. ) ).b, texture( uGrain, q0 + vec3( 0., e0, 0. ) ).b - texture( uGrain, q0 - vec3( 0., e0, 0. ) ).b ); }
+    normal = normalize( normal + vec3( - gr * .42, 0. ) );`));
+  wall.position.set(0, 2, -3.4); wall.receiveShadow = true; g.add(wall);
+  const oak = grained(new THREE.MeshPhysicalMaterial({ color: '#b87842', roughness: .48, clearcoat: .35, clearcoatRoughness: .35 }), `
+    float board = floor( vR.z / .62 + .2 ), edge = abs( fract( vR.z / .62 + .2 ) - .5 ) * 2.;
+    vec3 wq = vec3( vR.x * .045 + board * .37, vR.y * .5, vR.z * .9 + board * 1.7 );
+    float ringv = texture( uGrain, wq ).b * 7. + texture( uGrain, wq * vec3( 2., 1., 3.5 ) ).b * 2.4, line = abs( fract( ringv ) - .5 ) * 2.;
+    float pore = texture( uGrain, vec3( vR.x * .35, .3, vR.z * 7. ) ).b;
+    diffuseColor.rgb *= ( .62 + .55 * smoothstep( .0, .9, line ) ) * ( .78 + .42 * pore ) * ( .9 + .2 * fract( board * .618 ) );
+    diffuseColor.rgb *= mix( .35, 1., smoothstep( .999, .965, edge ) );`, '');
+  const table = new Mesh(new THREE.BoxGeometry(16, .34, 4.2), oak);
+  table.position.set(0, TABLE_Y - .17, 2.35); table.receiveShadow = table.castShadow = true; g.add(table);
+  const box = makeBox(); box.g.position.set(BOX.x, TABLE_Y, BOX.z); g.add(box.g);
+  const tuft = makeTuft(); g.add(tuft);
+
+  /* the window itself stays out of frame; only the shadow of its frame falls on the wall */
+  const barM = new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: false }), d = ROOM_LIGHT.dir.clone().normalize(), frame = new Group();
+  const bar = (w, h, x, y) => { const m = new Mesh(new THREE.BoxGeometry(w, h, .1), barM); m.position.set(x, y, 0); m.castShadow = true; frame.add(m); };
+  bar(.34, 16, -3.4, 0); bar(.34, 16, 4.3, 0); bar(16, .34, 0, 3.9); bar(4, 30, -6.4, 0); bar(4, 30, 7.6, 0); bar(30, 5, 0, 9.4);
+  frame.position.copy(d).multiplyScalar(11.5).add(V(0, -.6, 0)); frame.lookAt(V(0, -.6, 0)); g.add(frame);
+
+  return { scene, g, wall, table, box, tuft };
+}
+
+/* ---------- outside: meadow, sky and the little yellow house ---------- */
+const SMALL = .15;                                          // size of dog and kittens next to the house
+const MEADOW_LIGHT = {
+  dir: V(-.62, .74, .60), color: [3.7, 3.45, 3.0], target: V(0, 1.6, 0), span: 7, depth: 44, room: 0, soft: .016,
+  amb: [[.60, .74, .88], [.66, .80, .96], [.70, .95, 1.32], [.22, .33, .10], [.62, .76, .90], [.50, .64, .80]],
+};
+const groundY = (x, z) => .05 * sin(x * .55 + 1) * cos(z * .48) + .025 * sin(x * 1.3 + z * .9) - .012 * Math.hypot(x, z) * ease(3, 16, Math.hypot(x, z));
+
+function skyMaterial() {
+  return new THREE.ShaderMaterial({
+    side: THREE.BackSide, depthWrite: false, uniforms: { ...U },
+    vertexShader: 'varying vec3 vD; void main() { vD = position; gl_Position = projectionMatrix * vec4( mat3( viewMatrix ) * position, 1. ); gl_Position.z = gl_Position.w * .99999; }',
+    fragmentShader: GLSL_LIGHT + `varying vec3 vD;
+      float fbm( vec3 p ) { return texture( uGrain, p ).b * .5 + texture( uGrain, p * 2.1 + .3 ).b * .26 + texture( uGrain, p * 4.3 + .1 ).b * .14 + texture( uGrain, p * 9.1 ).b * .07 + texture( uGrain, p * 19. ).b * .035; }
+      void main() {
+        vec3 d = normalize( vD ); float h = max( d.y, 0. );
+        vec3 c = mix( vec3( .46, .74, 1.0 ), vec3( .06, .25, .78 ), pow( h, .6 ) );
+        float s = max( dot( d, uSunDir ), 0. );
+        c += vec3( 1., .85, .6 ) * ( pow( s, 12. ) * .16 + pow( s, 220. ) * 1.2 );
+        vec2 q = vec2( atan( d.x, - d.z ) * 1.9, asin( clamp( d.y, 0., 1. ) ) * 2.3 );                  // the seam sits behind the camera
+        vec3 p = vec3( q * vec2( .21, .33 ) + vec2( uTime * .0022 + .62, .17 ), .31 );
+        p.xy += ( vec2( texture( uGrain, p * 1.7 ).b, texture( uGrain, p * 1.7 + .5 ).b ) - .5 ) * .07;
+        float base = fbm( p ) + .018 * texture( uGrain, p * 9. ).r, lit2 = fbm( p + vec3( normalize( vec2( -.5, .8 ) ) * .035, 0. ) );
+        float band = smoothstep( .02, .12, d.y ) * smoothstep( 1., .45, d.y ), cover = smoothstep( .535, .605, base + .05 * band - .03 );
+        float top = clamp( .55 + ( base - lit2 ) * 7.5, 0., 1. ), thick = smoothstep( .56, .76, base );
+        vec3 cloud = mix( vec3( .56, .66, .82 ), vec3( 1.62, 1.58, 1.50 ), top * .85 + .15 * ( 1. - thick ) );
+        c = mix( c, cloud, cover * band * .97 );
+        c = mix( c, vec3( .74, .88, .98 ), smoothstep( .13, -.03, d.y ) * .75 );
+        gl_FragColor = vec4( c, 1. );
+      }`,
+  });
+}
+
+function makeMeadow() {
+  const scene = new THREE.Scene(), r = rng(11); addSun(scene);
+  scene.fog = new THREE.FogExp2(lin('#b7dcf2'), .0095);
+  const sky = new Mesh(new THREE.SphereGeometry(150, 32, 20), skyMaterial()); sky.frustumCulled = false; sky.renderOrder = -1; scene.add(sky);
+
+  /* ground and hills */
+  const turf = new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 1, vertexColors: true });
+  turf.onBeforeCompile = s => {
+    s.uniforms.uGrain = U.uGrain;
+    s.vertexShader = s.vertexShader.replace('#include <common>', '#include <common>\nvarying vec3 vR;').replace('#include <begin_vertex>', '#include <begin_vertex>\nvR = ( modelMatrix * vec4( position, 1. ) ).xyz;');
+    s.fragmentShader = s.fragmentShader.replace('#include <common>', '#include <common>\nprecision highp sampler3D;\nuniform sampler3D uGrain; varying vec3 vR;')
+      .replace('#include <color_fragment>', `#include <color_fragment>
+      float m1 = texture( uGrain, vR * vec3( .05, .05, .05 ) ).b, m2 = texture( uGrain, vR * .45 ).b, m3 = texture( uGrain, vR * 3.1 ).b;
+      diffuseColor.rgb *= ( .55 + .5 * m1 + .28 * m2 ) * ( .74 + .5 * m3 );
+      diffuseColor.rgb = mix( diffuseColor.rgb, diffuseColor.rgb * vec3( 1.5, 1.2, .6 ), smoothstep( .52, .7, m1 * .6 + m2 * .4 ) * .5 );`);
+  };
+  const tintGeo = (g, f) => { const p = g.attributes.position, c = new Float32Array(p.count * 3); for (let i = 0; i < p.count; i++) { const q = f(p.getX(i), p.getY(i), p.getZ(i)); c.set([q.r, q.g, q.b], i * 3); } g.setAttribute('color', new THREE.BufferAttribute(c, 3)); return g; };
+  const green = lin('#5d9a2c'), deep = lin('#3f7d2a'), path = lin('#c9a873');
+  const pg = new THREE.PlaneGeometry(64, 64, 110, 110).rotateX(-PI / 2), pp = pg.attributes.position;
+  for (let i = 0; i < pp.count; i++) pp.setY(i, groundY(pp.getX(i), pp.getZ(i)));
+  pg.computeVertexNormals();
+  tintGeo(pg, () => green);
+  const ground = new Mesh(pg, turf); ground.receiveShadow = true; scene.add(ground);
+  const hillH = (x, z) => 3.1 * ease(16, 46, Math.hypot(x, z)) * (1 + sin(x * .13 + z * .05) * .55 + sin(x * .05 - z * .11 + 2) * .7) - 1.2;
+  const hg = new THREE.RingGeometry(20, 130, 90, 22).rotateX(-PI / 2), hp = hg.attributes.position;
+  for (let i = 0; i < hp.count; i++) hp.setY(i, hillH(hp.getX(i), hp.getZ(i)));
+  hg.computeVertexNormals(); tintGeo(hg, (x, y, z) => green.clone().lerp(deep, .5 + .5 * sin(x * .2 + z * .17)));
+  scene.add(new Mesh(hg, turf));
+
+  /* round trees */
+  const tree = new THREE.IcosahedronGeometry(1, 5), tp = tree.attributes.position, tn = V();
+  for (let i = 0; i < tp.count; i++) { tn.fromBufferAttribute(tp, i); const k = 1 + .13 * sin(tn.x * 7 + 1) * sin(tn.y * 6) * sin(tn.z * 7) + .07 * sin(tn.x * 17) * sin(tn.y * 15 + 2) * sin(tn.z * 16); tp.setXYZ(i, tn.x * k, tn.y * k, tn.z * k); }
+  { const c = tree.attributes.normal; for (let i = 0; i < tp.count; i++) { tn.fromBufferAttribute(tp, i).normalize(); c.setXYZ(i, tn.x, tn.y, tn.z); } }
+  const leaf = new THREE.MeshStandardMaterial({ color: '#4a8a2c', roughness: 1 });
+  leaf.onBeforeCompile = s => {
+    s.uniforms.uGrain = U.uGrain;
+    s.vertexShader = s.vertexShader.replace('#include <common>', '#include <common>\nvarying vec3 vR;').replace('#include <begin_vertex>', '#include <begin_vertex>\nvR = position + vec3( instanceMatrix[ 3 ].x );');
+    s.fragmentShader = s.fragmentShader.replace('#include <common>', '#include <common>\nprecision highp sampler3D;\nuniform sampler3D uGrain; varying vec3 vR;')
+      .replace('#include <color_fragment>', '#include <color_fragment>\nfloat lf = texture( uGrain, vR * .62 ).r, lb = texture( uGrain, vR * .21 ).b; diffuseColor.rgb *= ( .38 + 1.0 * lf ) * ( .62 + .8 * lb ); diffuseColor.rgb = mix( diffuseColor.rgb, diffuseColor.rgb * vec3( 1.5, 1.25, .5 ), lf * .5 );')
+      .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
+      vec3 tx = vec3( texture( uGrain, vR * .62 + vec3( .01, 0., 0. ) ).r, texture( uGrain, vR * .62 + vec3( 0., .01, 0. ) ).r, texture( uGrain, vR * .62 + vec3( 0., 0., .01 ) ).r ) - lf;
+      vec3 ty = vec3( texture( uGrain, vR * .21 + vec3( .02, 0., 0. ) ).b, texture( uGrain, vR * .21 + vec3( 0., .02, 0. ) ).b, texture( uGrain, vR * .21 + vec3( 0., 0., .02 ) ).b ) - lb;
+      normal = normalize( normal - mat3( viewMatrix ) * ( tx * 1.6 + ty * 3.2 ) );`);
+  };
+  const spots = [];
+  for (let i = 0; i < 70; i++) { const a = r() * TAU, d = 17 + r() * 46, x = cos(a) * d, z = sin(a) * d; if (z > 4 && abs(x) < 10) continue; spots.push([x, z, 1.1 + r() * 1.5]); }
+  spots.push([-6.5, -8, 1.7], [7.4, -9.5, 2.1], [-9, -13, 2.2], [4.6, -15, 1.9]);
+  const trees = new THREE.InstancedMesh(tree, leaf, spots.length * 3), trunks = new THREE.InstancedMesh(new THREE.CylinderGeometry(.12, .2, 2, 8), new THREE.MeshStandardMaterial({ color: '#6b4a30', roughness: 1 }), spots.length);
+  const M = new Matrix4(), Q = new Quaternion(), col = new Color();
+  spots.forEach(([x, z, s], i) => {
+    const y = Math.hypot(x, z) > 20 ? max(groundY(x, z), hillH(x, z)) : groundY(x, z);
+    trunks.setMatrixAt(i, M.compose(V(x, y + s * .6, z), Q.identity(), V(s, s * .8, s)));
+    for (let k = 0; k < 3; k++) {
+      trees.setMatrixAt(i * 3 + k, M.compose(V(x + (k - 1) * s * .55, y + s * (1.75 + (k === 1 ? .55 : 0)), z + (r() - .5) * s * .6), Q.setFromAxisAngle(V(0, 1, 0), r() * 6), V(s * .8, s * .78, s * .8)));
+      trees.setColorAt(i * 3 + k, col.setHSL(.25 + r() * .05, .2, .75 + r() * .2));
+    }
+  });
+  trees.frustumCulled = trunks.frustumCulled = false; trees.castShadow = true;
+  scene.add(trees, trunks);
+
+  const leafArt = document.createElement('canvas'); leafArt.width = leafArt.height = 128;
+  { const c = leafArt.getContext('2d'), q = rng(31); for (let i = 0; i < 46; i++) { const a = q() * TAU, d = 46 * sqrt(q()), g = 120 + q() * 135; c.save(); c.translate(64 + cos(a) * d, 64 + sin(a) * d); c.rotate(q() * TAU); c.fillStyle = `rgb(${g},${g},${g})`; c.beginPath(); c.moveTo(-11, 0); c.quadraticCurveTo(0, -8, 12, 0); c.quadraticCurveTo(0, 8, -11, 0); c.fill(); c.restore(); } }
+  const leafMap = new THREE.CanvasTexture(leafArt); leafMap.generateMipmaps = true;
+  const PER = 118, cards = new THREE.InstancedBufferGeometry(), cq = new THREE.PlaneGeometry(1, 1), cP = new Float32Array(spots.length * 3 * PER * 4), cN = new Float32Array(spots.length * 3 * PER * 4);
+  for (let b = 0, o = 0; b < spots.length * 3; b++) {
+    trees.getMatrixAt(b, M); const e = M.elements, R = Math.hypot(e[0], e[1], e[2]);
+    for (let i = 0; i < PER; i++, o += 4) { const y = 1 - 1.75 * (i + .5) / PER, rr = sqrt(1 - y * y), a = i * 2.39996 + b; cP.set([e[12] + cos(a) * rr * R * 1.03, e[13] + y * R * 1.0, e[14] + sin(a) * rr * R * 1.03, R * (.42 + r() * .26)], o); cN.set([cos(a) * rr, y, sin(a) * rr, r()], o); }
+  }
+  cards.setAttribute('position', cq.attributes.position); cards.setAttribute('uv', cq.attributes.uv); cards.setIndex(cq.index);
+  cards.setAttribute('iAt', new THREE.InstancedBufferAttribute(cP, 4)); cards.setAttribute('iUp', new THREE.InstancedBufferAttribute(cN, 4)); cards.instanceCount = cP.length / 4;
+  const foliage = new Mesh(cards, lit({
+    side: THREE.DoubleSide, alphaToCoverage: true, uniforms: { tLeaf: { value: leafMap } }, defines: { LITE_SHADOW: 1 },
+    vertexShader: `attribute vec4 iAt, iUp; uniform float uTime; varying vec3 vN, vP; varying vec2 vQ; varying float vS;
+      void main() { vQ = uv; vS = iUp.w; vN = iUp.xyz; float a = iUp.w * 6.28 + sin( uTime * 1.3 + iAt.x + iAt.z ) * .10;
+        vec3 n = normalize( iUp.xyz + .8 * vec3( sin( iUp.w * 40. ), cos( iUp.w * 23. ), sin( iUp.w * 71. ) ) ), x = normalize( cross( vec3( .01, 1., .02 ), n ) ), y = cross( n, x ); vec2 q = mat2( cos( a ), sin( a ), - sin( a ), cos( a ) ) * position.xy;
+        vec4 worldPosition = vec4( iAt.xyz + ( x * q.x + y * q.y ) * iAt.w, 1. ); vP = worldPosition.xyz; vec3 transformedNormal = mat3( viewMatrix ) * vN;
+        #include <shadowmap_vertex>
+        gl_Position = projectionMatrix * viewMatrix * worldPosition; }`,
+    fragmentShader: `varying vec3 vN, vP; varying vec2 vQ; varying float vS; uniform sampler2D tLeaf;
+      void main() { vec4 t = texture2D( tLeaf, vQ ); float a = ( t.a - .42 ) / max( fwidth( t.a ), .02 ) + .5; if ( a <= .05 ) discard;
+        vec3 N = normalize( vN ); float nl = dot( N, uSunDir );
+        vec3 c = mix( vec3( .040, .150, .016 ), vec3( .155, .300, .036 ), t.r * .7 + vS * .3 ) * ( .72 + .5 * smoothstep( -.8, .7, N.y ) ) * ( uSunCol * ( clamp( nl * .75 + .25, 0., 1. ) ) + ambient( N ) * .9 );
+        float f = 1. - exp( - pow( .0095 * length( cameraPosition - vP ), 2. ) ); gl_FragColor = vec4( mix( c, vec3( .50, .73, .88 ), f ), clamp( a, 0., 1. ) ); }`,
+  }));
+  foliage.frustumCulled = false; scene.add(foliage);
+
+  /* grass */
+  const wind = `vec3 breeze( vec3 o, float k ) { float w = sin( uTime * 1.7 + o.x * 1.1 + o.z * .7 ) * .5 + sin( uTime * 3.9 + o.x * 3.7 - o.z * 2.1 ) * .22; return vec3( .55 + w, 0., .25 * w ) * k * k; }`;
+  const tuft = (blades, seed) => {
+    const q = rng(seed), P = [], K = [], I = [];
+    for (let i = 0; i < blades; i++) {
+      const a = q() * TAU, d = q() * .55, x = cos(a) * d, z = sin(a) * d, f = q() * TAU, w = .055 + q() * .04, h = .65 + q() * .6, lx = (q() - .5) * .7, lz = (q() - .5) * .7, b = P.length / 3;
+      for (const [k, ww] of [[0, 1], [.5, .8], [1, 0]]) {
+        const L = k * k;
+        P.push(x + cos(f) * w * ww + lx * L, h * k, z + sin(f) * w * ww + lz * L); K.push(k, q());
+        if (ww) { P.push(x - cos(f) * w * ww + lx * L, h * k, z - sin(f) * w * ww + lz * L); K.push(k, i / blades); }
+      }
+      I.push(b, b + 1, b + 2, b + 1, b + 3, b + 2, b + 2, b + 3, b + 4);
+    }
+    return { P, K, I };
+  };
+  const grassMat = lit({
+    side: THREE.DoubleSide, defines: { LITE_SHADOW: 1 }, uniforms: { uPress: { value: new THREE.Vector4(0, 0, 0, 0) } },
+    vertexShader: `attribute vec2 aK; attribute vec4 iAt; attribute vec2 iSeed; uniform float uTime; uniform vec4 uPress; varying vec3 vP, vN; varying vec2 vK; varying float vS;
+      ${wind}
+      void main() { float c = cos( iSeed.x * 6.28 ), s = sin( iSeed.x * 6.28 ); vec3 p = position; p.xz = mat2( c, s, - s, c ) * p.xz;
+        vec3 o = iAt.xyz; float flat1 = uPress.w * smoothstep( uPress.z, uPress.z * .4, length( o.xz - uPress.xy ) );
+        p.y *= 1. - .8 * flat1; p += breeze( o, aK.x ) * .55; vK = vec2( aK.x, iSeed.y ); vS = aK.y;
+        vec4 worldPosition = vec4( o + p * iAt.w, 1. ); vP = worldPosition.xyz; vN = normalize( vec3( p.x * .6, 1., p.z * .6 ) );
+        vec3 transformedNormal = mat3( viewMatrix ) * vN;
+        #include <shadowmap_vertex>
+        gl_Position = projectionMatrix * viewMatrix * worldPosition; }`,
+    fragmentShader: `varying vec3 vP, vN; varying vec2 vK; varying float vS;
+      void main() { vec3 E = normalize( cameraPosition - vP ), N = normalize( vN ); float sh = sunlight();
+        vec3 a = mix( vec3( .035, .105, .012 ), mix( vec3( .17, .38, .035 ), vec3( .36, .46, .06 ), vK.y * .8 + vS * .3 ), pow( vK.x, .8 ) );
+        float through = pow( max( dot( - E, uSunDir ) * .5 + .5, 0. ), 3. );
+        vec3 c = a * ( uSunCol * sh * ( .42 + .25 * dot( N, uSunDir ) + through * .7 ) + ambient( N ) * ( .35 + .65 * vK.x ) );
+        c += vec3( .05 ) * uSunCol * sh * pow( vK.x, 3. ) * ( .3 + .7 * vS );
+        float f = 1. - exp( - pow( .0095 * length( cameraPosition - vP ), 2. ) ); gl_FragColor = vec4( mix( c, vec3( .52, .72, .87 ), f ), 1. ); }`,
+  });
+  const field = (n, seed, blades, place) => {
+    const { P, K, I } = tuft(blades, seed), q = rng(seed + 1), g = new THREE.InstancedBufferGeometry(), A = new Float32Array(n * 4), S = new Float32Array(n * 2);
+    g.setAttribute('position', new THREE.Float32BufferAttribute(P, 3)); g.setAttribute('aK', new THREE.Float32BufferAttribute(K, 2)); g.setIndex(I);
+    for (let i = 0; i < n; i++) { const [x, z, s] = place(q); A.set([x, groundY(x, z) - .01, z, s], i * 4); S.set([q(), q()], i * 2); }
+    g.setAttribute('iAt', new THREE.InstancedBufferAttribute(A, 4)); g.setAttribute('iSeed', new THREE.InstancedBufferAttribute(S, 2)); g.instanceCount = n;
+    const m = new Mesh(g, grassMat); m.frustumCulled = false; m.receiveShadow = true; scene.add(m); return m;
+  };
+  const wide = field(9000, 4, 7, q => { const a = q() * TAU, d = 1 + 13 * q() ** .62; return [cos(a) * d, sin(a) * d * 1.1 + 1.5, .12 + q() * .11]; });
+  const close = field(7500, 8, 7, q => {                    // short where the kittens line up
+    const x = (q() - .5) * 3.4, z = 3.1 + (q() - .5) * 4.2, k = clamp((z - 1.9) / 2.65), lx = lerp(-.86, .22, k), gap = Math.hypot(x - lx, max(0, abs(z - 3.25) - 1.4));
+    return [x, z, (.045 + q() * .045) * lerp(.42, 1, ease(.12, .34, gap))];
+  });
+
+  /* daisies and poppies */
+  const fl = new THREE.InstancedBufferGeometry(), fp = [], fc = [], fi = [];
+  for (let i = 0; i < 9; i++) { const a = i / 9 * TAU, b = (i + .8) / 9 * TAU, m = (a + b) / 2, o = fp.length / 3; fp.push(0, 0, 0, cos(a) * .7, .12, sin(a) * .7, cos(m), .2, sin(m), cos(b) * .7, .12, sin(b) * .7); fc.push(1, 1, 1, 1); fi.push(o, o + 2, o + 1, o, o + 3, o + 2); }
+  { const o = fp.length / 3; fp.push(0, .1, 0); fc.push(0); for (let i = 0; i < 9; i++) { const a = i / 9 * TAU; fp.push(cos(a) * .3, .06, sin(a) * .3); fc.push(0); fi.push(o, o + 1 + (i + 1) % 9, o + 1 + i); } }
+  fl.setAttribute('position', new THREE.Float32BufferAttribute(fp, 3)); fl.setAttribute('aPetal', new THREE.Float32BufferAttribute(fc, 1)); fl.setIndex(fi);
+  const FN = 520, fa = new Float32Array(FN * 4), ft = new Float32Array(FN * 3), q2 = rng(77);
+  for (let i = 0; i < FN; i++) {
+    const nearby = i < 150, x = nearby ? (q2() - .5) * 3.4 : (q2() - .5) * 18, z = nearby ? 2.9 + (q2() - .5) * 3.4 : 1 + (q2() - .5) * 18, s = nearby ? .016 + q2() * .012 : .035 + q2() * .03;
+    fa.set([x, groundY(x, z) + (nearby ? .05 : .13) + q2() * .03, z, s], i * 4);
+    const c = q2() < .62 ? lin('#fbf7ee') : q2() < .6 ? lin('#e8402c') : lin('#f2a9c4'); ft.set([c.r, c.g, c.b], i * 3);
+  }
+  fl.setAttribute('iAt', new THREE.InstancedBufferAttribute(fa, 4)); fl.setAttribute('iTint', new THREE.InstancedBufferAttribute(ft, 3)); fl.instanceCount = FN;
+  const flowers = new Mesh(fl, lit({
+    side: THREE.DoubleSide, defines: { LITE_SHADOW: 1 },
+    vertexShader: `attribute float aPetal; attribute vec4 iAt; attribute vec3 iTint; uniform float uTime; varying vec3 vC, vN, vP; ${wind}
+      void main() { vC = mix( vec3( .95, .55, .04 ), iTint, aPetal ); vec3 p = position; p.yz = mat2( .86, -.5, .5, .86 ) * p.yz; vN = normalize( vec3( 0., .86, .5 ) );
+        vec4 worldPosition = vec4( iAt.xyz + p * iAt.w + breeze( iAt.xyz, 1. ) * iAt.w * .8, 1. ); vP = worldPosition.xyz; vec3 transformedNormal = mat3( viewMatrix ) * vN;
+        #include <shadowmap_vertex>
+        gl_Position = projectionMatrix * viewMatrix * worldPosition; }`,
+    fragmentShader: 'varying vec3 vC, vN, vP; void main() { gl_FragColor = vec4( vC * ( uSunCol * sunlight() * .8 + ambient( vN ) ), 1. ); }',
+  }));
+  flowers.frustumCulled = false; flowers.receiveShadow = true; scene.add(flowers);
+
+  /* the house, already cut into the pieces it will fall into */
+  const HW = 1.02, HD = .92, HH = 1.22, hu = rubbleUniforms(0, V(0, .7, 0), 8.5), rub = new Rubble(), q = rng(5);
+  const out = (c, pow2) => { const v = V(c.x, 0, c.z).normalize().multiplyScalar((1.5 + q() * 3.2) * pow2).add(V((q() - .5) * 1.4, 1.5 + q() * 3.3 * (.45 + .6 * c.y / HH), (q() - .5) * 1.4)); if (v.z > 0) { v.x += Math.sign(c.x || 1) * v.z * .35; v.z *= .62; } return v; };
+  const spin = s => [q() - .5, q() - .5, q() - .5 + .01, (2 + q() * 7) * s];
+  const yellow = lin('#efb52c'), cream = lin('#fbf3e2'), brick = lin('#b4583a'), wood = lin('#8a5a34'), glass = lin('#9fd0e6'), teal = lin('#2f8f8a');
+  const slab = (corners, thick, color, side) => {            // extruded polygon on a wall
+    const g = new THREE.BufferGeometry(), P = [], I = [], n = corners.length;
+    const put = (u, v, d) => { const w = side === 0 ? V(u, v, HD - d) : side === 1 ? V(-u, v, -HD + d) : side === 2 ? V(HW - d, v, -u) : V(-HW + d, v, u); P.push(w.x, w.y, w.z); };
+    for (const d of [min(0, thick), max(0, thick)]) for (const [u, v] of corners) put(u, v, d);
+    for (let i = 1; i < n - 1; i++) { I.push(0, i, i + 1); I.push(n, n + i + 1, n + i); }
+    for (let i = 0; i < n; i++) { const j = (i + 1) % n; I.push(i, n + i, n + j, i, n + j, j); }
+    g.setAttribute('position', new THREE.Float32BufferAttribute(P, 3)); g.setIndex(I);
+    const flat1 = g.toNonIndexed(); flat1.computeVertexNormals();
+    flat1.computeBoundingBox(); const c = flat1.boundingBox.getCenter(V());
+    rub.add(flat1, color, out(c, 1), spin(1), q() * .07);
+  };
+  const windowAt = { 0: [[-.60, .62, .24, .25], [.60, .62, .24, .25]], 2: [[0, .64, .30, .25]], 3: [[0, .64, .30, .25]], 1: [] };
+  for (let side = 0; side < 4; side++) {
+    const W = side < 2 ? HW : HD, nx = 9, ny = 6, grid = [];
+    for (let j = 0; j <= ny; j++) for (let i = 0; i <= nx; i++) grid.push([lerp(-W, W, i / nx) + (i > 0 && i < nx ? (q() - .5) * .12 : 0), HH * j / ny + (j > 0 && j < ny ? (q() - .5) * .10 : 0)]);
+    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+      const a = grid[j * (nx + 1) + i], b = grid[j * (nx + 1) + i + 1], c = grid[(j + 1) * (nx + 1) + i + 1], d = grid[(j + 1) * (nx + 1) + i];
+      const shade = yellow.clone().multiplyScalar(.95 + q() * .08);
+      if (q() < .5) { slab([a, b, c], .09, shade, side); slab([a, c, d], .09, shade, side); } else { slab([a, b, d], .09, shade, side); slab([b, c, d], .09, shade, side); }
+    }
+    if (side < 2) {                                         // gable ends
+      const G = .62; for (let i = 0; i < 6; i++) { const u0 = lerp(-W, W, i / 6), u1 = lerp(-W, W, (i + 1) / 6), h0 = HH + G * (1 - abs(u0) / W), h1 = HH + G * (1 - abs(u1) / W); slab([[u0, HH], [u1, HH], [u1, h1], [u0, h0]].filter(([u, v], k) => k < 2 || v > HH + .01), .09, yellow, side); }
+    }
+    for (const [u, v, w, h] of windowAt[side] || []) {
+      const box = (x0, y0, x1, y1, t, c) => slab([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], t, c, side);
+      for (const [a, b] of [[-1, -1], [0, -1], [-1, 0], [0, 0]]) box(u + a * w, v + b * h, u + (a + 1) * w, v + (b + 1) * h, -.006, glass);
+      for (const [x0, y0, x1, y1] of [[-w - .05, -h - .05, w + .05, -h], [-w - .05, h, w + .05, h + .05], [-w - .05, -h, -w, h], [w, -h, w + .05, h], [-.018, -h, .018, h], [-w, -.018, w, .018]]) box(u + x0, v + y0, u + x1, v + y1, -.035, cream);
+      box(u - w - .09, v - h - .09, u + w + .09, v - h - .04, -.09, cream);
+    }
+  }
+  const board = (x, y, z, w, h, d, c, pow2 = 1, rot = 0) => { const g = new THREE.BoxGeometry(w, h, d); g.rotateY(rot); g.translate(x, y, z); rub.add(g, c, out(V(x, y, z), pow2), spin(.8), q() * .05); };
+  for (let i = 0; i < 4; i++) board(-.165 + i * .11, .36, HD + .025, .105, .72, .05, teal, 1.2);
+  for (const [x, y, w, h] of [[-.25, .37, .05, .8], [.25, .37, .05, .8], [0, .77, .55, .05]]) board(x, y, HD + .03, w, h, .07, cream);
+  board(.15, .36, HD + .07, .03, .03, .03, lin('#e0b040'));
+  board(0, .03, HD + .16, .62, .06, .26, lin('#c9c2b4'), .3);
+  for (const sx of [-1, 1]) for (const sz of [-1, 1]) for (let k = 0; k < 4; k++) board(sx * HW, .15 + k * .31, sz * HD, .10, .30, .10, cream, .9);
+  for (let i = 0; i < 46; i++) board((q() - .5) * 1.5, .2 + q() * .9, (q() - .5) * 1.3, .05 + q() * .1, .04 + q() * .05, .3 + q() * .5, wood.clone().multiplyScalar(.7 + q() * .6), .8, q() * 3);   // joists and furniture
+  for (let i = 0; i < 130; i++) { const s = .03 + q() * .07; board((q() - .5) * 1.7, .1 + q() * 1.1, (q() - .5) * 1.6, s * 1.6, s, s, q() < .4 ? brick : q() < .7 ? cream : yellow, .9 + q() * .5, q() * 3); }
+  for (let i = -9; i <= 9; i++) { if (abs(i) < 2) continue; const z = 1.75, x = i * .17; board(x, .15, z, .07, .30, .025, cream, .28); if (i % 3 === 0) board(x, .17, z - .03, .5, .04, .03, cream, .25); }
+  const house = rub.build({ roughness: .8 }, hu); scene.add(house);
+
+  /* roof: one piece, because it is about to become a hat */
+  const roof = new Group(), tiles = [], RW = HW + .16, RH = .74, slope = Math.hypot(RW, RH), ang = Math.atan2(RH, RW), tileG = new THREE.CylinderGeometry(.064, .070, .24, 9, 1, true, -PI / 2, PI).rotateX(PI / 2);
+  for (const s of [-1, 1]) for (let row = 0; row < 7; row++) for (let i = 0; i < 17; i++) {
+    const k = (row + .5) / 7, lift = .062 + .012 * (row % 2);
+    tiles.push(new Matrix4().makeTranslation(s * (RW * (1 - k) + sin(ang) * lift), RH * k + cos(ang) * lift, lerp(-HD - .14, HD + .14, (i + .5) / 17)).multiply(new Matrix4().makeRotationZ(-s * ang)).multiply(new Matrix4().makeRotationY(PI / 2)));
+  }
+  const clay = new THREE.InstancedMesh(tileG, new THREE.MeshStandardMaterial({ color: '#c9512f', roughness: .75, side: THREE.DoubleSide }), tiles.length);
+  tiles.forEach((m, i) => { clay.setMatrixAt(i, m); clay.setColorAt(i, col.setHSL(.02 + q() * .025, .15 + q() * .2, .72 + q() * .28)); });
+  const deckMat = new THREE.MeshStandardMaterial({ color: '#7a4f30', roughness: .9 }), bricks = new THREE.MeshStandardMaterial({ color: '#b4583a', roughness: .9 }), pale2 = new THREE.MeshStandardMaterial({ color: '#fbf3e2', roughness: .7 });
+  const bit = (g, m, x, y, z, rz = 0) => { const o = new Mesh(g, m); o.position.set(x, y, z); o.rotation.z = rz; o.castShadow = o.receiveShadow = true; roof.add(o); return o; };
+  for (const s of [-1, 1]) { bit(new THREE.BoxGeometry(slope, .05, HD * 2 + .26), deckMat, s * RW / 2, RH / 2, 0, -s * ang); for (const z of [-1, 1]) bit(new THREE.BoxGeometry(slope, .10, .04), pale2, s * RW / 2, RH / 2 + .01, z * (HD + .15), -s * ang); }
+  const ridge = bit(new THREE.CylinderGeometry(.07, .07, HD * 2 + .3, 10), clay.material, 0, RH + .05, 0); ridge.rotation.x = PI / 2;
+  for (let k = 0; k < 5; k++) bit(new THREE.BoxGeometry(.27 + (k === 4 ? .07 : 0), .11, .27 + (k === 4 ? .07 : 0)), k === 4 ? pale2 : bricks, .52, RH * .5 + .08 + k * .112, -.35);
+  clay.castShadow = clay.receiveShadow = true; clay.frustumCulled = false; roof.add(clay);
+  roof.position.y = HH; scene.add(roof);
+
+  house.castShadow = true;
+  return { scene, sky, ground, house, hu, roof, HH, grassMat, wide, close, flowers, trees };
+}
+
+/* ---------- the cast takes its places ---------- */
+const room = makeRoom();
+const dog = makeDog();
+const mother = makeMother();
+const meadow = makeMeadow();
+for (const actor of [dog.root, mother.root]) actor.traverse(o => { if (o.material) o.material.fog = false; });
+
+/* ---------- storytelling tools ---------- */
+// key(t, [[time, value], ...]) eases from one value to the next.
+const key = (t, k) => {
+  if (t <= k[0][0]) return k[0][1];
+  for (let i = 1; i < k.length; i++) if (t < k[i][0]) return lerp(k[i - 1][1], k[i][1], ease(k[i - 1][0], k[i][0], t));
+  return k[k.length - 1][1];
+};
+const keyV = (t, k, out) => {
+  if (t <= k[0][0]) return out.copy(k[0][1]);
+  for (let i = 1; i < k.length; i++) if (t < k[i][0]) return out.lerpVectors(k[i - 1][1], k[i][1], ease(k[i - 1][0], k[i][0], t));
+  return out.copy(k[k.length - 1][1]);
+};
+const MX = new Matrix4(), QX = new Quaternion(), EX = new THREE.Euler(), SV = V(), PV = V();
+const posed = (p, rx, ry, rz, sx, sy = sx, sz = sx) => MX.compose(p, QX.setFromEuler(EX.set(rx, ry, rz, 'YXZ')), SV.set(sx, sy, sz));
+
+const sitters = new Litter(kitGeo.sit, 12, kitMats.fine), huggers = new Litter(kitGeo.hug, 12, kitMats.fine), crowd = new Litter(kitGeo.crowd, 122, kitMats.plain);
+const litters = [sitters, huggers, crowd];
+const wetPink = new THREE.MeshPhysicalMaterial({ color: '#ee7f8c', roughness: .35, clearcoat: .8 });
+const kitTongue = new Mesh(new THREE.SphereGeometry(1, 16, 12), wetPink);
+
+/* ---------- act one: the box that would not stop ---------- */
+const T = { grab: .82, fwip: 1.0, lickA: 1.92, lickB: 2.32, more: 8.25, swell: 9.2, pop: 9.85, out: 10.55 };
+const KIT = .98;                                            // kitten size next to the dog
+const pulls = [2.95, 3.32, 3.64, 3.92, 4.16, 4.37, 4.55, 4.70, 4.83, 4.94];
+const herd = (() => {                                       // where everybody lands
+  const r = rng(42), spots = [];
+  for (let layer = 0; layer < 2; layer++) for (let row = 0; row < 13; row++) for (let col = -4; col <= 4; col++) {
+    const y = -2.42 + row * .385 + (r() - .5) * .12 + layer * .17, x = (col + (row + layer & 1 ? .5 : 0)) * .435 + (r() - .5) * .12;
+    const wide = y < .3 ? 1.72 : lerp(1.72, .78, (y - .3) / 1.9);
+    if (abs(x) > wide || (x / .95) ** 2 + ((y + .02) / (y > 0 ? 1.12 : 1.72)) ** 2 < 1) continue;
+    if (abs(x) < .92 && y < -1.72) continue;                // the box stays in view
+    const low = ease(-.9, -2.2, y), z = .62 + .30 * (1 - (x / 1.7) ** 2) + .55 * low - .42 * ease(.9, 1.6, y) - layer * .34;
+    spots.push({ p: V(x, y, z), layer, roll: (r() - .5) * 1.0 - x * .12, yaw: r() < .30 ? -Math.sign(x) * (1.3 + r() * 1.5) : (r() - .5) * .7 - x * .16, pitch: (r() - .5) * .3 - .12 * ease(.8, 1.6, y), size: KIT * (.66 + r() * .12) });
+  }
+  spots.sort((a, b) => (a.p.y + a.p.z * .5 + r() * 1.3) - (b.p.y + b.p.z * .5 + r() * 1.3));
+  const first = [[-1.02, -.95], [.98, -.72], [-.48, .98], [1.15, -1.45], [.44, 1.02], [-1.22, .02], [-1.25, -1.7], [1.18, .25], [-.72, -1.70], [-.02, 1.32], [.72, -1.72]];
+  const list = first.map(([x, y], i) => ({ p: V(x, y, y > 1 ? .42 : 1.02 + (y < -1 ? .15 : 0)), layer: 0, roll: -x * .22, yaw: -x * .2, pitch: 0, size: KIT * .80, fine: true }));
+  for (const s of spots) if (list.length < 122 && !list.some(q => q.fine && Math.hypot(q.p.x - s.p.x, q.p.y - s.p.y) < .24 && s.layer === 0)) list.push(s);
+  return list.map((s, i) => {
+    const t0 = i === 0 ? T.fwip : i <= 10 ? pulls[i - 1] : 5.02 + 1.75 * pow((i - 10) / (list.length - 10), .86);
+    return { ...s, i, t0, dur: i <= 10 ? .62 : .58 + r() * .22, coat: coatOf(i === 0 ? 0 : i <= 9 ? i : floor(r() * 10), i <= 9 ? 1 : .78 + r() * .4), spin: [(r() - .5) * 9, (r() - .5) * 9, (r() - .5) * 9], seed: r(), arc: V((r() - .5) * 1.2, 1.9 + r() * 1.1, .6 + r() * 1.7) };
+  });
+})();
+
+const roomLint = makePaper((() => {
+  const r = rng(8), a = [];
+  const puff = (t0, n, k) => { for (let i = 0; i < n; i++) a.push({ p: V((r() - .5) * .4, SLOT.y + .15, SLOT.z + (r() - .5) * .2), v: V((r() - .5) * 5 * k, (2 + r() * 6) * k, r() * 3 * k), size: .014 + r() * .022, t0: t0 + r() * .08, life: 1.7, fall: .55 + r() * .4, sway: .10 }); };
+  puff(T.fwip, 24, 1); pulls.forEach(t => puff(t, 7, .9)); for (let i = 0; i < 18; i++) puff(5 + i * .08, 3, 1.05);
+  return a;
+})(), 2);
+const roomDust = makeDust((() => {
+  const r = rng(15), a = [], white = lin('#f4ead6');
+  for (let i = 0; i < 26; i++) { const s = r() * TAU; a.push({ p: V(cos(s) * .8, TABLE_Y + .1, BOX.z + sin(s) * .6), v: V(cos(s) * 4, .8 + r() * 1.6, sin(s) * 3), size: .35 + r() * .4, t0: T.pop + .35 + r() * .15, life: 1.3, tint: white }); }
+  for (let i = 0; i < 40; i++) { const s = r() * TAU; a.push({ p: V(cos(s) * .5, SLOT.y + r() * 1.5, BOX.z + .4), v: V(cos(s) * 7, sin(s) * 7 + 2, 4 + r() * 5), size: .8 + r() * 1.1, t0: T.out - .26 + r() * .12, life: 1.2, tint: white }); }
+  return a;
+})());
+room.scene.add(roomLint, roomDust, kitTongue);
+
+const PAW_REST = [V(-.98, -2.56, 1.12), V(.98, -2.56, 1.12)], ELB_REST = [V(-1.25, -2.75, -.9), V(1.25, -2.75, -.9)];
+const pw = V(), el = V(), kp = V(), hv = V(), h2 = V();
+
+// where kitten k is at time t: fills `kp`, returns pose numbers
+function flight(k, t) {
+  const s = (t - k.t0) / k.dur, a = clamp(s), b = 1 - a;
+  const sx = SLOT.x, sy = SLOT.y - .55, sz = SLOT.z, p = k.p, up = k.arc;
+  const c1x = sx + p.x * .62 + Math.sign(p.x) * .22, c1y = sy + 2.3 + up.y * .4, c1z = sz + up.z * .5, c2x = p.x + up.x * .4, c2y = max(p.y, -.6) + up.y * .62, c2z = p.z + up.z;
+  const w0 = b * b * b, w1 = 3 * b * b * a, w2 = 3 * b * a * a, w3 = a * a * a;
+  kp.set(sx * w0 + c1x * w1 + c2x * w2 + p.x * w3, sy * w0 + c1y * w1 + c2y * w2 + p.y * w3, sz * w0 + c1z * w1 + c2z * w2 + p.z * w3);
+  return s;
+}
+
+// The first kitten: stretched out of the slot like a tissue, dangling by the scruff, then busy with a tear.
+const hero = { m: new Matrix4(), scruff: V(), base: V(), look: {}, lick: 0, strokes: 0, yaw: 0 };
+function firstKitten(t, k) {
+  const q = max(0, t - T.fwip), lick = ease(T.lickA - .22, T.lickA - .02, t) * (1 - ease(2.58, 2.8, t)), home = ease(2.66, 3.0, t);
+  const strokes = .5 - .5 * cos(clamp((t - T.lickA) / .34) * TAU) + .5 - .5 * cos(clamp((t - T.lickB) / .34) * TAU);
+  const go = 1 - exp(-q * 15), swing = .30 * ring(q - .12, 8.5, 2.6);
+  // tip = where the paw has it, kp = where its feet are
+  hv.set(lerp(-.16, -.80, go), lerp(SLOT.y + .42, -.20, go) + .16 * ring(q, 14, 5), lerp(1.62, 1.22, go));
+  hv.x -= .25 * lick; hv.y += -.31 * lick + .09 * strokes * lick; hv.z -= .04 * lick;
+  const free = ease(.07, .19, q), len = .62 * KIT;
+  kp.set(0, SLOT.y - .22, SLOT.z).lerp(h2.set(hv.x + swing * .5, hv.y - len * (1 + .22 * ring(q - .17, 26, 9)), hv.z + .10), free);
+  const L = max(hv.distanceTo(kp), .3), st = L / len, thin = 1 / sqrt(max(st, .5)), lean = Math.atan2(kp.x - hv.x, hv.y - kp.y);
+  const sz = lerp(KIT, k.size, home), yaw = key(t, [[1.0, -.1], [1.25, .25], [1.58, .2], [1.86, 1.12], [2.66, 1.1], [3.0, k.yaw]]);
+  kp.lerp(k.p, home); kp.y += .35 * sin(home * PI);
+  posed(kp, 0, yaw * ease(.1, .3, q), lerp(lean, k.roll, home), sz * lerp(thin, 1, home), sz * lerp(st, 1, home), sz * lerp(thin, 1, home));
+  hero.m.copy(MX); hero.lick = lick; hero.strokes = strokes; hero.yaw = yaw; hero.home = home;
+  hero.scruff.set(0, .60, -.10).applyMatrix4(MX);
+}
+
+function act1(t, dt) {
+  const f = dog.face, head = dog.head, shakeBox = bump(t, T.swell - .5, T.swell, T.out, T.out + .1);
+
+  /* camera */
+  const close = ease(.92, 1.9, t) * (1 - ease(2.8, 4.2, t)), hug = bump(t, 6.2, 7.6, 8.15, 8.7), alarm = ease(8.3, 9.3, t), blast = ease(T.pop, T.out, t);
+  camera.position.set(-.35 * close + .1 * sin(t * .5), 2.2 - .5 * close - .7 * hug - .25 * alarm, 11 - 1.5 * close - 1.15 * hug + .35 * alarm + 1.3 * blast);
+  hv.set(-.46 * close, -.95 + .50 * close + .55 * hug - .30 * alarm + .7 * blast, .3);
+  const quake = .05 * shakeBox * ease(T.swell, T.out, t) + .05 * ring(t - T.fwip, 50, 9) + .12 * blast;
+  hv.x += sin(t * 71) * quake; hv.y += sin(t * 83 + 1) * quake;
+  camera.lookAt(hv); camera.fov = 31;
+
+  /* face */
+  const joy = ease(2.05, 3.0, t) * .55 + ease(3.6, 5.4, t) * .45, fear = ease(9.15, 9.7, t), glad = joy * (1 - fear), beam = ease(4.2, 6, t) * (1 - ease(8.95, 9.3, t));
+  f.sad = clamp(1 - joy * 1.05 + fear * .25); f.smile = glad; f.brow = clamp(bump(t, .95, 1.08, 1.7, 2.1) + glad * .45 + fear * 1.1);
+  const blink = bump(t, .42, .50, .52, .62) + bump(t, 2.72, 2.78, 2.80, 2.9) + bump(t, 4.60, 4.65, 4.67, 4.75) + bump(t, 8.02, 8.08, 8.10, 8.2);
+  f.open = 1 - blink; f.wide = bump(t, .98, 1.06, 1.5, 1.9) * .9 + fear + .25 * beam;
+  f.squint = clamp(glad * .62 + .5 * bump(t, T.lickA - .1, T.lickA, T.lickB + .25, T.lickB + .5) - fear);
+  f.jaw = key(t, [[.95, 0], [1.05, .35], [1.5, .18], [2.3, .12], [3.2, .55], [5.5, .95], [8.3, .95], [9.0, .25], [9.6, .5], [9.9, 1.1]]);
+  f.tongue = ease(3.3, 5, t) * (1 - ease(8.5, 9, t)); f.pant = f.tongue; f.pupil = key(t, [[.9, .50], [1.1, .40], [1.9, .58], [8.9, .60], [9.3, .34]]);
+  f.lookX = key(t, [[.55, 0], [.7, .0], [1.0, 0], [1.25, -.22], [1.7, -.40], [2.8, -.34], [3.0, .05], [3.3, .30], [3.6, -.25], [3.9, .25], [4.3, -.1], [5.2, 0]]);
+  f.lookY = key(t, [[.45, .14], [.62, -.34], [.98, -.34], [1.12, .10], [1.7, -.30], [2.8, -.22], [3.0, -.3], [3.2, .2], [3.5, -.2], [3.8, .2], [4.4, .12], [8.3, .12], [8.6, -.42], [9.8, -.40], [10.1, .05]]);
+  f.tears[0] = key(t, [[0, .02], [1.5, .30], [2.5, .30]]); f.tears[1] = key(t, [[0, .0], [1.4, .25], [3.6, 1.0]]);
+  const quiver = 1 + .05 * sin(t * 16) * exp(-t * .8) + .25 * ring(t - T.fwip, 22, 6);
+  f.tearSize[0] = lerp(.92, 1.06, ease(0, .8, t)) * quiver * (1 - .45 * ease(T.lickA, T.lickA + .22, t) - .55 * ease(T.lickB, T.lickB + .2, t));
+  f.tearSize[1] = lerp(.96, 1.1, ease(0, .8, t)) * quiver * (1 - ease(3.84, 3.98, t));
+
+  /* weight: the head dips to pull, jerks on every FWIP, sinks under every landing */
+  let dip = 0, side = 0;
+  for (let i = 0; i <= 10; i++) { const q = t - (i ? pulls[i - 1] : T.fwip); dip += bump(q, -.16, -.03, -.03, .06) * (i ? .5 : .8) - ring(q, 15, 5.5) * (i ? .5 : 1); side += (i % 2 ? 1 : -1) * ring(q, 11, 5) * .6; }
+  const load = ease(5, 7, t) * (1 - ease(9.8, 10.3, t)), sniff = bump(t, .05, .2, .3, .45) * .03;
+  head.position.set(side * .05 + .015 * sin(t * 2.1) * load, -.10 * dip - .05 * load + sniff + .02 * sin(t * 1.9) + .06 * fear, .05 * dip - .12 * fear - .35 * blast);
+  head.rotation.set(.10 * dip + .05 * ease(.5, .7, t) * (1 - ease(1, 1.1, t)) - .09 * glad - .10 * fear + .10 * ease(8.4, 8.8, t) * (1 - fear), side * .05 + key(t, [[1.2, 0], [1.8, -.10], [2.8, -.08], [3.2, .03]]), side * .05 + key(t, [[1.3, 0], [1.9, .09], [2.7, .07], [3.1, -.02]]) + .035 * sin(t * 2.3) * load);
+  dog.body.position.y = -.03 * dip + .02 * sin(t * 1.9);
+  dog.update(t, dt);
+
+  firstKitten(t, herd[0]);
+
+  /* paws: the left one starts, then they take turns, then they blur */
+  for (let i = 0; i < 2; i++) {
+    const s = i ? 1 : -1;
+    pw.copy(PAW_REST[i]); el.copy(ELB_REST[i]);
+    const reach = h2.set(s * .36, SLOT.y + .34, SLOT.z + .02);
+    const blend = (k, a, e) => { pw.lerp(a, k); el.lerp(e, k); };
+    if (i === 0) {
+      blend(ease(.42, .78, t) * (1 - ease(2.55, 2.85, t)), reach, V(-1.55, -2.35, .1));
+      const up = ease(T.grab + .06, T.fwip, t) * (1 - ease(2.5, 2.85, t)), arm = V(-1.62, -2.75, .15);
+      blend(up, h2.subVectors(hero.scruff, arm).normalize().multiplyScalar(-.36).add(hero.scruff), arm);
+    }
+    pulls.forEach((q, n) => {
+      if (n % 2 !== (i ? 0 : 1)) return;
+      const go = ease(q - .22, q - .05, t) * (1 - ease(q + .22, q + .42, t)), up = ease(q - .02, q + .13, t) * (1 - ease(q + .2, q + .42, t));
+      blend(go, V(s * .34, SLOT.y + .34, SLOT.z), V(s * 1.55, -2.3, .1)); blend(up, V(s * (1.15 + .1 * n % .3), -.25 + .3 * (n % 3), 1.5), V(s * 1.9, -2.4, .5));
+    });
+    const mad = bump(t, 4.95, 5.1, 6.2, 6.5), ph = t * 26 + i * PI;
+    blend(mad, V(s * (.62 + .22 * cos(ph)), -1.15 + .62 * sin(ph), 1.55), V(s * 1.8, -2.5, .4));
+    if (i === 1) {                                          // one more!
+      const go = bump(t, T.more, 8.6, 9.25, 9.5), tug = max(0, sin(clamp((t - 8.68) / .2) * PI)) + 1.2 * max(0, sin(clamp((t - 8.9) / .2) * PI)) + 1.5 * max(0, sin(clamp((t - 9.1) / .22) * PI));
+      blend(go, V(.34, SLOT.y + .42 + tug * .13 + .9 * room.box.u.uSwell.value, SLOT.z + .1), V(1.75, -1.9, 1.3));
+    }
+    dog.aimPaw(i, pw, el);
+  }
+  dog.moveEars(dt, dog.hang, 0, null);
+
+  /* box */
+  const tugs = [8.72, 8.94, 9.16], B = room.box;
+  let swell = 0; tugs.forEach((q, i) => swell += (.05 + .03 * i) * spring(t - q, 24, 7) * (t > q ? 1 : 0));
+  swell += .42 * ease(T.swell, T.pop - .1, t) * (1 + .10 * sin(t * 38)) + .35 * ease(T.pop - .1, T.out, t);
+  pulls.concat(T.fwip).forEach(q => swell += .035 * ring(t - q + .03, 30, 12));
+  swell += .03 * bump(t, 4.95, 5.1, 6.6, 6.8) * sin(t * 60);
+  B.u.uSwell.value = swell;
+  B.u.uPoke.value.set(sin(t * 9) * .7, .2 + .5 * sin(t * 13), 1, .16 * bump(t, 8.95, 9.2, T.pop, T.out));
+  B.slot.position.y = BOX.h + swell * .92; B.slot.visible = t < T.pop + .42;
+  const wide = ease(T.pop - .15, T.pop + .2, t); B.slot.scale.set(1 + .42 * wide, 1, 1 + 1.5 * wide);
+  B.g.position.set(.05 * sin(t * 47) * shakeBox * ease(T.swell, T.pop, t), TABLE_Y + .05 * abs(sin(t * 24)) * shakeBox * ease(T.swell, T.pop, t) + .05 * max(0, ring(t - T.fwip, 16, 9)), BOX.z);
+  B.g.rotation.z = .05 * sin(t * 31) * shakeBox * ease(T.swell, T.pop, t) + .03 * ring(t - T.fwip, 20, 8);
+
+  /* the tissue that is not a tissue */
+  const pull = ease(T.grab + .06, T.fwip, t);
+  room.tuft.visible = t < T.fwip + .005;
+  room.tuft.position.set(0, SLOT.y - .04 + .012 * sin(t * 3), SLOT.z); room.tuft.rotation.z = .20 * pull + .03 * sin(t * 2.6);
+  room.tuft.scale.set(1 - .35 * pull, 1 + .45 * pull, 1 - .3 * pull);
+
+  /* kittens */
+  for (const l of litters) l.begin();
+  kitTongue.visible = false;
+  const look = ease(8.55, 8.9, t), scare = ease(9.3, 9.6, t), purring = ease(6.6, 7.4, t) * (1 - ease(8.6, 8.8, t));
+  for (const k of herd) {
+    const i = k.i, s = flight(k, t);
+    if (i === 0) {                                          // the first one: dangles, looks, licks the tear away, moves in
+      if (t < T.fwip - .02) continue;
+      const { lick, strokes, home, yaw } = hero, pet = purring;
+      const eye = t > 3.3 ? 1 - .95 * max(pet, bump(t, 3.5, 3.56, 3.58, 3.66)) : 1.12 - bump(t, 1.5, 1.55, 1.57, 1.64) - .8 * strokes * lick;
+      MX.copy(hero.m);
+      huggers.add(MX, { coat: k.coat, yaw: -.15 * lick + .25 * sin(t * 1.3) * home, pitch: -.16 * strokes * lick + .10 * lick - .25 * pet, roll: .1 * sin(t * 1.7) * home, open: lerp(eye, 1.15, scare), mew: bump(t, 1.20, 1.28, 1.42, 1.52), gx: -.6 * lick, gy: .4 });
+      if (lick > .5 && strokes > .05) {
+        kitTongue.visible = true;
+        hv.set(0, .622 + .055 * strokes, .335).applyMatrix4(MX);
+        kitTongue.position.copy(hv); kitTongue.rotation.set(-.5 - .9 * strokes, yaw, 0, 'YXZ'); kitTongue.scale.set(.042, .016, .085).multiplyScalar(.6 + .5 * strokes);
+      }
+      continue;
+    }
+    const before = i <= 10 ? (i === 1 ? T.fwip + .42 : pulls[i - 2] + .13) : 1e9;
+    if (s < 0) {                                            // as tissues do, the next one peeps out
+      if (t > before) {
+        const up = ease(before, before + (i === 1 ? .5 : .12), t), shy = i === 1 ? .10 * bump(t, 2.3, 2.45, 2.55, 2.75) : 0;
+        kp.set(0, SLOT.y - 1.05 + .44 * up - shy, SLOT.z - .06);
+        sitters.add(posed(kp, 0, .1 * sin(t * 2), 0, KIT * .92), { coat: k.coat, yaw: i === 1 ? key(t, [[1.9, 0], [2.1, -.5], [2.5, -.4], [2.7, .3]]) : 0, pitch: -.18, roll: .12 * sin(t * 2.4), open: 1.1 - bump(t, 1.98, 2.03, 2.05, 2.12), gx: i === 1 ? -.5 : 0, gy: .6 });
+      }
+      continue;
+    }
+    if (k.layer === 1 && s > 3.5 && t < 8.2 && i % 3 === 0 && abs(k.p.x) < .6 && k.p.y < 0) continue;
+    const land = t - k.t0 - k.dur, a = clamp(s), sq = land > 0 ? .30 * ring(land, 20, 7) : 0, st = s < 1 ? .55 * exp(-s * 7) : 0, turn = 1 - ease(.25, .92, s);
+    const calm = ease(.35, .9, land), hum = calm * (1 - look), purr = hum * (.006 * sin(t * 145 + k.seed * 50) + .018 * sin(t * 4.1 + k.seed * 30));
+    const swayX = .015 * sin(t * 2.1) * load * (k.p.y > -.8 ? 1 : .2), jump = .06 * max(0, ring(t - T.pop - .1 - k.seed * .1, 18, 6));
+    kp.x += swayX + .02 * hum * sin(t * 1.7 + k.seed * 20) + blast * k.p.x * .25; kp.y += jump - .05 * load * (k.p.y > .8 ? 1 : 0); kp.z -= blast * .3;
+    const z = k.size * (1 + .25 * (1 - a));
+    posed(kp, k.pitch + k.spin[0] * turn + .05 * hum * sin(t * 1.9 + k.seed * 9), k.yaw + k.spin[1] * turn, k.roll + k.spin[2] * turn + .05 * hum * sin(t * 1.4 + k.seed * 17), z * (1 - .4 * st + sq * .6 - purr), z * (1 + st - sq + purr), z * (1 - .4 * st + sq * .6 + purr));
+    const sleepy = k.seed < .62 ? 1 : .35 + .4 * (.5 + .5 * sin(t * .9 + k.seed * 40)), nap = hum * sleepy, bl = bump((t * .31 + k.seed * 7) % 1, .0, .025, .03, .06);
+    const who = k.fine ? huggers : crowd;
+    who.add(MX, {
+      coat: k.coat, yaw: hum * .35 * sin(t * 1.1 + k.seed * 31) - look * clamp(k.p.x * .35, -.5, .5), pitch: -.10 * hum + look * .32 * ease(-1.9, -.6, k.p.y), roll: hum * .22 * sin(t * 1.5 + k.seed * 23),
+      ao: k.layer ? .55 : 1, open: lerp((1.15 - nap * 1.15) * (1 - bl * (1 - nap)), 1.2, look), mew: (s < 1 ? .9 : 0) + scare * (k.seed > .5 ? .9 : .2) + .7 * bump((t * .23 + k.seed * 3) % 1, .0, .03, .06, .1) * (1 - look), gx: -clamp(k.p.x, -1, 1) * look, gy: -look * .8,
+    });
+  }
+
+  /* and out she comes */
+  const on = t > T.more - .55;
+  mother.root.visible = on; mother.body.children.forEach(c => { c.visible = c === mother.head; }); mother.throat.visible = false; mother.legs.forEach(l => { l.foot.visible = false; });
+  if (on) {
+    const nub = ease(T.more - .5, T.more - .2, t), tug = .10 * (ring(t - 8.72, 14, 6) + ring(t - 8.94, 14, 6) + ring(t - 9.16, 14, 6));
+    const rise = key(t, [[T.more, 0], [T.pop - .12, .05], [T.pop + .16, .42], [T.pop + .34, .50], [T.out - .02, 1]]), big = key(t, [[T.pop, .92], [T.pop + .3, 1.02], [T.out, 1.75]]);
+    const lean = ease(T.pop + .1, T.out, t);
+    squeezeU.value.set(SLOT.x, TABLE_Y + BOX.h + swell * .92, SLOT.z, lerp(.20, .36, ease(T.pop - .1, T.pop + .2, t)));
+    const tilt = lerp(-PI / 2, -.62, lean), root = mother.root, top = squeezeU.value.y;
+    root.rotation.set(0, lerp(1.15, .95, lean), 0); root.scale.setScalar(big);
+    mother.head.rotation.set(tilt, 0, 0); mother.head.position.set(0, 0, 0);
+    // keep the neck in the slot while the face climbs out of it
+    root.position.set(SLOT.x, top - 2.55 * big * (1 - rise) + .16 * nub + tug + .30 * rise * big, SLOT.z); mother.body.position.set(0, 0, 0);
+    const wake = ease(T.pop + .22, T.pop + .30, t), roll = key(t, [[10.05, 0], [10.2, -1], [10.36, 1], [10.5, .2]]);
+    mother.pose.lookR.set(.9, .15 + .5 * roll, .25 - .4 * roll); mother.pose.lookL.set(-.9, .2, .6); mother.pose.pupil = lerp(.5, .34, wake); mother.pose.jaw = .10 * bump(t, 10.2, 10.35, 10.5, 10.6);
+    mother.wearing(null, null, 0);
+    mother.jaw.rotation.x = mother.pose.jaw;
+    for (const e of mother.turrets) { QX.setFromUnitVectors(h2.set(0, 0, 1), hv.copy(e.s < 0 ? mother.pose.lookL : mother.pose.lookR).normalize()); e.o.quaternion.copy(QX); }
+  }
+  for (const l of litters) l.end();
+  roomLint.clock.value = t; roomDust.clock.value = t;
+  matFinal.uniforms.uFlash.value = .9 * ease(T.out - .07, T.out, t);
+  matFinal.uniforms.uExposure.value = 1;
+}
+
+/* ---------- act two: bigger than the house ---------- */
+const B2 = { start: T.out, burst: 10.93, row: 12.35, stare: 14.12, slurp: 14.66, fling: 15.10, ride: 15.55, end: 20 };
+const rows = new Litter(kitGeo.rows, 84, kitMats.small);
+litters.push(rows);
+const MAMA = { at: V(1.25, 0, -.95), turn: -.62 };
+const WEE = .205;                                           // kitten size outdoors
+
+const tossed = (() => {                                     // kittens leave the house in every direction and land on their feet
+  const r = rng(91);
+  return Array.from({ length: 96 }, (_, i) => {
+    const a = r() * TAU, d = 1.5 + r() * 3.6, p0 = V((r() - .5) * 1.2, .5 + r() * .9, (r() - .5) * 1.0), x = cos(a) * d, z = sin(a) * d * .9 + 1.1;
+    return { p0, p1: V(x, groundY(x, z), z), up: 2.2 + r() * 2.6, t0: B2.burst + .02 + r() * .16, dur: .85 + r() * .5, yaw: -a + PI / 2, spin: V((r() - .5) * 14, (r() - .5) * 10, (r() - .5) * 14), coat: coatOf(floor(r() * 10), .8 + r() * .35), seed: r() };
+  });
+})();
+const fieldDust = makeDust((() => {
+  const r = rng(33), a = [], tint = [lin('#f2e3bd'), lin('#e9d9b8'), lin('#d9c9a4')];
+  for (let i = 0; i < 54; i++) { const s = r() * TAU, d = .6 + r() * .5; a.push({ p: V(cos(s) * d, .15 + r() * 1.0, sin(s) * d), v: V(cos(s) * (3 + r() * 6), 1 + r() * 4, sin(s) * (2 + r() * 4)), size: .35 + r() * .75, t0: B2.burst + r() * .10, life: 1.3 + r() * 1.1, tint: tint[i % 3] }); }
+  for (let i = 0; i < 16; i++) a.push({ p: V(.9 + (r() - .5) * 2.4, .05, .4 + (r() - .5) * 2), v: V((r() - .5) * 4, .5 + r(), (r() - .5) * 3), size: .3 + r() * .4, t0: B2.burst + .5 + r() * .15, life: 1.3, tint: tint[1] });
+  return a;
+})());
+const fieldPaper = makePaper((() => {
+  const r = rng(61), a = [];
+  for (let i = 0; i < 100; i++) { const s = r() * TAU; a.push({ p: V((r() - .5), .8 + r() * .8, (r() - .5)), v: V(cos(s) * (2 + r() * 8), 5 + r() * 9, sin(s) * (2 + r() * 7) + 2), size: .05 + r() * .06, t0: B2.burst + r() * .15, life: 2.2 + r() * 1.8, fall: .7 + r() * .5, sway: .25 }); }
+  return a;
+})(), 4);
+meadow.scene.add(fieldDust, fieldPaper, bounce('#dcecff', '#6a8a3a', 2.2));
+
+function wholeMother() {
+  mother.root.visible = true; mother.throat.visible = true;
+  for (const c of mother.body.children) c.visible = true;
+  for (const l of mother.legs) l.foot.visible = true;
+  squeezeU.value.w = 1;
+}
+const casque = V(), rq = new Quaternion();
+// The roof lands on her casque and stays there as a very small hat.
+const HAT = { off: 15.08, on: 17.62 };                         // knocked off by the lick, back with a plonk
+function hat(k, tilt, bobY = 0, t = 0) {
+  mother.head.updateWorldMatrix(true, false);
+  casque.set(0, mother.HEAD.y + 1.14, mother.HEAD.z - .36).applyMatrix4(mother.head.matrixWorld);
+  mother.head.getWorldQuaternion(rq);
+  rq.multiply(QX.setFromEuler(EX.set(.20, 0, tilt, 'XYZ'))).multiply(QX.setFromAxisAngle(PV.set(0, 1, 0), PI / 2));
+  meadow.roof.position.lerpVectors(PV.set(0, meadow.HH, 0), casque, k); meadow.roof.position.y += bobY;
+  meadow.roof.quaternion.identity().slerp(rq, k); meadow.roof.scale.setScalar(lerp(1, .70, k));
+  const a = t - HAT.off, T2 = HAT.on - HAT.off, fly = a > 0 && a < T2, hit = t - HAT.on;
+  if (fly) { meadow.roof.position.y += 4.6 * a * (T2 - a); meadow.roof.quaternion.multiply(QX.setFromEuler(EX.set(sin(a / T2 * TAU) * .5, a / T2 * TAU, sin(a / T2 * PI) * .7))); }
+  if (a > 0 && hit > 0) { meadow.roof.position.y += .16 * abs(ring(hit, 13, 5)); meadow.roof.quaternion.multiply(QX.setFromEuler(EX.set(0, 0, .14 * ring(hit, 15, 4)))); }
+  meadow.roof.visible = !fly || a < .5 || a > T2 - .75;
+}
+
+function act2(t, dt) {
+  const u = t - B2.burst, hu = meadow.hu;
+  hu.uSwell.value = u < 0 ? .30 * ease(B2.start, B2.burst, t) * (1 + .25 * sin(t * 62)) : 0;
+  hu.uBurst.value = max(0, u);
+  fieldDust.clock.value = t; fieldPaper.clock.value = t;
+
+  /* mother unfolds */
+  const grow = u < 0 ? .26 : lerp(.30, 1, spring(u * 1.0, 8.2, 5.2)), p = mother.pose;
+  wholeMother();
+  mother.root.visible = u > -.02;
+  mother.root.position.copy(MAMA.at).multiplyScalar(ease(-.05, .35, u)); mother.root.rotation.set(0, MAMA.turn, 0); mother.root.scale.setScalar(grow);
+  p.stride = 0; p.gait = 0; p.lean = 0; p.pitch = -.10 * (1 - ease(.6, 1.2, u)); p.sway = .05 * sin(t * 2.2) * ease(.8, 1.2, u);
+  p.bob = -1.0 * (1 - spring(u - .05, 9, 5)) + .03 * sin(t * 3); p.curl = lerp(1.35, .96, ease(.1, .9, u));
+  p.headPitch = key(u, [[0, -.55], [.35, -.42], [.8, .12], [1.1, .30]]); p.headYaw = key(u, [[.3, .1], [.75, .30], [1.15, -.12]]); p.headRoll = .08 * ring(u - .75, 12, 5);
+  p.jaw = .42 * bump(u, .05, .25, .5, .85); p.pupil = .46;
+  p.lookR.set(.75, lerp(.3, -.5, ease(.6, 1, u)), .75); p.lookL.set(-.8, lerp(.5, -.45, ease(.7, 1.1, u)), .6);
+  mother.wearing(null, null, 0); mother.tongue.visible = false;
+  mother.update(t);
+  const land = u - .78, k = ease(.0, .30, u);
+  hat(k, .16 + .10 * ring(land, 15, 5), u < 0 ? .02 * abs(sin(t * 50)) + .24 * hu.uSwell.value : 2.6 * (1 - ease(.30, .78, u) ** 2) * ease(0, .25, u) + .12 * max(0, ring(land, 15, 6)));
+
+  /* everybody airborne */
+  for (const l of litters) l.begin();
+  if (u > 0) for (const c of tossed) {
+    const a = clamp((t - c.t0) / c.dur), on = t - c.t0 - c.dur; if (t < c.t0) continue;
+    kp.lerpVectors(c.p0, c.p1, a); kp.y = lerp(c.p0.y, c.p1.y, a) + c.up * 4 * a * (1 - a) * .55 + .05 * max(0, ring(on, 16, 7));
+    const turn = 1 - ease(.3, .95, a), sq = on > 0 ? .25 * ring(on, 20, 8) : 0;
+    posed(kp, c.spin.x * turn, c.yaw + c.spin.y * turn, c.spin.z * turn, WEE * (1 + sq), WEE * (1 - sq), WEE * (1 + sq));
+    (on > 0 ? rows : crowd).add(MX, { coat: c.coat, open: 1.2, mew: a < 1 ? .9 : 0, pitch: -.25 * ease(.1, .5, on) });
+  }
+  for (const l of litters) l.end();
+
+  /* the dog lands in front, ears like parachutes */
+  const f = dog.face, a = clamp((u - .02) / 1.12), on = u - 1.14;
+  dog.root.visible = u > .02; dog.root.scale.setScalar(SMALL);
+  const gx = -.34, gz = 4.55, gy = groundY(gx, gz);
+  dog.root.position.set(lerp(0, gx, a), lerp(.9, gy, a) + 1.9 * 4 * a * (1 - a) * .62 + 4.15 * SMALL, lerp(.2, gz, a));
+  dog.root.rotation.set(lerp(0, TAU, ease(0, .85, a)), lerp(0, PI + .30, ease(.2, .95, a)), 0, 'YXZ');
+  const sq = on > 0 ? .20 * ring(on, 17, 6) : 0; dog.root.scale.multiply(SV.set(1 + sq, 1 - sq, 1 + sq)); dog.root.position.y -= sq * 4.15 * SMALL;
+  Object.assign(f, { sad: 0, smile: 0, brow: 1, wide: 1, open: 1, squint: 0, jaw: .8, tongue: 0, pant: 0, lookX: 0, lookY: .2, pupil: .36, tearSize: [0, 0] });
+  dog.head.position.set(0, 0, 0); dog.head.rotation.set(-.42 * ease(.1, .5, on), 0, 0); dog.body.position.y = 0;
+  for (let i = 0; i < 2; i++) { const s = i ? 1 : -1, up = 1 - ease(.8, 1, a); dog.paws[i].arm = true; dog.aimPaw(i, pw.set(s * lerp(.62, 1.5, up), lerp(-3.95, -.8, up), lerp(.35, .7, up)), el.set(s * lerp(.72, 1.1, up), lerp(-1.9, -2.2, up), -.55)); }
+  dog.update(t, dt);
+  dog.ear.pinch = 0;
+  dog.moveEars(dt, (s, k2, o) => dog.hang(s, k2, o).lerp(dog.fly(s, k2, PV), 1 - ease(.86, 1, a)), 0, null);
+  dog.wag(t, .1);
+
+  /* camera: low, looking up, and up */
+  const tiltUp = ease(-.14, .30, u), kick = u > 0 ? exp(-u * 3.2) : .25 * ease(B2.start, B2.burst, t);
+  camera.position.set(-.30, .62 + .1 * tiltUp, lerp(6.6, 8.9, ease(-.12, .28, u)) - .75 * ease(.55, 1.5, u));
+  hv.set(lerp(0, .06, tiltUp), lerp(1.15, 2.62, tiltUp), 0);
+  hv.x += sin(t * 67) * .07 * kick; hv.y += sin(t * 79 + 2) * .07 * kick;
+  camera.lookAt(hv); camera.fov = 44;
+  matFinal.uniforms.uFlash.value = .9 * (1 - ease(B2.start, B2.start + .12, t)) + .35 * bump(u, -.02, .02, .03, .16);
+}
+
+/* ---------- act three: she counts ---------- */
+const line = [1, 3, 0, 2, 4, 5, 9].map((c, j) => {
+  const k = (j / 6) ** 1.1, x = lerp(-.86, -.115, k) + .015 * sin(j * 2.3), z = lerp(1.9, 4.28, k);
+  return { at: V(x, groundY(x, z), z), coat: coatOf(c), t: [12.64, 12.92, 13.18, 13.42, 13.64, 13.84, 14.02][j], yaw: .12 + .05 * sin(j * 5) };
+});
+const ROWKIT = .30, DOGSPOT = V(.225, 0, 4.55); DOGSPOT.y = groundY(DOGSPOT.x, DOGSPOT.z);
+
+const spit = (() => {                                       // droplets
+  const m = new THREE.InstancedMesh(new THREE.SphereGeometry(1, 12, 8), new THREE.MeshPhysicalMaterial({ color: '#dff3ff', roughness: .08, clearcoat: 1, transparent: true, opacity: .72 }), 60), r = rng(19);
+  m.frustumCulled = false; m.castShadow = true;
+  const list = Array.from({ length: 60 }, () => { const a = (r() - .5) * 2.6; return { v: V(sin(a) * (.5 + r() * 1.5), 1.2 + r() * 2.2, .2 + r() * 1.1), t0: 14.86 + r() * .24, s: .006 + r() * .013, o: V((r() - .5) * .3, .1 * r(), 0) }; });
+  m.at = (t, p) => { list.forEach((d, i) => { const q = t - d.t0, on = q > 0 && q < .9; PV.copy(p).add(d.o).addScaledVector(d.v, max(q, 0)); PV.y -= 2.6 * q * q; m.setMatrixAt(i, posed(PV, 0, 0, 0, on ? d.s : 0, on ? d.s * 1.5 : 0, on ? d.s : 0)); }); m.instanceMatrix.needsUpdate = true; m.visible = t > 14.8 && t < 16; }; m.visible = false;
+  return m;
+})();
+meadow.scene.add(spit);
+const tip = V(), mouth = V(), lp = Array.from({ length: 7 }, () => V()), look3 = V(), face3 = V();
+
+function act3(t, dt) {
+  const p = mother.pose, f = dog.face;
+  meadow.hu.uBurst.value = t - B2.burst; meadow.hu.uSwell.value = 0;
+  fieldDust.clock.value = t; fieldPaper.clock.value = t;
+
+  /* which kitten is she on? */
+  let n = -1; line.forEach((k, j) => { if (t > k.t - .13) n = j; });
+  const onDog = ease(14.02, 14.22, t), stare = ease(B2.stare, B2.stare + .25, t), lick = ease(B2.slurp - .03, B2.slurp + .09, t) * (1 - ease(B2.fling + .05, B2.fling + .22, t));
+  const along = key(t, line.map((k, j) => [k.t - .04, j / 7]).concat([[14.2, 1]]));
+  let nod = 0; for (const k of line) nod += ring(t - k.t + .06, 20, 9);
+
+  /* mother: crouched behind the row, sliding her gaze along it */
+  wholeMother();
+  mother.root.scale.setScalar(1); mother.root.position.set(lerp(-2.30, -2.34, along), 0, lerp(-1.95, -.62, along)); mother.root.rotation.set(0, .75, 0);
+  p.stride = .6 * bump(t, 12.4, 12.6, 13.9, 14.1); p.gait = (along * 1.34 / (.6 / .58)) % 1; p.bob = lerp(-.56, -.66, along) + .02 * sin(t * 2.4); p.lean = .25 * along + .20 * stare - .30 * ease(B2.fling, B2.fling + .3, t); p.sway = 0; p.pitch = .05; p.curl = .96;
+  p.headPitch = lerp(.16, .30, along) + .10 * nod + .10 * stare - .30 * ease(B2.fling - .05, B2.fling + .25, t) + .08 * lick; p.headYaw = lerp(-.05, .25, along); p.headRoll = .10 * sin(along * 9) * (1 - onDog) - .10 * stare * (1 - lick);
+  p.jaw = .05 * max(0, nod) + .50 * lick; p.pupil = lerp(.5, .30, stare) + .28 * ease(14.40, 14.60, t);
+  mother.head.updateWorldMatrix(true, false);
+  const q = n < 0 ? line[0] : line[n], aim = face3.lerpVectors(q.at, look3.set(DOGSPOT.x, .62, DOGSPOT.z), onDog);
+  if (t > B2.fling) aim.y += 5 * (t - B2.fling);
+  for (const s of [-1, 1]) {                                // both turrets swivel onto whoever is next
+    const e = mother.turrets[s < 0 ? 0 : 1]; hv.copy(aim); mother.head.worldToLocal(hv).sub(e.o.position).normalize();
+    hv.x = s * max(s * hv.x, lerp(.34, .14, stare)); hv.z = max(hv.z, .15); (s < 0 ? p.lookL : p.lookR).copy(hv);
+  }
+  const wave = clamp((t - q.t + .10) / .20);
+  if (t < 14.10) mother.wearing(n > 0 ? line[n - 1].coat : null, n < 0 ? null : q.coat, n < 0 ? 0 : wave);
+  else if (t < 14.34) mother.wearing(line[6].coat, null, clamp((t - 14.10) / .18));
+  else mother.wearing(null, BASSET_SKIN, clamp((t - 14.38) / .24));
+  mother.update(t);
+  hat(1, .16 + .03 * nod + .05 * sin(t * 2), 0, t);
+
+  /* dog: watches, has an idea, holds his ears up in points */
+  const idea = ease(13.72, 13.98, t), up = idea * (1 - ease(14.86, 14.96, t)), slurped = ease(14.84, 15.06, t), air = max(0, t - B2.fling), mew = bump(t, 14.24, 14.31, 14.44, 14.52);
+  dog.root.visible = true; dog.root.scale.setScalar(SMALL); dog.root.rotation.set(-.35 * air, -.10 + .9 * air, .25 * sin(air * 5), 'YXZ');
+  dog.root.position.copy(DOGSPOT); dog.root.position.y += 4.15 * SMALL + .012 * sin(t * 9) * (1 - idea) + .10 * slurped * (1 - ease(0, .05, air)) + .10 * ease(0, .05, air) + 3.6 * air + 5 * air * air; dog.root.position.z -= 1.2 * air;
+  const gulp = -.06 * bump(t, 14.5, 14.56, 14.6, 14.66);
+  Object.assign(f, {
+    sad: lerp(.35, .55, idea) * (1 - slurped), smile: lerp(.1, .55, idea) + .45 * slurped, brow: 1, open: 1 - bump(t, 12.9, 12.96, 12.98, 13.05) - .96 * bump(t, 14.82, 14.88, 15.06, 15.2), wide: .35 + .45 * idea + .3 * slurped, squint: .10 * idea, jaw: .12 + .62 * mew + .5 * slurped, tongue: 0, pant: 0,
+    lookX: key(t, [[12.35, -.50], [13.6, -.28], [13.75, .05], [13.95, .0], [14.12, -.22], [14.3, -.40], [14.6, -.42], [15.1, 0]]), lookY: key(t, [[12.35, -.10], [13.6, -.15], [13.8, .25], [14.1, .22], [14.3, .42], [14.6, .44]]), pupil: lerp(.54, .44, stare), tearSize: [0, 0],
+  });
+  const shiver = .010 * sin(t * 55) * stare * (1 - slurped);
+  dog.head.position.set(shiver * 2, .05 * idea + gulp + .25 * slurped, 0); dog.head.rotation.set(-.06 * idea - .52 * slurped + .05 * sin(t * 3), key(t, [[12.35, -.34], [13.6, -.20], [13.85, .02]]), .07 * sin(t * 2.2) * (1 - idea) + .06 * mew + .10 * slurped);
+  dog.body.position.y = 0; dog.morph.uDrag.value = bump(t, 14.84, 15.02, 15.10, 15.30);
+  const wet = ease(14.9, 15.04, t); for (const m of [dog.fur, dog.short, dog.coat]) { m.uniforms.uWet.value = wet; m.uniforms.uLift.value = 2.2 * wet; }
+  for (let i = 0; i < 2; i++) {
+    const s = i ? 1 : -1; dog.paws[i].arm = true;
+    pw.set(s * .62, -3.95, .35).lerp(hv.set(s * 1.08, 1.56 + .04 * sin(t * 13 + i), .02), up); el.set(s * .72, -1.9, -.55).lerp(hv.set(s * 1.56, -1.0, -.25), up);
+    pw.y += air * 9 * (1 - up); pw.x += s * air * 3; dog.aimPaw(i, pw, el);
+  }
+  dog.update(t, dt); dog.ear.pinch = up;
+  dog.moveEars(dt, (s, k, o) => { dog.hang(s, k, o); if (slurped > 0) o.lerp(dog.fly(s, k, PV), slurped); return up > 0 ? o.lerp(dog.perk(s, k, PV), up) : o; }, up * .8, null);
+  dog.wag(t, .14 * idea);
+
+  /* SLURP */
+  dog.head.updateWorldMatrix(true, false);
+  face3.setFromMatrixPosition(dog.head.matrixWorld);
+  const T3 = mother.tongue; T3.visible = lick > .01;
+  if (T3.visible) {
+    mouth.set(0, mother.HEAD.y - .27, mother.HEAD.z + .95).applyMatrix4(mother.head.matrixWorld);
+    const X = DOGSPOT.x, Z = DOGSPOT.z, H = face3.y;
+    lp[0].copy(mouth);
+    lp[1].set(0, mother.HEAD.y - .36, mother.HEAD.z + 1.62).applyMatrix4(mother.head.matrixWorld);
+    lp[2].set(X + .14, 1.52, Z - .78); lp[3].set(X + .06, 1.44, Z - .02); lp[4].set(X + .01, H + .44, Z + .36); lp[5].set(X, H + .02, Z + .40); lp[6].set(X - .01, H - .34, Z + .27);
+    const out = clamp(key(t, [[B2.slurp, 0], [14.80, 1], [14.84, 1], [B2.fling, .60], [B2.fling + .14, 0]]), .02, 1);
+    for (let i = 1; i < 7; i++) { const k = i / 6 * out * 6, j = min(floor(k), 5); hv.lerpVectors(lp[j], lp[j + 1], k - j); tq3[i].copy(hv); }
+    tq3[0].copy(lp[0]);
+    mother.lick.bend(tq3, hv.set(1, 0, -.3), 0, .70);
+    mother.root.updateWorldMatrix(true, false); T3.matrixAutoUpdate = false; T3.matrix.copy(mother.root.matrixWorld).invert(); T3.matrixWorldNeedsUpdate = true;
+  }
+  spit.at(t, face3);
+
+  /* the row */
+  for (const l of litters) l.begin();
+  line.forEach((k, j) => {
+    const g = t - k.t, hop = max(0, sin(clamp(g / .26) * PI)), sq = .22 * ring(g - .26, 22, 9) - .18 * bump(g, -.10, -.03, -.02, .04), wow = ease(B2.slurp, B2.slurp + .15, t);
+    PV.copy(k.at); PV.y += .11 * hop;
+    sitters.add(posed(PV, 0, k.yaw, .05 * sin(t * 2 + j), ROWKIT * (1 + sq), ROWKIT * (1 - sq + .1 * hop), ROWKIT * (1 + sq)), {
+      coat: k.coat, yaw: lerp(lerp(.15 * sin(t * 1.3 + j * 2), -.35, bump(g, -.25, -.1, .3, .5)), .75, ease(14.0, 14.3, t)), pitch: -.30 * bump(g, -.3, -.1, .3, .6) - .10, roll: .10 * sin(t * 1.9 + j), open: 1.1 - bump((t * .4 + j * .37) % 1, 0, .03, .04, .08), mew: max(bump(g, -.02, .05, .18, .28), wow * .9), gx: .2, gy: .5,
+    });
+  });
+  for (const c of tossed) { if (c.p1.z > 1.6 && abs(c.p1.x) < 1.1) continue; rows.add(posed(c.p1, 0, c.yaw, 0, WEE), { coat: c.coat, open: 1, yaw: .3 * sin(t + c.seed * 20) }); }
+  for (const l of litters) l.end();
+
+  /* camera: rides along the row with her, then holds its breath */
+  const quake = .035 * bump(t, 14.84, 14.9, 15.0, 15.3);
+  camera.position.set(lerp(-.10, .05, along), .76, lerp(8.0, 7.85, along) - .25 * stare * (1 - lick));
+  hv.set(lerp(-.16, .02, along) + sin(t * 77) * quake, 1.16 + sin(t * 91) * quake + .25 * ease(B2.fling, B2.ride, t), 0);
+  camera.lookAt(hv); camera.fov = 37;
+  matFinal.uniforms.uFlash.value = 0;
+}
+const tq3 = Array.from({ length: 7 }, () => V());
+
+/* ---------- act four: home ---------- */
+const PATH = { from: V(-6.3, 0, 1.2), turn: .62, cycle: 1.12, stride: .95 };
+const seats = (() => {                                      // places to sit along her back, in body space
+  const r = rng(23), a = [];
+  const drop = (x, z) => {
+    const p = V(x, 4.5, z); for (let i = 0; i < 60; i++) p.y -= trunk(p.x, p.y, p.z) * .6;
+    const e = .03, n = V(trunk(x + e, p.y, z) - trunk(x - e, p.y, z), trunk(x, p.y + e, z) - trunk(x, p.y - e, z), trunk(x, p.y, z + e) - trunk(x, p.y, z - e)).normalize();
+    return { p, n };
+  };
+  for (let row = 0; row < 19; row++) for (const s of [-1, 1]) for (let col = 0; col < 2; col++) {
+    const z = 1.52 - row * .185 + (r() - .5) * .07, x = s * (.13 + col * .19 + (r() - .5) * .05);
+    if (z < 1.22 && z > .62 && col === 0) continue;
+    const q = drop(x, z); q.n.lerp(V(0, 1, 0), .55).normalize();
+    a.push({ ...q, yaw: -1.0 + (r() - .5) * 1.5, coat: coatOf(floor(r() * 10), .82 + r() * .35), seed: r(), size: WEE * (1.08 + r() * .2), row });
+  }
+  return a;
+})();
+const SADDLE = (() => { const p = V(0, 4.5, .92); for (let i = 0; i < 60; i++) p.y -= trunk(p.x, p.y, p.z) * .6; return p; })();
+const cuddle = [[-.42, .90, .26, .25, .2], [.40, .92, .22, -.3, -.3], [-.98, -1.30, .52, .25, 1.9], [.98, -1.45, .50, -.2, -1.7], [-.55, -3.0, .90, .2, .2], [.50, -3.05, .93, -.2, -.3], [0, -2.35, .52, 0, 2.7]];   // on the dog himself
+const roofSeats = [[-.05, 0, -.55], [0, 0, -.05], [.02, 0, .45], [.45, -.30, .75], [-.5, -.34, .2], [-.42, -.28, -.7]];
+const steps = makeDust((() => {                             // every footfall raises a little dust
+  const r = rng(71), a = [], v = PATH.stride / (.58 * PATH.cycle), h = V(sin(PATH.turn), 0, cos(PATH.turn)), tint = lin('#e3d6ae');
+  for (const l of mother.legs) for (let n = 0; n < 5; n++) {
+    const u = (n + .42 - (l.s * l.f > 0 ? 0 : .5)) * PATH.cycle; if (u < 0) continue;
+    const p = l.home.clone().add(V(0, 0, PATH.stride * .5)).applyAxisAngle(V(0, 1, 0), PATH.turn).add(PATH.from).addScaledVector(h, v * u);
+    for (let i = 0; i < 4; i++) { const s = r() * TAU; a.push({ p: p.clone().add(V(cos(s) * .15, .05, sin(s) * .15)), v: V(cos(s) * 1.6, .3 + r() * .5, sin(s) * 1.6), size: .16 + r() * .18, t0: B2.ride + u - .02, life: .8 + r() * .4, tint }); }
+  }
+  return a;
+})());
+meadow.scene.add(steps);
+const MY = new Matrix4(), BZ = V(), ride = V();
+
+// a tissue drifts onto the lens; the next one is pulled away and the story begins again
+const lens = makeTuft(); lens.geometry = (() => {
+  const g = new THREE.PlaneGeometry(2, 2, 40, 40), p = g.attributes.position;
+  for (let i = 0; i < p.count; i++) { const x = p.getX(i), y = p.getY(i); p.setZ(i, .05 * sin(x * 5 + y * 3) + .035 * sin(y * 9 - x * 4) + .03 * sin(x * 13 + 1) * sin(y * 11)); }
+  g.computeVertexNormals(); return g;
+})();
+lens.castShadow = lens.receiveShadow = false; lens.frustumCulled = false; lens.visible = false; lens.renderOrder = 9;
+const story = { loops: 0 };
+function veil(t) {
+  const inn = ease(B2.end - .58, B2.end - .10, t), out = t < 1 ? ease(.02, .30, t) : 0, on = t > B2.end - .58 || (t < .31 && story.loops > 0);
+  lens.visible = on; if (!on) return;
+  const d = .9, h = Math.tan(camera.fov * PI / 360) * d, w = h * camera.aspect, k = t < 1 ? 1 : inn, flutter = (1 - k) * 1.4 + .05 * sin(t * 9);
+  PV.set(t < 1 ? 0 : (1 - k) * w * 3.4, t < 1 ? -out * out * h * 5.2 : (1 - k) * h * 2.3, -d + (1 - k) * .12);
+  lens.position.copy(PV).applyMatrix4(camera.matrixWorld);
+  lens.quaternion.copy(camera.quaternion).multiply(QX.setFromEuler(EX.set(flutter * .7 + out * .6, -flutter, .5 * (1 - k) + out * .5)));
+  lens.scale.set(w * 1.9 * (1 - .45 * out), h * 1.55 * (1 + .5 * out), h * .8);
+}
+
+function act4(t, dt) {
+  const u = t - B2.ride, p = mother.pose, f = dog.face, wide = ease(1.35, 3.35, u);
+  meadow.hu.uBurst.value = t - B2.burst; meadow.hu.uSwell.value = 0; fieldDust.clock.value = t; fieldPaper.clock.value = t; steps.clock.value = t; spit.visible = false;
+
+  /* the walk: a chameleon rocks before it commits */
+  const speed = PATH.stride / (.58 * PATH.cycle), g = u / PATH.cycle;
+  wholeMother(); mother.tongue.visible = false;
+  ride.set(sin(PATH.turn), 0, cos(PATH.turn));
+  mother.root.scale.setScalar(1); mother.root.position.copy(PATH.from).addScaledVector(ride, speed * u); mother.root.rotation.set(0, PATH.turn, 0);
+  p.gait = g % 1; p.stride = PATH.stride; p.bob = -.10 + .05 * sin(g * TAU * 2) - .10 * ring(u - .30, 14, 6); p.lean = .06 * sin(g * TAU * 2 + 1); p.sway = .09 * sin(g * TAU); p.pitch = .025 * sin(g * TAU * 2); p.curl = .95;
+  const back = bump(u, .35, .7, 1.6, 2.3);
+  p.headYaw = -.16 * sin(g * TAU) - .30 * back; p.headPitch = -.06 + .05 * sin(g * TAU * 2 + 2); p.headRoll = .05 * sin(g * TAU); p.jaw = .05 + .04 * sin(t * 3); p.pupil = .5;
+  p.lookL.set(-.85, .25 * back - .05 + .1 * sin(t * 2), .6 - 1.0 * back); p.lookR.set(.85, .1, .5 + .2 * sin(t * 1.6));
+  mother.wearing(BASSET_SKIN, null, clamp((u - .55) / .9)); mother.update(t);
+  const plonk = t - HAT.on; p.headPitch += .16 * ring(plonk, 14, 5);
+  hat(1, .16 + .04 * sin(g * TAU + 1), .02 * abs(sin(g * TAU)), t);
+  mother.body.updateWorldMatrix(true, false);
+
+  /* dog lands in the saddle */
+  const fall = clamp(u / .30), on = u - .30, sq = on > 0 ? .24 * ring(on, 17, 5.5) : 0, S = SMALL * 1.26;
+  dog.root.visible = true;
+  BZ.copy(SADDLE); BZ.y += 3.62 * S + (1 - fall * fall) * 1.9 - sq * .5 + .02 * sin(g * TAU * 2 + 2.4);
+  dog.root.position.copy(BZ).applyMatrix4(mother.body.matrixWorld);
+  dog.root.quaternion.setFromRotationMatrix(mother.body.matrixWorld).multiply(QX.setFromEuler(EX.set((1 - fall) * -.8, -.92 + .18 * sin(t * 1.3) + (1 - fall) * 1.2, .05 * sin(g * TAU + 1), 'YXZ')));
+  dog.root.scale.set(S * (1 + sq), S * (1 - sq), S * (1 + sq));
+  const daze = 1 - ease(.55, .95, u);
+  Object.assign(f, { sad: 0, smile: 1, brow: lerp(1, .55, ease(.6, 1, u)) + .2 * sin(t * 3), open: 1 - bump(u, .28, .32, .38, .46) - bump(u, 1.55, 1.6, 1.62, 1.7) - bump(u, 2.9, 2.95, 2.97, 3.05), wide: .7 * daze + .15, squint: .60 * (1 - daze), jaw: .95, tongue: ease(.4, .9, u), pant: ease(.5, 1, u), lookX: key(u, [[.5, 0], [.9, .25], [1.5, .1], [2, -.1]]), lookY: key(u, [[.4, .1], [1, .05]]), pupil: .56, tearSize: [0, 0] });
+  dog.head.position.set(0, .05 * sin(g * TAU * 2 + 3), 0); dog.head.rotation.set(-.08 + .05 * sin(g * TAU * 2 + 3.4) - .3 * (1 - fall), .12 * sin(t * 1.1), .10 * sin(g * TAU + 2));
+  dog.body.position.y = 0; dog.morph.uDrag.value = 0;
+  const wet = .8 - ease(.5, 2.0, u) * .6; for (const m of [dog.fur, dog.short, dog.coat]) { m.uniforms.uWet.value = wet; m.uniforms.uLift.value = 2.2 * (1 - ease(1, 2.8, u)); }
+  for (let i = 0; i < 2; i++) { const s = i ? 1 : -1, cheer = (1 - fall) + .9 * bump(u, .55, .8, 1.3, 1.6); dog.paws[i].arm = true; dog.aimPaw(i, pw.set(s * lerp(.55, 1.5, cheer), lerp(-3.35, .6 + .3 * sin(t * 16 + i), cheer), lerp(.55, .5, cheer)), el.set(s * lerp(.75, 1.5, cheer), lerp(-1.7, -1.5, cheer), -.4)); }
+  dog.update(t, dt); dog.ear.pinch = 0;
+  dog.moveEars(dt, (s, k, o) => { dog.hang(s, k, o); o.lerp(dog.fly(s, k, PV), 1 - ease(.7, 1, fall)); const fl = .30 + .28 * sin(g * TAU * 2 - k * 2.5) + .9 * ring(on, 9, 3); o.y += fl * k * k * 1.2; o.x += s * .45 * k * fl; o.z -= .5 * k; return o; }, 0, null);
+  dog.wag(t, .5);
+
+  /* kittens along her back, on her tail and on the roof */
+  for (const l of litters) l.begin();
+  const seat = (m, q, hop, yaw, size, k) => {
+    QX.setFromUnitVectors(BZ.set(0, 1, 0), q.n); PV.copy(q.p).addScaledVector(q.n, -.012 + hop); MX.compose(PV, QX, SV.set(1, 1, 1));
+    MY.makeRotationY(yaw); MX.multiply(MY); MY.makeScale(size * (1 + sq * .4), size * (1 - sq * .4), size * (1 + sq * .4)); MX.multiply(MY).premultiply(m);
+    k.who.add(MX, k);
+  };
+  seats.forEach((q, i) => {
+    const near = exp(-((q.p.z - .92) ** 2) * 1.6), pop2 = near * .28 * max(0, sin(clamp((on - q.seed * .05) / .34) * PI)) * (on > 0 ? 1 : 0), joy = .05 * abs(sin(t * 5 + q.seed * 20)) * bump(u, .8, 1.1, 9, 10);
+    const fine = q.row < 8 && q.p.x < 0 && sitters.n < 12;
+    seat(mother.body.matrixWorld, q, pop2 + joy * .5, q.yaw + .2 * sin(t + q.seed * 9), q.size, { who: fine ? sitters : rows, coat: q.coat, yaw: .45 * sin(t * 1.2 + q.seed * 30) + (near > .3 ? -Math.sign(q.p.z - .92) * .5 * bump(u, .2, .4, 1.0, 1.4) : 0), pitch: -.08, roll: .12 * sin(t * 1.7 + q.seed * 12), open: q.seed > .55 ? 1.1 - bump((t * .35 + q.seed * 5) % 1, 0, .03, .04, .07) : .05, mew: .8 * bump((t * .33 + q.seed * 3) % 1, 0, .04, .1, .16) });
+  });
+  dog.root.updateWorldMatrix(true, false);
+  cuddle.forEach(([x, y, z, r0, y0], i) => {                   // the boldest ones climb straight back onto him
+    const k = ease(.55 + i * .07, .80 + i * .07, u); if (k <= 0) return;
+    PV.set(x, y + .9 * sin(k * PI) + (1 - k) * -.8, z + (1 - k) * 1.1); posed(PV, 0, y0 + .2 * sin(t * 1.3 + i), r0 + .06 * sin(t * 2 + i), 1.02 * (.6 + .4 * k)).premultiply(dog.root.matrixWorld);
+    huggers.add(MX, { coat: coatOf([0, 2, 5, 3, 1, 9, 4][i]), open: i % 2 ? .05 : 1.05 - bump((t * .4 + i * .3) % 1, 0, .03, .04, .07), yaw: .25 * sin(t * 1.4 + i * 2), pitch: -.1, roll: .15 * sin(t * 1.1 + i), mew: .7 * bump((t * .37 + i * .23) % 1, 0, .04, .09, .14) });
+  });
+  const TP = mother.tailPts;
+  for (let i = 1; i < 9; i++) { const a = TP[i], b = TP[i + 1]; BZ.subVectors(b, a).normalize(); const q = { p: V().copy(a), n: V(0, 1, 0).addScaledVector(BZ, -BZ.y).normalize() }; q.p.addScaledVector(q.n, .27 * (1 - i / 25) ** .8); seat(mother.body.matrixWorld, q, 0, -1 + i * .3, WEE * .95, { who: rows, coat: coatOf(i * 3 + 1), open: i & 1 ? 1 : .05, yaw: .3 * sin(t + i) }); }
+  meadow.roof.updateWorldMatrix(true, false);
+  if (meadow.roof.visible) roofSeats.forEach(([x, y, z], i) => seat(meadow.roof.matrixWorld, { p: V(x, .74 + .12 + y, z), n: V(x * .5, 1, 0).normalize() }, .03 * abs(sin(t * 4 + i * 2)), PI / 2 * -1 - .5 + i * .25, WEE, { who: rows, coat: coatOf(i * 7 + 2), open: i % 3 ? 1.05 : .05, mew: .8 * bump((t * .4 + i * .29) % 1, 0, .05, .1, .15), yaw: .3 * sin(t * 1.3 + i) }));
+  for (const l of litters) l.end();
+
+  /* camera: close on his face, then back until there is room for all of her */
+  const near3 = hv.copy(SADDLE).add(h2.set(0, .68, .05)).applyMatrix4(mother.body.matrixWorld), full = PV.copy(mother.root.position).addScaledVector(ride, 1.85); full.y = 2.66;
+  hv.lerp(full, wide);
+  const ang = lerp(-.96, -.64, wide) + PATH.turn + .04 * sin(t * .6), dist = lerp(2.95, 10.0, wide), hgt = lerp(.10, -1.75, wide);
+  camera.position.set(hv.x + sin(ang) * dist, hv.y + hgt, hv.z + cos(ang) * dist);
+  camera.lookAt(hv); camera.fov = lerp(33, 41, wide);
+  U.uSunDir.value.copy(MEADOW_LIGHT.dir).normalize();
+  const { sun } = meadow.scene;
+  sun.target.position.copy(mother.root.position).add(h2.set(0, 1.9, 0)).addScaledVector(ride, .3); sun.position.copy(sun.target.position).addScaledVector(U.uSunDir.value, 22); sun.target.updateMatrixWorld();
+  matFinal.uniforms.uFlash.value = 0;
+}
+
+/* ---------- the projector ---------- */
+const acts = [
+  { until: B2.start, set: room, light: ROOM_LIGHT, play: act1, fur: () => 1 },
+  { until: B2.row, set: meadow, light: MEADOW_LIGHT, play: act2, fur: () => .55 },
+  { until: B2.ride, set: meadow, light: { ...MEADOW_LIGHT, target: V(0, .9, 1.6), span: 4.2 }, play: act3, fur: () => .8 },
+  { until: B2.end, set: meadow, light: MEADOW_LIGHT, play: act4, fur: t => t < 17.4 ? .85 : .5 },
+];
+const quality = { level: 0, fur: 1, steps: [[1, 1], [.84, .85], [.70, .70], [.58, .55], [.46, .45]] };
+const dogFur = [dog.fur, dog.short, dog.coat], castRoots = [dog.root, mother.root, lens, ...litters.map(l => l.group)];
+let scene = null, act = null;
+
+function cue(next) {
+  if (next.set !== scene) {
+    scene = next.set; scene.scene.add(...castRoots);
+    if (scene === room) {
+      dog.root.visible = true; dog.root.scale.setScalar(1); dog.root.position.set(0, 0, 0); dog.root.rotation.set(0, 0, 0);
+      dog.paws.forEach(p => { p.arm = false; }); dog.ear.pinch = 0; dog.morph.uDrag.value = 0;
+      for (const m of dogFur) { m.uniforms.uWet.value = 0; m.uniforms.uLift.value = 0; }
+    }
+  }
+  act = next; daylight(scene.scene, act.light);
+  meadow.close.visible = act.play !== act4;
+  dog.ears.forEach(e => { e.fresh = true; });
+}
+function stageAt(t, dt) {
+  const next = acts.find(a => t < a.until) || acts[3];
+  if (next !== act) cue(next);
+  U.uTime.value = t;
+  act.play(t, dt);
+  furQuality(quality.fur * act.fur(t), dogFur);
+  if (camera.aspect < .46) camera.fov = 360 / PI * Math.atan(Math.tan(camera.fov * PI / 360) * .46 / camera.aspect);   // very tall phones see the same width
+  camera.updateProjectionMatrix(); camera.updateMatrixWorld();
+  veil(t);
+}
+
+/* resolution: enough pixels to look rich, never more than the machine can move */
+function tune() {
+  const [res, fur] = quality.steps[quality.level], area = innerHeight * min(innerWidth, innerHeight * STAGE);
+  size.scale = res * clamp(sqrt(1.5e6 / area), 1, max(devicePixelRatio || 1, 1.5));
+  quality.fur = fur; furQuality(fur, furSets.filter(s => !dogFur.includes(s)));
+  resize();
+}
+const pace = { times: [], calm: 0, capped: 0, from: 0, floor: 0, trial: false };
+function keepPace(ms) {
+  if (ms > 250) return;
+  pace.times.push(ms); if (pace.times.length < 30) return;
+  const m = pace.times.sort((a, b) => a - b)[15], end = quality.steps.length - 1; pace.times.length = 0;
+  pace.calm = m < 18 ? pace.calm + 1 : 0;
+  if (m < 21 || quality.level === end || pace.capped === 3) return;
+  pace.capped = abs(m - 33.3) < 1 ? pace.capped + 1 : 0;      // a steady 33 ms may just be a 30 Hz screen
+  if (pace.capped < 2) pace.from = quality.level;
+  quality.level = pace.capped === 3 ? pace.from : min(end, quality.level + (m > 42 ? 2 : 1));
+  if (pace.trial) { pace.floor = quality.level; pace.trial = false; }
+  tune();
+}
+function secondWind() {                                       // behind the tissue, try one step sharper again
+  if (pace.calm < 8 || quality.level <= pace.floor) return;
+  quality.level--; pace.trial = true; tune();
+}
+
+/* understudies: each piece is drawn once, tiny and unseen, a few per second, so nothing meets the stage cold */
+const rtTiny = new THREE.WebGLRenderTarget(16, 16, { type: THREE.HalfFloatType, samples: 4 });
+rtTiny.depthTexture = new THREE.DepthTexture(16, 16, THREE.UnsignedIntType);
+const wings = new THREE.OrthographicCamera(-150, 150, 150, -150, .1, 600);
+wings.position.set(0, 60, 250); wings.lookAt(0, 0, 0); wings.updateMatrixWorld();
+const rehearsals = [];
+const enlist = (set, pieces) => pieces.forEach(p => rehearsals.push([set, p]));
+function rehearse() {
+  const [set, piece] = rehearsals.shift(), undo = [], home = piece.parent;
+  const show = (o, v) => { if (o.visible !== v) { undo.push([o, !v]); o.visible = v; } };
+  for (const l of litters) if (l.group === piece) { l.begin(); l.add(posed(V(), 0, 0, 0, 1), { coat: COATS[0] }); l.end(); }
+  if (home !== set.scene) return;
+  for (const c of set.scene.children) if (!c.isLight) show(c, c === piece);
+  piece.traverse(o => show(o, true));
+  renderer.setRenderTarget(rtTiny); renderer.render(set.scene, wings);
+  undo.reverse().forEach(([o, v]) => { o.visible = v; });
+}
+
+const soon = (p, ms) => Promise.race([p, new Promise(r => setTimeout(r, ms))]);   // never let a slow compiler hold up the show
+const compile = s => { renderer.setRenderTarget(rtScene); return renderer.compileAsync(s.scene, camera); };
+let clock = 0, last = 0, frames = 0;
+tune(); resize(true);
+stageAt(0, 1 / 60);
+await soon(compile(room), 2500);
+present(room.scene);
+const actors = s => s.scene.children.filter(c => !c.isLight && c !== room.g && c !== dog.root);
+enlist(room, [...litters.map(l => l.group), ...actors(room).filter(c => !litters.some(l => l.group === c))]);
+compile(meadow).then(() => enlist(meadow, actors(meadow)));
+
+addEventListener('resize', tune);
+canvas.addEventListener('webglcontextlost', e => e.preventDefault());
+canvas.addEventListener('webglcontextrestored', () => location.reload());
+document.addEventListener('visibilitychange', () => { last = 0; });   // a hidden tab pauses the story
+function tick(now) {
+  requestAnimationFrame(tick);
+  const ms = last ? now - last : 16; last = now;
+  clock += min(ms, 6000) / 1000;                              // the beats keep real time, whatever the frame rate
+  if (clock >= B2.end) { clock %= B2.end; story.loops++; secondWind(); }
+  if (rehearsals.length && ++frames % 3 === 0) rehearse();
+  stageAt(clock, min(ms / 1000, .05));
+  present(scene.scene);
+  keepPace(ms);
+}
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>
